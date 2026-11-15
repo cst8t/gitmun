@@ -426,11 +426,28 @@ export type FetchRequest = {
 
 export type PushRequest = {
     repoPath: string;
+    branchName?: string;
     remote?: string | null;
     remoteBranch?: string | null;
     setUpstream?: boolean;
     forceWithLease?: boolean;
     pushFollowTags: boolean;
+};
+
+export type PullBranchRequest = RepoRequest & {
+    branchName: string;
+};
+
+export type BranchPullResult = {
+    state: "updated" | "up-to-date" | "ahead-only";
+    backendUsed: "git-cli";
+};
+
+export type BranchRemoteOperation = {
+    repoPath: string;
+    branchName: string;
+    kind: "push" | "pull" | "upstream";
+    startedAt: number;
 };
 
 export type SetBranchUpstreamRequest = RepoRequest & {

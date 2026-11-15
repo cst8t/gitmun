@@ -1,5 +1,5 @@
 use crate::git::types::{
-    CloneRequest, CommitAttemptResult, CommitDetails, CommitDetailsRequest, CommitFileItem,
+    BranchPullResult, PullBranchRequest, CloneRequest, CommitAttemptResult, CommitDetails, CommitDetailsRequest, CommitFileItem,
     CommitFilesRequest, CommitMarkers, CommitMessageRecovery, CommitProgressEvent, CommitRequest,
     DiffRequest, ExportCommitPatchRequest, ExportPatchRequest, ExternalDiffRequest, FetchRequest,
     FileDiff, FileRequest, GitHookAttemptResult, GitIdentity, HunkStageRequest, IdentityRequest,
@@ -3053,6 +3053,19 @@ pub fn add_ssh_signing_key_to_allowed_signers(
         .git_service
         .add_ssh_signing_key_to_allowed_signers(request)
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn pull_branch(
+    request: PullBranchRequest,
+    app: tauri::AppHandle,
+) -> Result<BranchPullResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().git_service.pull_branch(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

@@ -1,4 +1,21 @@
 {
+  "branchRemote": {
+    "pushed": "Pushed \"{{branch}}\"",
+    "published": "Published \"{{branch}}\"",
+    "upstreamChanged": "Updated upstream for \"{{branch}}\"",
+    "updated": "Fast-forwarded \"{{branch}}\"",
+    "up-to-date": "\"{{branch}}\" is already up to date",
+    "ahead-only": "\"{{branch}}\" only has local commits. Push it instead of pulling.",
+    "pushRejected": "Push of \"{{branch}}\" was rejected. Pull that branch, or switch to it to merge or rebase diverged history.",
+    "failed": "Operation on \"{{branch}}\" failed: {{message}}",
+    "errors": {
+      "GITMUN_BRANCH_INVALID": "\"{{branch}}\" is no longer an available local branch. Refresh and try again.",
+      "GITMUN_BRANCH_NO_UPSTREAM": "Configure an upstream for \"{{branch}}\" before pulling.",
+      "GITMUN_BRANCH_UPSTREAM_MISSING": "The upstream for \"{{branch}}\" is unavailable. Repair its upstream and try again.",
+      "GITMUN_BRANCH_DIVERGENT": "\"{{branch}}\" has diverged from its upstream. Switch to that branch to merge or rebase.",
+      "GITMUN_BRANCH_CHECKED_OUT": "\"{{branch}}\" is checked out in a worktree. Pull it from that checkout."
+    }
+  },
   "actions": {
     "abort": "Abort",
     "cancel": "Cancel",

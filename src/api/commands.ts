@@ -46,6 +46,8 @@ import type {
     RebaseResult,
     OperationResult,
     PullAnalysis,
+    PullBranchRequest,
+    BranchPullResult,
     PullStrategy,
     PushRequest,
     PushResult,
@@ -343,6 +345,10 @@ export function pullChanges(
     skipHooks = false,
 ): Promise<GitHookAttemptResult<OperationResult>> {
     return invoke<GitHookAttemptResult<OperationResult>>("pull_changes", {request: {repoPath}, onProgress, skipHooks});
+}
+
+export function pullBranch(request: PullBranchRequest): Promise<BranchPullResult> {
+    return invoke<BranchPullResult>("pull_branch", {request});
 }
 
 export function analyzePull(repoPath: string): Promise<PullAnalysis> {

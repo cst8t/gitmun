@@ -5,7 +5,7 @@ use super::cli::CliGitHandler;
 use super::error::GitResult;
 use super::gix_handler::GixGitHandler;
 use super::types::{
-    AddRemoteRequest, BackendMode, BranchInfo, BranchRequest, CherryPickRequest, CherryPickResult,
+    AddRemoteRequest, BackendMode, BranchInfo, BranchRequest, BranchPullResult, PullBranchRequest, CherryPickRequest, CherryPickResult,
     CloneRequest, CommitAttemptResult, CommitDateMode, CommitDetails, CommitDetailsRequest,
     CommitFileItem, CommitFilesRequest, CommitHistoryItem, CommitHistoryRequest, CommitMarkers,
     CommitMessageRecovery, CommitPrimaryAction, CommitProgressEvent, CommitRequest,
@@ -672,6 +672,10 @@ impl GitService {
     ) -> GitResult<GitHookAttemptResult<PushResult>> {
         self.cli_handler
             .push_changes_with_progress(&request, skip_hooks, on_progress)
+    }
+
+    pub fn pull_branch(&self, request: PullBranchRequest) -> GitResult<BranchPullResult> {
+        self.cli_handler.pull_branch(&request)
     }
 
     pub fn pull_changes_with_progress(

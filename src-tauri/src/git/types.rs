@@ -1405,6 +1405,8 @@ pub struct FetchRequest {
 pub struct PushRequest {
     pub repo_path: String,
     #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
     pub remote: Option<String>,
     #[serde(default)]
     pub remote_branch: Option<String>,
@@ -1414,6 +1416,28 @@ pub struct PushRequest {
     pub force_with_lease: bool,
     #[serde(default)]
     pub push_follow_tags: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullBranchRequest {
+    pub repo_path: String,
+    pub branch_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BranchPullState {
+    Updated,
+    UpToDate,
+    AheadOnly,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchPullResult {
+    pub state: BranchPullState,
+    pub backend_used: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

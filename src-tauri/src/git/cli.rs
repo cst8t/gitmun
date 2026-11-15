@@ -12,7 +12,7 @@ use super::error::{GitError, GitResult};
 use super::error_interpretation::{GitErrorCategory, InterpretedGitError, interpret_cli_error};
 use super::handler::GitOperationHandler;
 use super::types::{
-    AddRemoteRequest, BranchInfo, BranchRequest, CherryPickRequest, CherryPickResult, CloneRequest,
+    AddRemoteRequest, BranchInfo, BranchRequest, BranchPullResult, BranchPullState, PullBranchRequest, CherryPickRequest, CherryPickResult, CloneRequest,
     CommitAttemptResult, CommitDateMode, CommitDetails, CommitDetailsRequest, CommitFileItem,
     CommitFilesRequest, CommitHistoryItem, CommitHistoryRequest, CommitLogScope, CommitMarkers,
     CommitMessageRecovery, CommitOutputStream, CommitProgressEvent, CommitRefDecoration,
@@ -2241,8 +2241,26 @@ impl CliGitHandler {
         )
     }
 
-    fn classify_push_failure(repo_path: &Path, stderr: &str) -> PushRejectionAnalysis {
-        let (current_branch, upstream_branch) = Self::push_failure_branch_context(repo_path);
+    fn classify_push_failure(
+        repo_path: &Path,
+        stderr: &str,
+        branch: Option<&str>,
+    ) -> PushRejectionAnalysis {
+        let (mut current_branch, mut upstream_branch) =
+            Self::push_failure_branch_context(repo_path);
+        if let Some(branch) = branch {
+            current_branch = Some(branch.to_string());
+            upstream_branch = Self::run_git(
+                &[
+                    "rev-parse",
+                    "--abbrev-ref",
+                    &format!("{branch}@{{upstream}}"),
+                ],
+                Some(repo_path),
+            )
+            .ok()
+            .map(|value| value.trim().to_string());
+        }
         let interpreted = Self::interpret_push_failure(stderr, None);
         let kind = Self::push_failure_kind(interpreted.category);
         let suggested_next_actions = if matches!(kind, PushFailureKind::NoUpstream) {
@@ -3452,6 +3470,188 @@ impl CliGitHandler {
         })
     }
 
+    fn selected_push_branch(repo_path: &Path, request: &PushRequest) -> GitResult<String> {
+        if let Some(branch) = request.branch_name.as_deref() {
+            let reference = format!("refs/heads/{branch}");
+            if Self::ensure_valid_branch_name(repo_path, branch).is_err()
+                || Self::run_git(
+                    &["show-ref", "--verify", "--quiet", &reference],
+                    Some(repo_path),
+                )
+                .is_err()
+            {
+                return Err(GitError::InvalidInput("GITMUN_BRANCH_INVALID".to_string()));
+            }
+            return Ok(branch.to_string());
+        }
+        Self::current_branch_name(repo_path)
+            .filter(|branch| !Self::is_detached_head(Some(branch)))
+            .ok_or_else(|| {
+                GitError::InvalidInput("Push is unavailable while HEAD is detached.".to_string())
+            })
+    }
+
+    pub fn pull_branch(&self, request: &PullBranchRequest) -> GitResult<BranchPullResult> {
+        let path = Self::normalise_repo_path(&request.repo_path)?;
+        let branch = request.branch_name.as_str();
+        let reference = format!("refs/heads/{branch}");
+        if Self::ensure_valid_branch_name(&path, branch).is_err()
+            || Self::run_git(
+                &["show-ref", "--verify", "--quiet", &reference],
+                Some(&path),
+            )
+            .is_err()
+        {
+            return Err(GitError::InvalidInput("GITMUN_BRANCH_INVALID".to_string()));
+        }
+        let worktrees = Self::run_git(&["worktree", "list", "--porcelain"], Some(&path))?;
+        if worktrees
+            .lines()
+            .any(|line| line.strip_prefix("branch ") == Some(reference.as_str()))
+        {
+            return Err(GitError::InvalidInput(
+                "GITMUN_BRANCH_CHECKED_OUT".to_string(),
+            ));
+        }
+        let remote_key = format!("branch.{branch}.remote");
+        let merge_key = format!("branch.{branch}.merge");
+        let remote = Self::run_git(&["config", "--get", &remote_key], Some(&path))
+            .map_err(|_| GitError::InvalidInput("GITMUN_BRANCH_NO_UPSTREAM".to_string()))?;
+        let merge = Self::run_git(&["config", "--get", &merge_key], Some(&path))
+            .map_err(|_| GitError::InvalidInput("GITMUN_BRANCH_NO_UPSTREAM".to_string()))?;
+        let remote = remote.trim();
+        let merge = merge.trim();
+        if remote.is_empty() || !merge.starts_with("refs/heads/") || merge.contains('\n') {
+            return Err(GitError::InvalidInput(
+                "GITMUN_BRANCH_NO_UPSTREAM".to_string(),
+            ));
+        }
+        if remote != "." && Self::run_git(&["remote", "get-url", remote], Some(&path)).is_err() {
+            return Err(GitError::InvalidInput(
+                "GITMUN_BRANCH_UPSTREAM_MISSING".to_string(),
+            ));
+        }
+        let upstream = Self::run_git(
+            &["for-each-ref", "--format=%(upstream)", &reference],
+            Some(&path),
+        )?;
+        let upstream = upstream.trim();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temporary_ref = format!("refs/gitmun/fetch/{}-{nonce}", std::process::id());
+        let temporary_refspec = format!("+{merge}:{temporary_ref}");
+        let upstream_refspec = format!("+{merge}:{upstream}");
+        let mut fetch_args = vec![
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            remote,
+            temporary_refspec.as_str(),
+        ];
+        if remote != "." && upstream.starts_with("refs/remotes/") {
+            fetch_args.push(&upstream_refspec);
+        }
+        if let Err(error) = Self::run_git(&fetch_args, Some(&path)) {
+            drop(Self::run_git(
+                &["update-ref", "-d", &temporary_ref],
+                Some(&path),
+            ));
+            if let GitError::CommandFailed { ref stderr, .. } = error {
+                if stderr.contains("couldn't find remote ref") || stderr.contains("not our ref") {
+                    return Err(GitError::InvalidInput(
+                        "GITMUN_BRANCH_UPSTREAM_MISSING".to_string(),
+                    ));
+                }
+            }
+            return Err(error);
+        }
+        let fetched = Self::run_git(
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{temporary_ref}^{{commit}}"),
+            ],
+            Some(&path),
+        );
+        let cleanup = Self::run_git(&["update-ref", "-d", &temporary_ref], Some(&path));
+        let fetched = fetched?;
+        cleanup?;
+        let fetched = fetched.trim();
+        let local = Self::run_git(
+            &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+            Some(&path),
+        )?;
+        let local = local.trim();
+        let state = if local == fetched {
+            BranchPullState::UpToDate
+        } else if Self::run_git(
+            &["merge-base", "--is-ancestor", local, fetched],
+            Some(&path),
+        )
+        .is_ok()
+        {
+            let refspec = format!("{fetched}:{reference}");
+            match Self::run_git(
+                &["fetch", "--no-tags", "--no-write-fetch-head", ".", &refspec],
+                Some(&path),
+            ) {
+                Ok(_) => BranchPullState::Updated,
+                Err(GitError::CommandFailed { stderr, .. })
+                    if stderr.contains("checked out") || stderr.contains("current branch") =>
+                {
+                    return Err(GitError::InvalidInput(
+                        "GITMUN_BRANCH_CHECKED_OUT".to_string(),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        } else if Self::run_git(
+            &["merge-base", "--is-ancestor", fetched, local],
+            Some(&path),
+        )
+        .is_ok()
+        {
+            BranchPullState::AheadOnly
+        } else {
+            return Err(GitError::InvalidInput(
+                "GITMUN_BRANCH_DIVERGENT".to_string(),
+            ));
+        };
+        Ok(BranchPullResult {
+            state,
+            backend_used: "git-cli".to_string(),
+        })
+    }
+
+    fn push_destination(
+        repo_path: &Path,
+        request: &PushRequest,
+        branch: &str,
+    ) -> GitResult<(Option<String>, Option<String>)> {
+        if request.branch_name.is_some() && request.remote.is_none() {
+            let remote = Self::run_git(
+                &["config", "--get", &format!("branch.{branch}.remote")],
+                Some(repo_path),
+            )
+            .map_err(|_| GitError::InvalidInput("GITMUN_BRANCH_NO_UPSTREAM".to_string()))?;
+            let merge = Self::run_git(
+                &["config", "--get", &format!("branch.{branch}.merge")],
+                Some(repo_path),
+            )
+            .map_err(|_| GitError::InvalidInput("GITMUN_BRANCH_NO_UPSTREAM".to_string()))?;
+            let target = merge
+                .trim()
+                .strip_prefix("refs/heads/")
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| GitError::InvalidInput("GITMUN_BRANCH_NO_UPSTREAM".to_string()))?;
+            return Ok((Some(remote.trim().to_string()), Some(target.to_string())));
+        }
+        Ok((request.remote.clone(), request.remote_branch.clone()))
+    }
+
     pub fn push_changes_with_progress(
         &self,
         request: &PushRequest,
@@ -3459,13 +3659,21 @@ impl CliGitHandler {
         on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
     ) -> GitResult<GitHookAttemptResult<PushResult>> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let current_branch = Self::current_branch_name(&repo_path)
-            .filter(|branch| !Self::is_detached_head(Some(branch)))
-            .ok_or_else(|| GitError::InvalidInput("Push is unavailable while HEAD is detached.".to_string()))?;
-        let remote = request.remote.as_deref().map(str::trim).filter(|value| !value.is_empty());
-        let explicit_remote_branch = request.remote_branch.as_deref().map(str::trim).filter(|value| !value.is_empty());
+        let current_branch = Self::selected_push_branch(&repo_path, request)?;
+        let (remote_value, target_value) =
+            Self::push_destination(&repo_path, request, &current_branch)?;
+        let remote = remote_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let explicit_remote_branch = target_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
         if remote.is_none() && (request.set_upstream || explicit_remote_branch.is_some()) {
-            return Err(GitError::InvalidInput("Publishing requires an explicit remote selection.".to_string()));
+            return Err(GitError::InvalidInput(
+                "Publishing requires an explicit remote selection.".to_string(),
+            ));
         }
         let target_remote_branch = match (remote, explicit_remote_branch) {
             (Some(_), Some(branch)) => Some(branch.to_string()),
@@ -3474,18 +3682,29 @@ impl CliGitHandler {
             (None, None) => None,
         };
         let mut args = vec!["push".to_string()];
-        if skip_hooks { args.push("--no-verify".to_string()); }
-        if request.force_with_lease { args.push("--force-with-lease".to_string()); }
-        if request.push_follow_tags { args.push("--follow-tags".to_string()); }
-        if request.set_upstream { args.push("--set-upstream".to_string()); }
+        if skip_hooks {
+            args.push("--no-verify".to_string());
+        }
+        if request.force_with_lease && request.branch_name.is_none() {
+            args.push("--force-with-lease".to_string());
+        }
+        if request.push_follow_tags {
+            args.push("--follow-tags".to_string());
+        }
+        if request.set_upstream {
+            args.push("--set-upstream".to_string());
+        }
         let refspec = match (remote, target_remote_branch.as_deref()) {
-            (Some(_), Some(target_branch)) if target_branch != current_branch => Some(format!("{current_branch}:{target_branch}")),
-            (Some(_), Some(_)) => Some(current_branch.clone()),
+            (Some(_), Some(target_branch)) => Some(format!(
+                "refs/heads/{current_branch}:refs/heads/{target_branch}"
+            )),
             _ => None,
         };
         if let Some(remote_name) = remote {
             args.push(remote_name.to_string());
-            if let Some(target_refspec) = refspec { args.push(target_refspec); }
+            if let Some(target_refspec) = refspec {
+                args.push(target_refspec);
+            }
         }
         let outcome = Self::run_git_with_hook_progress(&repo_path, &args, on_progress)?;
         if let Some(failure) = Self::hook_failure(&outcome, "pre-push", true) {
@@ -3497,9 +3716,17 @@ impl CliGitHandler {
                 bypass_supported: true,
             });
         }
-        let message = match (remote, target_remote_branch.as_deref(), request.set_upstream) {
-            (Some(remote_name), Some(target_branch), true) => format!("Published branch to {remote_name}/{target_branch}"),
-            (Some(remote_name), Some(target_branch), false) => format!("Pushed changes to {remote_name}/{target_branch}"),
+        let message = match (
+            remote,
+            target_remote_branch.as_deref(),
+            request.set_upstream,
+        ) {
+            (Some(remote_name), Some(target_branch), true) => {
+                format!("Published branch to {remote_name}/{target_branch}")
+            }
+            (Some(remote_name), Some(target_branch), false) => {
+                format!("Pushed changes to {remote_name}/{target_branch}")
+            }
             _ => "Pushed changes".to_string(),
         };
         let result = if outcome.status.success() {
@@ -3515,7 +3742,8 @@ impl CliGitHandler {
         } else {
             let stderr = outcome.output.unwrap_or_default();
             let interpreted = Self::interpret_push_failure(&stderr, outcome.status.code());
-            let rejection = Self::classify_push_failure(&repo_path, &stderr);
+            let rejection =
+                Self::classify_push_failure(&repo_path, &stderr, request.branch_name.as_deref());
             PushResult {
                 message: rejection.message.clone(),
                 output: (!stderr.is_empty()).then_some(stderr),
@@ -6298,22 +6526,17 @@ impl GitOperationHandler for CliGitHandler {
 
     fn push_changes(&self, request: &PushRequest) -> GitResult<PushResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let current_branch = Self::current_branch_name(&repo_path)
-            .filter(|branch| !Self::is_detached_head(Some(branch)))
-            .ok_or_else(|| {
-                GitError::InvalidInput("Push is unavailable while HEAD is detached.".to_string())
-            })?;
-        let remote = request
-            .remote
+        let current_branch = Self::selected_push_branch(&repo_path, request)?;
+        let (remote_value, target_value) =
+            Self::push_destination(&repo_path, request, &current_branch)?;
+        let remote = remote_value
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let explicit_remote_branch = request
-            .remote_branch
+        let explicit_remote_branch = target_value
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-
         if remote.is_none() && (request.set_upstream || explicit_remote_branch.is_some()) {
             return Err(GitError::InvalidInput(
                 "Publishing requires an explicit remote selection.".to_string(),
@@ -6328,7 +6551,7 @@ impl GitOperationHandler for CliGitHandler {
         };
 
         let mut args = vec!["push"];
-        if request.force_with_lease {
+        if request.force_with_lease && request.branch_name.is_none() {
             args.push("--force-with-lease");
         }
         if request.push_follow_tags {
@@ -6339,10 +6562,9 @@ impl GitOperationHandler for CliGitHandler {
         }
 
         let refspec = match (remote, target_remote_branch.as_deref()) {
-            (Some(_), Some(target_branch)) if target_branch != current_branch => {
-                Some(format!("{current_branch}:{target_branch}"))
-            }
-            (Some(_), Some(_)) => Some(current_branch.clone()),
+            (Some(_), Some(target_branch)) => Some(format!(
+                "refs/heads/{current_branch}:refs/heads/{target_branch}"
+            )),
             _ => None,
         };
 
@@ -6379,7 +6601,11 @@ impl GitOperationHandler for CliGitHandler {
                 stderr, exit_code, ..
             }) => {
                 let interpreted = Self::interpret_push_failure(&stderr, exit_code);
-                let rejection = Self::classify_push_failure(&repo_path, &stderr);
+                let rejection = Self::classify_push_failure(
+                    &repo_path,
+                    &stderr,
+                    request.branch_name.as_deref(),
+                );
                 Ok(PushResult {
                     message: rejection.message.clone(),
                     output: (!stderr.is_empty()).then_some(stderr),

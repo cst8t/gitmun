@@ -1,9 +1,10 @@
-import {useCallback, useState} from "react";
+import {useCallback, useRef, useState} from "react";
 import type {TFunction} from "i18next";
 import {useTranslation} from "react-i18next";
 import * as api from "../api/commands";
 import type {
   BranchInfo,
+  BranchRemoteOperation,
   OperationResult,
   PullAnalysis,
   PullStrategy,
@@ -27,11 +28,19 @@ function localiseMergeHookRollbackError(error: unknown, t: TFunction<"projectVie
   return message;
 }
 
+function localiseBranchRemoteError(error: unknown, branchName: string, t: TFunction<"projectView">): string {
+  const rawMessage = String(error);
+  const code = rawMessage.match(/GITMUN_BRANCH_[A-Z_]+/)?.[0];
+  return code && t(`branchRemote.errors.${code}`, {branch: branchName, defaultValue: ""})
+    || t("branchRemote.failed", {branch: branchName, message: rawMessage});
+}
+
 type UpstreamDialogMode = "publish" | "repair" | "change";
 
 type UseRemoteOperationsOptions = {
   repoPath: string | null;
   isMutationBlocked?: () => boolean;
+  isBranchMutationBlocked?: () => boolean;
   currentBranchInfo: BranchInfo | null | undefined;
   remoteActionKind: RemoteActionKind;
   remoteActionTitle?: string;
@@ -67,6 +76,7 @@ export function buildPushRequestForCurrentBranch(
 export function useRemoteOperations({
   repoPath,
   isMutationBlocked,
+  isBranchMutationBlocked,
   currentBranchInfo,
   remoteActionKind,
   remoteActionTitle,
@@ -81,13 +91,25 @@ export function useRemoteOperations({
 }: UseRemoteOperationsOptions) {
   const {t} = useTranslation("projectView");
   const {t: tGitAdvice} = useTranslation("gitAdvice");
-  const [remoteOp, setRemoteOp] = useState<"fetch" | "pull" | "push" | null>(null);
+  const [remoteOp, setRemoteOpState] = useState<"fetch" | "pull" | "push" | null>(null);
+  const remoteOpRef = useRef<typeof remoteOp>(null);
+  const setRemoteOp = useCallback((operation: typeof remoteOp) => {
+    remoteOpRef.current = operation;
+    setRemoteOpState(operation);
+  }, []);
+  const [branchRemoteOperation, setBranchRemoteOperation] = useState<BranchRemoteOperation | null>(null);
+  const branchBusyRef = useRef(false);
+  const isBranchRemoteOperationRunning = useCallback(() => branchBusyRef.current, []);
   const [divergentPullAnalysis, setDivergentPullAnalysis] = useState<PullAnalysis | null>(null);
   const [pushRejectionAnalysis, setPushRejectionAnalysis] = useState<PushRejectionAnalysis | null>(null);
-  const [upstreamDialogMode, setUpstreamDialogMode] = useState<UpstreamDialogMode | null>(null);
+  const [upstreamDialog, setUpstreamDialog] = useState<{
+    mode: UpstreamDialogMode;
+    repoPath: string;
+    branch: BranchInfo;
+  } | null>(null);
 
   const fetchRemote = useCallback(async () => {
-    if (!repoPath || remoteOp || isMutationBlocked?.()) return;
+    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
     setRemoteOp("fetch");
     try {
       const result = await api.fetchRemote(repoPath);
@@ -104,7 +126,7 @@ export function useRemoteOperations({
   }, [isMutationBlocked, onFetchAttemptComplete, repoPath, remoteOp, refreshAll, showToast, t]);
 
   const autoFetchRemote = useCallback(async () => {
-    if (!repoPath || remoteOp || isMutationBlocked?.()) return;
+    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
     setRemoteOp("fetch");
     const fetchPromise = api.fetchRemote(repoPath);
     let timeoutId: ReturnType<typeof setTimeout>;
@@ -129,7 +151,7 @@ export function useRemoteOperations({
   }, [isMutationBlocked, onFetchAttemptComplete, repoPath, remoteOp, refreshAll, t]);
 
   const fetchSingleRemote = useCallback(async (remoteName: string) => {
-    if (!repoPath || remoteOp || isMutationBlocked?.()) return;
+    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
     setRemoteOp("fetch");
     try {
       const result = await api.fetchRemote(repoPath, remoteName);
@@ -146,7 +168,7 @@ export function useRemoteOperations({
   }, [isMutationBlocked, onFetchAttemptComplete, repoPath, remoteOp, refreshAll, showToast, t]);
 
   const runPullWithStrategy = useCallback(async (strategy: PullStrategy) => {
-    if (!repoPath || remoteOp || isMutationBlocked?.()) return;
+    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
     setRemoteOp("pull");
     try {
       const result = await pullWithStrategy(strategy);
@@ -175,9 +197,11 @@ export function useRemoteOperations({
   }, [isMutationBlocked, onFetchAttemptComplete, pullWithStrategy, repoPath, remoteOp, refreshAll, showToast, t]);
 
   const startPullFlow = useCallback(async () => {
-    if (!repoPath || remoteOp || isMutationBlocked?.()) return;
+    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
+    setRemoteOp("pull");
     try {
       const analysis = await api.analyzePull(repoPath);
+      setRemoteOp(null);
       setPushRejectionAnalysis(null);
       switch (analysis.state) {
         case "up_to_date":
@@ -204,6 +228,8 @@ export function useRemoteOperations({
     } catch (error) {
       showToast(String(error), "error");
       appendResultLog("error", t("log.pullAnalysisFailed", {message: String(error)}), "unknown");
+    } finally {
+      setRemoteOp(null);
     }
   }, [isMutationBlocked, repoPath, remoteOp, runPullWithStrategy, showToast, t]);
 
@@ -223,37 +249,50 @@ export function useRemoteOperations({
     successToast: string,
     failurePrefix: string,
   ) => {
-    if (!repoPath || remoteOp || isMutationBlocked?.()) return;
+    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
     setRemoteOp("push");
     try {
       const result = await pushChanges(request);
       if (!result) return;
       if (!result.success) {
-        handlePushFailure(result);
+        if (request.branchName) {
+          const display = buildPushFailureDisplay(result, tGitAdvice);
+          const message = result.rejection?.kind === "non-fast-forward"
+            ? t("branchRemote.pushRejected", {branch: request.branchName})
+            : t("branchRemote.failed", {branch: request.branchName, message: display.toastMessage ?? result.message});
+          showToast(message, "error");
+          appendResultLog("error", message, result.backendUsed, undefined, display.logDetails ?? result.output);
+        } else {
+          handlePushFailure(result);
+        }
         return;
       }
       showToast(successToast);
-      appendResultLog("success", result.message, result.backendUsed);
+      appendResultLog("success", request.branchName ? successToast : result.message, result.backendUsed);
       if (request.forceWithLease) onForcePushComplete();
-      await refreshAll();
+      if (!request.branchName) await refreshAll();
     } catch (error) {
-      showToast(String(error), "error");
-      appendResultLog("error", t("log.pushFailed", {prefix: failurePrefix, message: String(error)}), "unknown");
+      const message = request.branchName
+        ? localiseBranchRemoteError(error, request.branchName, t)
+        : String(error);
+      showToast(message, "error");
+      appendResultLog("error", t("log.pushFailed", {prefix: failurePrefix, message}), "unknown");
     } finally {
+      if (request.branchName) await refreshAll().catch(() => undefined);
       setRemoteOp(null);
     }
-  }, [isMutationBlocked, handlePushFailure, onForcePushComplete, pushChanges, refreshAll, remoteOp, repoPath, showToast, t]);
+  }, [tGitAdvice, isMutationBlocked, handlePushFailure, onForcePushComplete, pushChanges, refreshAll, remoteOp, repoPath, showToast, t]);
 
   const push = useCallback(async () => {
-    if (!repoPath || remoteOp || isMutationBlocked?.()) return;
+    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
     if (remoteActionKind === "publish") {
       setPushRejectionAnalysis(null);
-      setUpstreamDialogMode("publish");
+      if (currentBranchInfo) setUpstreamDialog({mode: "publish", repoPath, branch: currentBranchInfo});
       return;
     }
     if (remoteActionKind === "repair-upstream") {
       setPushRejectionAnalysis(null);
-      setUpstreamDialogMode("repair");
+      if (currentBranchInfo) setUpstreamDialog({mode: "repair", repoPath, branch: currentBranchInfo});
       return;
     }
     if (remoteActionKind === "detached") {
@@ -267,42 +306,97 @@ export function useRemoteOperations({
     );
   }, [isMutationBlocked, currentBranchInfo, forceWithLeaseAfterRebase, pushFollowTags, remoteActionKind, remoteActionTitle, remoteOp, repoPath, runPushRequest, showToast, t]);
 
+  const beginBranchOperation = useCallback((branch: BranchInfo, kind: BranchRemoteOperation["kind"]) => {
+    if (!repoPath || remoteOpRef.current || branchBusyRef.current || isMutationBlocked?.() || isBranchMutationBlocked?.()) return false;
+    branchBusyRef.current = true;
+    setBranchRemoteOperation({repoPath, branchName: branch.name, kind, startedAt: Date.now()});
+    return true;
+  }, [repoPath, isMutationBlocked, isBranchMutationBlocked]);
+
+  const finishBranchOperation = useCallback(() => {
+    branchBusyRef.current = false;
+    setBranchRemoteOperation(null);
+  }, []);
+
+  const openUpstreamDialog = useCallback((mode: UpstreamDialogMode, branch = currentBranchInfo) => {
+    if (!repoPath || !branch || remoteOpRef.current || branchBusyRef.current || isMutationBlocked?.() || isBranchMutationBlocked?.()) return;
+    setPushRejectionAnalysis(null);
+    setUpstreamDialog({mode, repoPath, branch});
+  }, [repoPath, currentBranchInfo, isMutationBlocked, isBranchMutationBlocked]);
+
   const confirmUpstream = useCallback(async (selection: {remote: string; remoteBranch: string}) => {
-    if (!repoPath || !currentBranchInfo || !upstreamDialogMode) return;
-    const mode = upstreamDialogMode;
-    setUpstreamDialogMode(null);
-    if (mode === "publish") {
-      await runPushRequest({
-        repoPath,
-        remote: selection.remote,
-        remoteBranch: selection.remoteBranch,
-        setUpstream: true,
-        pushFollowTags,
-      }, t("toast.branchPublished"), t("toast.publishFailed"));
-      return;
-    }
+    if (!upstreamDialog || upstreamDialog.repoPath !== repoPath || !beginBranchOperation(upstreamDialog.branch, upstreamDialog.mode === "publish" ? "push" : "upstream")) return;
+    const {mode, branch, repoPath: targetRepoPath} = upstreamDialog;
+    setUpstreamDialog(null);
     try {
+      if (mode === "publish") {
+        await runPushRequest({
+          repoPath: targetRepoPath,
+          branchName: branch.name,
+          remote: selection.remote,
+          remoteBranch: selection.remoteBranch,
+          setUpstream: true,
+          pushFollowTags,
+        }, t("branchRemote.published", {branch: branch.name}), t("toast.publishFailed"));
+        return;
+      }
+      setRemoteOp("push");
       const result = await api.setBranchUpstream({
-        repoPath,
-        branchName: currentBranchInfo.name,
+        repoPath: targetRepoPath,
+        branchName: branch.name,
         remote: selection.remote,
         remoteBranch: selection.remoteBranch,
       });
-      showToast(mode === "repair" ? t("toast.upstreamRepaired") : t("toast.upstreamChanged"));
-      appendResultLog("success", result.message, result.backendUsed);
-      await refreshAll();
+      const message = t("branchRemote.upstreamChanged", {branch: branch.name});
+      showToast(message);
+      appendResultLog("success", message, result.backendUsed);
     } catch (error) {
-      showToast(String(error), "error");
-      appendResultLog("error", mode === "repair"
-        ? t("log.repairUpstreamFailed", {message: String(error)})
-        : t("log.changeUpstreamFailed", {message: String(error)}), "unknown");
+      const message = localiseBranchRemoteError(error, branch.name, t);
+      showToast(message, "error");
+      appendResultLog("error", message, "unknown");
+    } finally {
+      if (mode !== "publish") await refreshAll().catch(() => undefined);
+      setRemoteOp(null);
+      finishBranchOperation();
     }
-  }, [currentBranchInfo, pushFollowTags, refreshAll, repoPath, runPushRequest, showToast, t, upstreamDialogMode]);
+  }, [beginBranchOperation, finishBranchOperation, repoPath, pushFollowTags, refreshAll, runPushRequest, setRemoteOp, showToast, t, upstreamDialog]);
 
-  const openUpstreamDialog = useCallback((mode: UpstreamDialogMode) => {
-    setPushRejectionAnalysis(null);
-    setUpstreamDialogMode(mode);
-  }, []);
+  const pushBranch = useCallback(async (branch: BranchInfo) => {
+    if (branch.isCurrent) return push();
+    if (branch.upstreamStatus !== "tracked") {
+      openUpstreamDialog(branch.upstreamStatus === "none" ? "publish" : "repair", branch);
+      return;
+    }
+    if (!beginBranchOperation(branch, "push") || !repoPath) return;
+    try {
+      await runPushRequest({repoPath, branchName: branch.name, pushFollowTags},
+        t("branchRemote.pushed", {branch: branch.name}), t("toast.pushFailed"));
+    } finally {
+      finishBranchOperation();
+    }
+  }, [beginBranchOperation, finishBranchOperation, openUpstreamDialog, push, pushFollowTags, repoPath, runPushRequest, t]);
+
+  const pullBranch = useCallback(async (branch: BranchInfo) => {
+    if (branch.isCurrent) return startPullFlow();
+    if (!beginBranchOperation(branch, "pull") || !repoPath) return;
+    setRemoteOp("pull");
+    try {
+      const result = await api.pullBranch({repoPath, branchName: branch.name});
+      const message = t(`branchRemote.${result.state}`, {branch: branch.name});
+      showToast(message, result.state === "updated" ? "success" : "info");
+      appendResultLog(result.state === "updated" ? "success" : "info", message, result.backendUsed);
+    } catch (error) {
+      const rawMessage = String(error);
+      const message = localiseBranchRemoteError(error, branch.name, t);
+      showToast(message, "error");
+      appendResultLog("error", message, "unknown", undefined, rawMessage);
+    } finally {
+      await refreshAll().catch(() => undefined);
+      onFetchAttemptComplete(repoPath);
+      setRemoteOp(null);
+      finishBranchOperation();
+    }
+  }, [beginBranchOperation, finishBranchOperation, onFetchAttemptComplete, refreshAll, repoPath, setRemoteOp, showToast, startPullFlow, t]);
 
   const confirmDivergentPull = useCallback(async (strategy: PullStrategy) => {
     setDivergentPullAnalysis(null);
@@ -310,7 +404,7 @@ export function useRemoteOperations({
   }, [runPullWithStrategy]);
 
   const cancelDivergentPull = useCallback(() => setDivergentPullAnalysis(null), []);
-  const cancelUpstream = useCallback(() => setUpstreamDialogMode(null), []);
+  const cancelUpstream = useCallback(() => setUpstreamDialog(null), []);
   const openPublish = useCallback(() => openUpstreamDialog("publish"), [openUpstreamDialog]);
   const openRepairUpstream = useCallback(() => openUpstreamDialog("repair"), [openUpstreamDialog]);
   const openChangeUpstream = useCallback(() => openUpstreamDialog("change"), [openUpstreamDialog]);
@@ -329,7 +423,12 @@ export function useRemoteOperations({
     remoteOp,
     divergentPullAnalysis,
     pushRejectionAnalysis,
-    upstreamDialogMode,
+    upstreamDialog,
+    branchRemoteOperation,
+    isBranchRemoteOperationRunning,
+    pushBranch,
+    pullBranch,
+    openBranchUpstream: openUpstreamDialog,
     fetch: fetchRemote,
     autoFetch: autoFetchRemote,
     fetchSingleRemote,
