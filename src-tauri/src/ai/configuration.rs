@@ -30,6 +30,7 @@ pub enum AiConfigurationSource {
 pub(crate) struct EffectiveAiConfiguration {
     pub enabled: bool,
     pub profile_id: String,
+    pub chat_gpt_account_id: Option<String>,
     pub provider: AiProvider,
     pub endpoint: String,
     pub model: String,
@@ -60,6 +61,23 @@ pub(crate) struct EffectiveAiConfiguration {
 }
 
 impl EffectiveAiConfiguration {
+    pub(crate) fn validate_chatgpt_route(&self) -> Result<(), AiError> {
+        if self.provider == AiProvider::ChatGpt
+            && (self.endpoint != "https://api.openai.com/v1"
+                || self.api_style != AiApiStyle::Responses
+                || self.request_path != "/responses"
+                || self.models_path != "/models"
+                || self.auth_mode != AiAuthMode::Bearer
+                || self.auth_header != "Authorization"
+                || !self.extra_headers.is_empty()
+                || !self.max_tokens_field.is_empty()
+                || self.environment_api_key)
+        {
+            return Err(AiError::new("chatGptConfigurationInvalid"));
+        }
+        Ok(())
+    }
+
     pub fn endpoint_url(&self) -> Result<Url, AiError> {
         validate_endpoint(&self.endpoint)
     }
@@ -470,6 +488,9 @@ impl AiLaunchOverrides {
             .map(|profile| profile.provider)
             .unwrap_or(AiProvider::Disabled);
         let provider = self.values.provider.unwrap_or(stored_provider);
+        if provider == AiProvider::ChatGpt && self.values.api_key.is_some() {
+            return Err(AiError::new("chatGptConfigurationInvalid"));
+        }
         for values in [
             self.values.standard_keys.get(&provider),
             self.values.standard_endpoints.get(&provider),
@@ -674,6 +695,13 @@ impl AiLaunchOverrides {
 
         Ok(EffectiveAiConfiguration {
             enabled,
+            chat_gpt_account_id: provider_matches_profile
+                .then(|| {
+                    stored_profile
+                        .filter(|profile| !profile.chat_gpt_disconnected)
+                        .and_then(|profile| profile.chat_gpt_account_id.clone())
+                })
+                .flatten(),
             profile_id: stored_profile
                 .map(|profile| profile.id.clone())
                 .unwrap_or_else(|| "environment".to_string()),
@@ -754,6 +782,9 @@ impl AiLaunchOverrides {
     }
 
     pub fn api_key(&self, provider: AiProvider, auth_mode: AiAuthMode) -> Option<String> {
+        if provider == AiProvider::ChatGpt {
+            return None;
+        }
         if provider == AiProvider::Bedrock {
             return match auth_mode {
                 AiAuthMode::AwsSigV4 => self
@@ -915,6 +946,7 @@ fn parse_provider(value: &str) -> Option<AiProvider> {
     match compact(value).as_str() {
         "disabled" => Some(AiProvider::Disabled),
         "openai" => Some(AiProvider::OpenAi),
+        "chatgpt" => Some(AiProvider::ChatGpt),
         "claude" | "anthropic" => Some(AiProvider::Claude),
         "bedrock" | "amazonbedrock" => Some(AiProvider::Bedrock),
         "mistral" => Some(AiProvider::Mistral),
@@ -999,6 +1031,61 @@ mod tests {
                 .iter()
                 .map(|(key, value)| (OsString::from(key), OsString::from(value))),
         )
+    }
+
+    #[test]
+    fn chatgpt_never_uses_environment_api_keys_or_custom_routes() {
+        let mut settings = Settings::default();
+        let profile = settings.extensions.ai.ensure_profile();
+        profile.provider = AiProvider::ChatGpt;
+        profile.api_style = AiApiStyle::Responses;
+        profile.chat_gpt_account_id = Some("registration".into());
+        let configuration = overrides(&[
+            ("OPENAI_API_KEY", "api-key"),
+            ("OPENAI_BASE_URL", "https://proxy.example/v1"),
+        ])
+        .resolve(&settings)
+        .unwrap();
+        assert!(configuration.validate_chatgpt_route().is_ok());
+        assert!(!configuration.environment_api_key);
+        assert_eq!(
+            configuration.chat_gpt_account_id.as_deref(),
+            Some("registration")
+        );
+        assert!(
+            overrides(&[("GITMUN_AI_API_KEY", "api-key")])
+                .resolve(&settings)
+                .is_err()
+        );
+        let configuration = overrides(&[("GITMUN_AI_ENDPOINT", "https://proxy.example/v1")])
+            .resolve(&settings)
+            .unwrap();
+        assert!(configuration.validate_chatgpt_route().is_err());
+        let configuration = overrides(&[(
+            "GITMUN_AI_EXTRA_HEADERS_JSON",
+            "{\"X-Test\":\"extra\"}",
+        )])
+        .resolve(&settings)
+        .unwrap();
+        assert!(configuration.validate_chatgpt_route().is_err());
+    }
+
+    #[test]
+    fn disconnected_chatgpt_profile_does_not_resolve_credentials() {
+        let legacy: crate::ai::AiProfile = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!legacy.chat_gpt_disconnected);
+        let mut settings = Settings::default();
+        let profile = settings.extensions.ai.ensure_profile();
+        profile.provider = AiProvider::ChatGpt;
+        profile.chat_gpt_account_id = Some("registration".into());
+        profile.chat_gpt_disconnected = true;
+        assert!(
+            overrides(&[])
+                .resolve(&settings)
+                .unwrap()
+                .chat_gpt_account_id
+                .is_none()
+        );
     }
 
     #[test]
@@ -1201,6 +1288,7 @@ mod tests {
         EffectiveAiConfiguration {
             enabled: true,
             profile_id: "test".to_string(),
+            chat_gpt_account_id: None,
             provider: AiProvider::OpenRouter,
             endpoint: "https://openrouter.ai/api/v1".to_string(),
             model: "acme/thinker-v2".to_string(),

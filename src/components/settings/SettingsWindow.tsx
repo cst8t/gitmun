@@ -1,9 +1,12 @@
+import {OpenAiLogo} from "@phosphor-icons/react";
+import {confirmAiPlan, getAiUsageDestination} from "../../features/ai/aiPlan";
+import {AiManageUsageButton} from "../../features/ai/AiManageUsageButton";
 import React, {useState, useEffect, useCallback, useRef} from "react";
 import {invoke} from "@tauri-apps/api/core";
-import {emit} from "@tauri-apps/api/event";
+import {emit, listen} from "@tauri-apps/api/event";
 import {getCurrentWindow} from "@tauri-apps/api/window";
 import {open as openDialog} from "@tauri-apps/plugin-dialog";
-import {openPath} from "@tauri-apps/plugin-opener";
+import {openPath, openUrl} from "@tauri-apps/plugin-opener";
 import {platform} from "@tauri-apps/plugin-os";
 import {useTranslation} from "react-i18next";
 import type {TFunction} from "i18next";
@@ -26,6 +29,7 @@ import type {
     ThemeMode,
     UiTextScale
 } from "../../types";
+import {connectChatGpt, disconnectChatGpt, cancelAiOperation} from "../../features/ai";
 import type {AiApiStyle, AiAuthMode, AiModelInfo, AiModelSort, AiUsageRecord, OpenRouterSettings} from "../../features/ai";
 import {
     getAppUpdateChannel,
@@ -108,6 +112,7 @@ const BEDROCK_RUNTIME_ENDPOINTS = BEDROCK_RUNTIME_REGIONS.map(
     region => `https://bedrock-runtime.${region}.amazonaws.com`,
 );
 const AI_PROVIDER_ENDPOINTS: Partial<Record<AiProvider, string>> = {
+    ChatGpt: DEFAULT_OPENAI_ENDPOINT,
     Bedrock: DEFAULT_BEDROCK_ENDPOINT,
     AzureOpenAi: "",
     Claude: DEFAULT_CLAUDE_ENDPOINT,
@@ -308,6 +313,7 @@ function pricePerMillionToPerTokenOrNull(value: string): number | null {
 
 export function SettingsWindow() {
     const {t} = useTranslation("settings");
+    const {t: tAi} = useTranslation("ai");
     const [loadState, setLoadState] = useState<SettingsLoadState>({status: "loading"});
     const [tab, setTab] = useState<SettingsTab>("application");
     const useNativeWindowBar = true;
@@ -403,6 +409,7 @@ export function SettingsWindow() {
     const [aiGlobalExclusions, setAiGlobalExclusions] = useState("");
     const [aiConfiguration, setAiConfiguration] = useState<AiConfigurationView | null>(null);
     const aiProfileSelectionRef = useRef("");
+    const aiDraftRevisionRef = useRef(0);
     const [aiApiKey, setAiApiKeyState] = useState("");
     const [aiBedrockAccessKeyId, setAiBedrockAccessKeyId] = useState("");
     const [aiBedrockSecretAccessKey, setAiBedrockSecretAccessKey] = useState("");
@@ -411,6 +418,8 @@ export function SettingsWindow() {
     const [aiApiStyle, setAiApiStyle] = useState<AiApiStyle>("ChatCompletions");
     const [aiRequestPath, setAiRequestPath] = useState("");
     const [aiModelsPath, setAiModelsPath] = useState("");
+    const aiProviderRef = useRef(aiProvider);
+    aiProviderRef.current = aiProvider;
     const [aiAuthMode, setAiAuthMode] = useState<AiAuthMode>("Bearer");
     const [aiAuthHeader, setAiAuthHeader] = useState("");
     const [aiMaxTokensField, setAiMaxTokensField] = useState("");
@@ -429,6 +438,8 @@ export function SettingsWindow() {
     const [aiModelsHaveMore, setAiModelsHaveMore] = useState(false);
     const [aiModels, setAiModels] = useState<AiModelInfo[]>([]);
     const [discoveringAiModels, setDiscoveringAiModels] = useState(false);
+    const [chatGptOperation, setChatGptOperation] = useState("");
+    const chatGptAttemptRef = useRef("");
     const [connectingOpenRouter, setConnectingOpenRouter] = useState(false);
     const [aiUsageHistory, setAiUsageHistory] = useState<AiUsageRecord[]>([]);
     const [testingAi, setTestingAi] = useState(false);
@@ -452,6 +463,8 @@ export function SettingsWindow() {
         : aiApiKey.trim();
     const aiConfigurationMatchesProfile = aiProfileId !== "" && aiConfiguration?.selectedProfileId === aiProfileId;
     const aiHasStoredCredential = aiConfigurationMatchesProfile && Boolean(aiConfiguration?.hasApiKey);
+    const aiHasChatGptSession = aiConfigurationMatchesProfile && aiProvider === "ChatGpt"
+        && Boolean(aiConfiguration?.chatGptAccount?.signedIn && aiConfiguration.chatGptAccount.planEnabled);
     const aiCredentialManagedByEnvironment = aiConfigurationMatchesProfile && Boolean(aiConfiguration?.credentialManagedByEnvironment);
     const aiFieldManaged = useCallback((field: string) => aiConfigurationMatchesProfile
         && (aiConfiguration?.environmentFields ?? []).includes(field),
@@ -717,6 +730,8 @@ export function SettingsWindow() {
     }, []);
 
     const saveCurrentAiConfiguration = useCallback(async (): Promise<AiConfigurationView> => {
+        const selectionAtStart = aiProfileSelectionRef.current;
+        const revisionAtStart = aiDraftRevisionRef.current;
         let saved = await saveAiConfiguration({
             enabled: aiEnabled,
             profileId: aiProfileId || undefined,
@@ -737,6 +752,7 @@ export function SettingsWindow() {
             azureApiVersion: aiAzureApiVersion,
             apiKey: aiCredentialValue || undefined,
         });
+        if (aiProfileSelectionRef.current !== selectionAtStart || aiDraftRevisionRef.current !== revisionAtStart) return saved;
         setAiApiKeyState("");
         setAiConfiguration(saved);
         setAiEnabled(saved.enabled);
@@ -750,8 +766,21 @@ export function SettingsWindow() {
     }, [aiApiStyle, aiAuthHeader, aiAuthMode, aiAzureApiVersion, aiAzureDeployment, aiCommitMessageModel, aiCredentialValue, aiEnabled, aiEndpoint, aiMaxTokensField, aiModel, aiModelsPath, aiOpenRouter, aiProfileId, aiProfileName, aiProvider, aiReasoningPreference, aiRequestPath, aiSplitCommitModel]);
 
     const handleAiProviderChange = useCallback((provider: AiProvider) => {
+        aiDraftRevisionRef.current += 1;
         setAiProvider(provider);
+        setStatus("");
+        setAiConfiguration(current => current && ({...current, chatGptAccount: null, chatGptError: null}));
+        if (provider === "ChatGpt") {
+            setAiApiStyle("Responses");
+            setAiModel("");
+            setAiCommitMessageModel("");
+            setAiRequestPath("");
+            setAiModelsPath("");
+            setAiMaxTokensField("");
+            setAiApiKeyState("");
+        }
         setAiEndpoint(current => {
+            if (provider === "ChatGpt") return DEFAULT_OPENAI_ENDPOINT;
             const isKnownDefault = Object.values(AI_PROVIDER_ENDPOINTS).includes(current);
             if (!current || isKnownDefault) return AI_PROVIDER_ENDPOINTS[provider] ?? "";
             return current;
@@ -765,7 +794,10 @@ export function SettingsWindow() {
     const handleAiProfileChange = useCallback((profileId: string) => {
         const profile = aiConfiguration?.profiles.find(candidate => candidate.id === profileId);
         if (!profile) return;
+        aiDraftRevisionRef.current += 1;
+        const revision = aiDraftRevisionRef.current;
         aiProfileSelectionRef.current = profile.id;
+        setStatus("");
         setAiProfileId(profile.id);
         setAiProfileName(profile.name);
         setAiProvider(profile.provider === "Disabled" ? "OpenRouter" : profile.provider);
@@ -795,24 +827,29 @@ export function SettingsWindow() {
             ...current,
             selectedProfileId: profile.id,
             hasApiKey: false,
+            chatGptAccount: null,
+            chatGptError: null,
             credentialManagedByEnvironment: false,
             environmentFields: [],
         }));
         void getAiConfiguration(profile.id)
             .then(configuration => {
-                if (aiProfileSelectionRef.current === profile.id) {
+                if (aiProfileSelectionRef.current === profile.id && aiDraftRevisionRef.current === revision) {
                     setAiConfiguration(configuration);
                 }
             })
             .catch(error => {
-                if (aiProfileSelectionRef.current === profile.id) {
+                if (aiProfileSelectionRef.current === profile.id && aiDraftRevisionRef.current === revision) {
                     setStatus(localiseAiSettingsError(error, t));
                 }
             });
     }, [aiConfiguration, t]);
 
     const handleNewAiProfile = useCallback(() => {
+        aiDraftRevisionRef.current += 1;
         aiProfileSelectionRef.current = "";
+        setStatus("");
+        setAiConfiguration(current => current && ({...current, chatGptAccount: null, chatGptError: null}));
         setAiProfileId("");
         setAiProfileName("");
         setAiProvider("OpenRouter");
@@ -840,8 +877,15 @@ export function SettingsWindow() {
 
     const handleDeleteAiProfile = useCallback(async () => {
         if (!aiProfileId) return;
+        const revision = aiDraftRevisionRef.current;
         try {
+            const deletedProfile = aiConfiguration?.profiles.find(candidate => candidate.id === aiProfileId);
+            const disconnected = deletedProfile?.provider === "ChatGpt" ? await disconnectChatGpt(aiProfileId) : null;
             const configuration = await deleteAiProfile(aiProfileId);
+            await emit("ai-configuration-updated");
+            if (aiProfileSelectionRef.current !== aiProfileId || aiDraftRevisionRef.current !== revision) return;
+            aiDraftRevisionRef.current += 1;
+            if (disconnected && !disconnected.revocationConfirmed) setStatus(t("status.aiChatGptRevocationUnconfirmed"));
             setAiConfiguration(configuration);
             setAiEnabled(configuration.enabled);
             aiProfileSelectionRef.current = configuration.selectedProfileId;
@@ -868,7 +912,7 @@ export function SettingsWindow() {
         } catch (error) {
             setStatus(localiseAiSettingsError(error, t));
         }
-    }, [aiProfileId, t]);
+    }, [aiConfiguration, aiProfileId, t]);
 
     const handleDiscoverAiModels = useCallback(async (requestedPage = 1) => {
         setDiscoveringAiModels(true);
@@ -877,13 +921,13 @@ export function SettingsWindow() {
                 search: aiModelSearch,
                 page: requestedPage,
                 pageSize: 100,
-                programmingOnly: aiProgrammingModelsOnly,
-                author: aiModelAuthor,
-                hostingProvider: aiModelHostingProvider,
-                minimumContextLength: positiveNumberOrNull(aiModelMinimumContext),
-                maximumPromptPrice: pricePerMillionToPerTokenOrNull(aiModelMaximumPromptPrice),
-                maximumCompletionPrice: pricePerMillionToPerTokenOrNull(aiModelMaximumCompletionPrice),
-                zdrOnly: aiZdrModelsOnly,
+                programmingOnly: aiProvider === "ChatGpt" ? false : aiProgrammingModelsOnly,
+                author: aiProvider === "ChatGpt" ? "" : aiModelAuthor,
+                hostingProvider: aiProvider === "ChatGpt" ? "" : aiModelHostingProvider,
+                minimumContextLength: aiProvider === "ChatGpt" ? null : positiveNumberOrNull(aiModelMinimumContext),
+                maximumPromptPrice: aiProvider === "ChatGpt" ? null : pricePerMillionToPerTokenOrNull(aiModelMaximumPromptPrice),
+                maximumCompletionPrice: aiProvider === "ChatGpt" ? null : pricePerMillionToPerTokenOrNull(aiModelMaximumCompletionPrice),
+                zdrOnly: aiProvider === "ChatGpt" ? false : aiZdrModelsOnly,
                 sort: aiModelSort,
             };
             const page = await discoverAiModelsDraft({
@@ -1001,6 +1045,109 @@ export function SettingsWindow() {
         }
     }, [aiProfileId, t]);
 
+    useEffect(() => {
+        let active = true;
+        let requestRevision = 0;
+        const subscriptions = ["ai-configuration-updated", "instance-settings-updated"].map(event => listen(event, () => {
+            const profileId = aiProfileSelectionRef.current;
+            const revision = aiDraftRevisionRef.current;
+            const request = ++requestRevision;
+            if (!profileId) return;
+            void getAiConfiguration(profileId).then(configuration => {
+                if (active && request === requestRevision && aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision && configuration.provider === aiProviderRef.current) setAiConfiguration(configuration);
+            }).catch(error => { if (active && request === requestRevision && aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) setStatus(localiseAiSettingsError(error, t)); });
+        }).catch(() => () => {}));
+        return () => { active = false; for (const subscription of subscriptions) void subscription.then(remove => remove()).catch(() => {}); };
+    }, [t]);
+
+    const applyChatGptConfiguration = async (configuration: AiConfigurationView, profileId: string, revision: number) => {
+        if (aiProfileSelectionRef.current !== profileId || aiDraftRevisionRef.current !== revision) return;
+        setAiConfiguration(configuration);
+        setAiModel(configuration.model);
+        setAiCommitMessageModel(configuration.commitMessageModel);
+        setAiModels([]);
+        if (!configuration.chatGptAccount?.signedIn || !configuration.chatGptAccount.planEnabled) return;
+        await confirmAiPlan(configuration, tAi);
+        if (aiProfileSelectionRef.current !== profileId || aiDraftRevisionRef.current !== revision) return;
+        setDiscoveringAiModels(true);
+        try {
+            const page = await discoverAiModelsDraft({
+                profileId, provider: "ChatGpt", endpoint: DEFAULT_OPENAI_ENDPOINT,
+                model: configuration.model, reasoningPreference: configuration.reasoningPreference,
+                apiStyle: "Responses",
+            }, {search: "", page: 1, pageSize: 100, programmingOnly: false, author: "", hostingProvider: "", minimumContextLength: null, maximumPromptPrice: null, maximumCompletionPrice: null, zdrOnly: false, sort: "Popularity"});
+            if (aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) {
+                setAiModels(page.models);
+                setAiModelPage(page.page);
+                setAiModelsHaveMore(page.hasMore);
+            }
+        } finally { setDiscoveringAiModels(false); }
+    };
+
+    const handleChatGptConnect = async (reconsent = false) => {
+        aiDraftRevisionRef.current += 1;
+        const revision = aiDraftRevisionRef.current;
+        const operationId = `chatgpt-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        chatGptAttemptRef.current = operationId;
+        setChatGptOperation(operationId);
+        try {
+            const saved = await saveCurrentAiConfiguration();
+            if (chatGptAttemptRef.current !== operationId) return;
+            const profileId = saved.selectedProfileId;
+            const configuration = await connectChatGpt(profileId, reconsent, t("notes.aiChatGptCallback"), operationId);
+            await applyChatGptConfiguration(configuration, profileId, revision);
+            await emit("ai-configuration-updated");
+            if (aiDraftRevisionRef.current === revision && chatGptAttemptRef.current === operationId) setStatus(t("status.aiChatGptConnected"));
+        } catch (error) {
+            if (aiDraftRevisionRef.current === revision && chatGptAttemptRef.current === operationId) setStatus(localiseAiSettingsError(error, t));
+        }
+        finally {
+            if (chatGptAttemptRef.current === operationId) {
+                chatGptAttemptRef.current = "";
+                setChatGptOperation("");
+            }
+        }
+    };
+
+    const handleChatGptCancel = () => {
+        const operationId = chatGptAttemptRef.current;
+        chatGptAttemptRef.current = "";
+        setChatGptOperation("");
+        if (operationId) void cancelAiOperation(operationId).catch(error => {
+            if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "operationNotFound") setStatus(localiseAiSettingsError(error, t));
+        });
+    };
+
+    const handleChatGptDisconnect = async () => {
+        aiDraftRevisionRef.current += 1;
+        const revision = aiDraftRevisionRef.current;
+        const profileId = aiProfileId;
+        setChatGptOperation(`disconnect-${profileId}`);
+        try {
+            const result = await disconnectChatGpt(profileId);
+            if (aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) {
+                setStatus(t(result.revocationConfirmed ? "status.aiChatGptDisconnected" : "status.aiChatGptRevocationUnconfirmed"));
+            }
+            await emit("ai-configuration-updated");
+        } catch (error) {
+            if (aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) setStatus(localiseAiSettingsError(error, t));
+        } finally {
+            try {
+                const configuration = await getAiConfiguration(profileId);
+                if (aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) {
+                    setAiConfiguration(configuration);
+                    setAiModel(configuration.model);
+                    setAiCommitMessageModel(configuration.commitMessageModel);
+                    setAiSplitCommitModel(Boolean(configuration.commitMessageModel));
+                    setAiModels([]);
+                }
+            } catch (error) {
+                if (aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) setStatus(localiseAiSettingsError(error, t));
+            }
+            setChatGptOperation("");
+        }
+    };
+
     const handleConnectOpenRouter = useCallback(async () => {
         setConnectingOpenRouter(true);
         setStatus(t("status.aiOpenRouterConnecting"));
@@ -1035,6 +1182,7 @@ export function SettingsWindow() {
     }, [aiCredentialValue, saveCurrentAiConfiguration, t]);
 
     const handleTestAiConnection = useCallback(async () => {
+        const revision = aiDraftRevisionRef.current;
         setTestingAi(true);
         try {
             const result = await testAiConnectionDraft({
@@ -1058,9 +1206,9 @@ export function SettingsWindow() {
                 apiKey: aiCredentialValue || undefined,
             });
             const tokenCount = (result.usage.inputTokens ?? 0) + (result.usage.outputTokens ?? 0);
-            setStatus(t("status.aiConnectionSucceeded", {count: tokenCount}));
+            if (aiDraftRevisionRef.current === revision) setStatus(t("status.aiConnectionSucceeded", {count: tokenCount}));
         } catch (error) {
-            setStatus(t("status.aiConnectionFailed", {message: localiseAiSettingsError(error, t)}));
+            if (aiDraftRevisionRef.current === revision) setStatus(t("status.aiConnectionFailed", {message: localiseAiSettingsError(error, t)}));
         } finally {
             setTestingAi(false);
         }
@@ -2040,6 +2188,7 @@ export function SettingsWindow() {
                             >
                                 <option value="Bedrock">{t("options.aiProviderBedrock")}</option>
                                 <option value="AzureOpenAi">{t("options.aiProviderAzure")}</option>
+                                <option value="ChatGpt">{t("options.aiProviderChatGpt")}</option>
                                 <option value="Claude">{t("options.aiProviderClaude")}</option>
                                 <option value="GoogleGemini">{t("options.aiProviderGemini")}</option>
                                 <option value="LmStudio">{t("options.aiProviderLmStudio")}</option>
@@ -2102,6 +2251,26 @@ export function SettingsWindow() {
                                         </div>
                                     </>
                                 )}
+                                {aiProvider === "ChatGpt" && (
+                                    <div className="settings-window__row">
+                                        <div className="settings-window__label">{t("labels.aiChatGptAccount")}</div>
+                                        {aiConfiguration?.chatGptAccount && <div className="settings-window__section-note">{aiConfiguration.chatGptAccount.label}</div>}
+                                        <div className="settings-window__section-note">{aiConfiguration?.chatGptAccount ? t(aiConfiguration.chatGptAccount.signedIn ? (aiConfiguration.chatGptAccount.planEnabled ? "notes.aiChatGptConnected" : "notes.aiChatGptPlanDisabled") : "notes.aiChatGptSignedOut") : t("notes.aiChatGptSignIn")}</div>
+                                        <div className="settings-window__section-note">{t("notes.aiChatGptProfile")}</div>
+                                        {aiConfiguration?.chatGptError && <div className="settings-window__section-note" role="alert">{localiseAiSettingsError(aiConfiguration.chatGptError, t)}</div>}
+                                        {chatGptOperation.startsWith("chatgpt-") && <div className="settings-window__section-note" role="status">{t("notes.aiChatGptConnecting")}</div>}
+                                        <div className="settings-window__inline-controls">
+                                            {!aiConfiguration?.chatGptAccount?.signedIn && <button type="button" data-oai-siwc-button className="settings-window__btn settings-window__chatgpt-button" disabled={Boolean(chatGptOperation)} onClick={() => void handleChatGptConnect()}><OpenAiLogo size={18} aria-hidden="true"/>{t("actions.aiChatGptContinue")}</button>}
+                                            {aiConfiguration?.chatGptAccount?.signedIn && <>
+                                                <button type="button" className="settings-window__btn settings-window__btn--secondary" disabled={Boolean(chatGptOperation)} onClick={() => void handleChatGptConnect(!aiConfiguration.chatGptAccount!.planEnabled)}>{t(aiConfiguration.chatGptAccount.planEnabled ? "actions.aiChatGptReconnect" : "actions.aiChatGptEnable")}</button>
+                                                <button type="button" className="settings-window__btn settings-window__btn--secondary" disabled={Boolean(chatGptOperation)} onClick={() => void handleChatGptDisconnect()}>{t("actions.aiChatGptDisconnect")}</button>
+                                            </>}
+                                            {chatGptOperation.startsWith("chatgpt-") && <button type="button" className="settings-window__btn settings-window__btn--secondary" onClick={handleChatGptCancel}>{t("actions.aiChatGptCancel")}</button>}
+                                            <AiManageUsageButton key={aiProfileId} destination={getAiUsageDestination(aiProvider)} accountId={aiConfiguration?.chatGptAccount?.id} className="settings-window__btn settings-window__btn--secondary"/>
+                                        </div>
+                                    </div>
+                                )}
+                                {aiProvider !== "ChatGpt" && (
                                 <div className="settings-window__row">
                                     <label className="settings-window__label" htmlFor="settings-ai-key">
                                         {aiProvider === "OpenRouter" || (aiProvider === "Bedrock" && aiAuthMode === "AwsSigV4") ? t("labels.aiAuthentication") : t("labels.aiApiKey")}
@@ -2182,7 +2351,8 @@ export function SettingsWindow() {
                                     </div>
                                 </div>
 
-                                {aiProvider !== "Bedrock" && (
+                                )}
+                                {aiProvider !== "Bedrock" && aiProvider !== "ChatGpt" && (
                                 <div className="settings-window__row">
                                     <label className="settings-window__label" htmlFor="settings-ai-endpoint">{t("labels.aiEndpoint")}</label>
                                     <input
@@ -2521,7 +2691,7 @@ export function SettingsWindow() {
                                     type="button"
                                     className="settings-window__btn settings-window__btn--secondary settings-window__btn--full-width"
                                     onClick={handleTestAiConnection}
-                                    disabled={testingAi || !aiEndpoint.trim() || !aiModel.trim() || (!aiKeyOptional && !aiCredentialValue && !aiHasStoredCredential)}
+                                    disabled={testingAi || !aiEndpoint.trim() || !aiModel.trim() || (!aiKeyOptional && !aiCredentialValue && !aiHasStoredCredential && !aiHasChatGptSession)}
                                 >
                                     {testingAi ? t("actions.testingAi") : t("actions.testAi")}
                                 </button>
@@ -2614,6 +2784,7 @@ export function SettingsWindow() {
                                 )}
                             </div>
 
+                            {aiProvider === "ChatGpt" ? <div className="settings-window__section-note">{t("notes.aiChatGptOutputLimit")}</div> : <>
                             <div className="settings-window__row">
                                 <label className="settings-window__label" htmlFor="settings-ai-commit-max-tokens">
                                     {t("labels.aiCommitMessageMaxTokens")}
@@ -2657,6 +2828,7 @@ export function SettingsWindow() {
                                 />
                                 <div className="settings-window__section-note">{t("notes.aiOutputTokens")}</div>
                             </div>
+                            </>}
                         </section>
                     )}
 
@@ -2682,7 +2854,7 @@ export function SettingsWindow() {
                         {aiUsageHistory.length === 0 ? (
                             <div className="settings-window__note">{t("notes.aiUsageEmpty")}</div>
                         ) : (
-                            <div className="settings-window__model-results">
+                            <div className="settings-window__usage-history">
                                 {aiUsageHistory.slice().reverse().map((record, index) => (
                                     <div className="settings-window__usage-record" key={`${record.timestamp}-${record.requestId ?? index}`}>
                                         <strong>{record.task} · {record.provider} · {record.model}</strong>
@@ -2699,6 +2871,7 @@ export function SettingsWindow() {
                                                 requestId: record.requestId ?? t("notes.aiModelUnknown"),
                                             })}</span>
                                         )}
+                                        <AiManageUsageButton destination={getAiUsageDestination(record.provider)} className="settings-window__btn settings-window__btn--secondary"/>
                                     </div>
                                 ))}
                             </div>

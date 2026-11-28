@@ -1,3 +1,6 @@
+import {AiPlanStatus} from "./AiPlanStatus";
+import {confirmAiPlan} from "./aiPlan";
+import {AiExcludedFilesNotice} from "./AiExcludedFilesNotice";
 import {useEffect, useRef, useState} from "react";
 import {useTranslation} from "react-i18next";
 import {listen} from "@tauri-apps/api/event";
@@ -111,6 +114,7 @@ export function AiCommitComposerDialog({repoPath, subjectLimit, workflow, existi
         onBusyChange(true);
         setError(null);
         try {
+            if (!await confirmAiPlan(await getAiConfiguration(), t)) return;
             const result = await generateAiCommitMessages({
                 repoPath,
                 subjectLimit,
@@ -203,6 +207,7 @@ export function AiCommitComposerDialog({repoPath, subjectLimit, workflow, existi
                 </header>
 
                 <div className="ai-dialog__content ai-commit-composer">
+                    <AiPlanStatus/>
                     {contextPreview && (
                         <section className="ai-context-preview">
                             <h3>{t("context.title")}</h3>
@@ -223,6 +228,7 @@ export function AiCommitComposerDialog({repoPath, subjectLimit, workflow, existi
                                 <summary>{t("context.files", {count: contextPreview.files.length})}</summary>
                                 <ul>{contextPreview.files.map(file => <li key={file}>{file}</li>)}</ul>
                             </details>
+                            <AiExcludedFilesNotice files={contextPreview.excludedFiles}/>
                         </section>
                     )}
 

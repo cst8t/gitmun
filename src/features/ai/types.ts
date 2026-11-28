@@ -1,5 +1,6 @@
 export type AiProvider =
     | "Disabled"
+    | "ChatGpt"
     | "OpenAi"
     | "Claude"
     | "Bedrock"
@@ -43,6 +44,8 @@ export type AiProfile = {
     id: string;
     name: string;
     provider: AiProvider;
+    chatGptAccountId?: string | null;
+    chatGptDisconnected?: boolean;
     endpoint: string;
     model: string;
     commitMessageModel: string;
@@ -110,7 +113,18 @@ export type AiUsageRecord = {
     status: string;
 };
 
+export type ChatGptAccountView = {
+    id: string;
+    label: string;
+    email: string | null;
+    signedIn: boolean;
+    planEnabled: boolean;
+    planNoticeAcknowledged: boolean;
+};
+
 export type AiConfigurationView = {
+    chatGptAccount?: ChatGptAccountView | null;
+    chatGptError?: AiError | null;
     enabled: boolean;
     selectedProfileId: string;
     profiles: AiProfile[];
@@ -256,6 +270,7 @@ export type AiContextPreview = {
     destinationAuthority: string;
     task: "commitMessage" | "conflictResolution" | "stagedReview" | "branchSummary" | "pullRequestDescription" | "releaseNotes";
     files: string[];
+    excludedFiles: string[];
     contextSizeKib: number;
     contextLimitKib: number;
     includesCommitHistory: boolean;
@@ -320,6 +335,11 @@ export type AiModelPage = {
 };
 
 export type AiErrorCode =
+    | "chatGptSignInRequired" | "chatGptPlanDisabled" | "chatGptNotEligible"
+    | "chatGptUsageLimit" | "chatGptUnavailable" | "chatGptUnsupportedCapability"
+    | "chatGptInvalidCallback" | "chatGptOAuthDenied" | "chatGptOAuthTimedOut"
+    | "chatGptIdentityInvalid" | "chatGptStorageFailed" | "chatGptConfigurationInvalid"
+    | "chatGptModelUnavailable" | "chatGptOAuthFailed"
     | "apiKeyInvalid"
     | "notConfigured"
     | "extensionDisabled"
@@ -365,6 +385,7 @@ export type AiErrorCode =
     | "noConflictMarkers"
     | "noConflictRegionsSelected"
     | "noChanges"
+    | "noEligibleChanges"
     | "noStagedChanges"
     | "noUnmergedIndex"
     | "operationAlreadyActive"

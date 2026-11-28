@@ -2,11 +2,12 @@
 
 pub(crate) mod aws_sigv4;
 pub(crate) mod bedrock;
+pub(crate) mod chatgpt;
 pub(crate) mod claude;
 pub(crate) mod openai;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -53,6 +54,7 @@ impl AiTask {
 #[derive(Clone)]
 pub(crate) struct AiRuntime {
     pub(crate) client: Client,
+    pub(crate) chatgpt: OnceLock<Arc<super::chatgpt::ChatGptAccounts>>,
     structured_output_modes: Arc<Mutex<HashMap<String, AiStructuredOutputMode>>>,
 }
 
@@ -67,6 +69,7 @@ impl AiRuntime {
             .map_err(|_| AiError::new("network"))?;
         Ok(Self {
             client,
+            chatgpt: OnceLock::new(),
             structured_output_modes: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -792,6 +795,21 @@ pub(crate) async fn send_provider_request(
     adapter: &dyn ProtocolAdapter,
     extension: Option<&dyn OpenAiCompatibleExtension>,
 ) -> Result<ProviderAttempt, AiError> {
+    if configuration.provider == AiProvider::ChatGpt {
+        return chatgpt::send_request(
+            runtime,
+            configuration,
+            system_prompt,
+            user_prompt,
+            effort,
+            task,
+            output_contract,
+            structured_output_mode,
+            budget,
+            cancellation,
+        )
+        .await;
+    }
     let endpoint = endpoint_with_path(configuration, &configuration.request_path)?;
     let body = adapter.request_body(
         configuration,

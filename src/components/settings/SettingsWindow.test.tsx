@@ -1,16 +1,25 @@
 // @vitest-environment jsdom
 import React from "react";
-import {fireEvent, render, screen, waitFor} from "@testing-library/react";
+import {act, fireEvent, render, screen, waitFor, within} from "@testing-library/react";
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
 import type {Settings} from "../../types";
 import "../../i18n";
 
 const mocks = vi.hoisted(() => ({
     close: vi.fn(),
+    message: vi.fn(async () => {}),
+    openUrl: vi.fn(async () => {}),
     connectOpenRouter: vi.fn(),
+    deleteAiProfile: vi.fn(),
+    testAiConnectionDraft: vi.fn(async () => ({
+        effortCapability: {status: "accepted"},
+        usage: {inputTokens: 1, outputTokens: 1, reasoningTokens: null},
+        requestId: null,
+    })),
     discoverAiModelDetailsDraft: vi.fn(),
     discoverAiModelsDraft: vi.fn(),
     emit: vi.fn(async () => {}),
+    listeners: new Map<string, () => void>(),
     getAppUpdateChannel: vi.fn(async () => "SystemManaged"),
     getAiConfiguration: vi.fn(),
     openDialog: vi.fn(),
@@ -116,12 +125,15 @@ const defaultInvoke = async (command: string) => {
 mocks.invoke.mockImplementation(defaultInvoke);
 
 vi.mock("@tauri-apps/api/core", () => ({invoke: mocks.invoke}));
-vi.mock("@tauri-apps/api/event", () => ({emit: mocks.emit}));
+vi.mock("@tauri-apps/api/event", () => ({emit: mocks.emit, listen: vi.fn(async (event, callback) => {
+    mocks.listeners.set(event, callback);
+    return () => { mocks.listeners.delete(event); };
+})}));
 vi.mock("@tauri-apps/api/window", () => ({
     getCurrentWindow: () => ({close: mocks.close}),
 }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({open: mocks.openDialog}));
-vi.mock("@tauri-apps/plugin-opener", () => ({openPath: mocks.openPath}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({open: mocks.openDialog, message: mocks.message}));
+vi.mock("@tauri-apps/plugin-opener", () => ({openPath: mocks.openPath, openUrl: mocks.openUrl}));
 vi.mock("@tauri-apps/plugin-os", () => ({platform: () => "linux"}));
 vi.mock("../../api/commands", () => ({
     clearAiApiKey: vi.fn(async () => ({
@@ -129,6 +141,7 @@ vi.mock("../../api/commands", () => ({
         effortCapability: {status: "unknown"}, hasApiKey: false, configured: false, insecureTransport: false,
     })),
     connectOpenRouter: mocks.connectOpenRouter,
+    deleteAiProfile: mocks.deleteAiProfile,
     getAiConfiguration: mocks.getAiConfiguration,
     getAppUpdateChannel: mocks.getAppUpdateChannel,
     getConfigFilePath: vi.fn(async () => "/home/conor/.config/gitmun/config.toml"),
@@ -157,11 +170,7 @@ vi.mock("../../api/commands", () => ({
         usage: {inputTokens: 1, outputTokens: 1, reasoningTokens: null},
         requestId: null,
     })),
-    testAiConnectionDraft: vi.fn(async () => ({
-        effortCapability: {status: "accepted"},
-        usage: {inputTokens: 1, outputTokens: 1, reasoningTokens: null},
-        requestId: null,
-    })),
+    testAiConnectionDraft: mocks.testAiConnectionDraft,
 }));
 
 import {SettingsWindow} from "./SettingsWindow";
@@ -174,6 +183,8 @@ function openAiSettings() {
 
 describe("SettingsWindow", () => {
     beforeEach(() => {
+        mocks.saveAiConfiguration.mockReset();
+        mocks.testAiConnectionDraft.mockReset();
         mocks.getAiConfiguration.mockReset();
         mocks.getAiConfiguration.mockResolvedValue({
             provider: "Disabled", endpoint: "", model: "", reasoningPreference: "Automatic",
@@ -211,9 +222,13 @@ describe("SettingsWindow", () => {
             environmentFields: [],
             consentRequired: true,
         });
+        mocks.deleteAiProfile.mockReset();
         mocks.invoke.mockClear();
         mocks.invoke.mockImplementation(defaultInvoke);
         mocks.emit.mockClear();
+        mocks.message.mockClear();
+        mocks.openUrl.mockReset();
+        mocks.openUrl.mockResolvedValue(undefined);
         mocks.getAppUpdateChannel.mockClear();
         mocks.getAppUpdateChannel.mockResolvedValue("SystemManaged");
         mocks.close.mockClear();
@@ -322,6 +337,7 @@ describe("SettingsWindow", () => {
         expect(Array.from(provider.options, option => option.text)).toEqual([
             "Amazon Bedrock",
             "Azure OpenAI",
+            "ChatGPT",
             "Claude",
             "Google Gemini",
             "LM Studio",
@@ -504,6 +520,302 @@ describe("SettingsWindow", () => {
                 maximumCompletionPrice: 0.0000022,
             }),
         );
+    });
+
+    it("shows usage management for the selected provider and clears a failed launch on retry", async () => {
+        mocks.openUrl.mockRejectedValueOnce(new Error("opener denied"));
+        render(<SettingsWindow/>);
+        await screen.findByLabelText("Terminal");
+        openAiSettings();
+
+        expect(screen.queryByRole("button", {name: "Manage usage"})).not.toBeInTheDocument();
+        fireEvent.change(screen.getByLabelText("AI provider"), {target: {value: "ChatGpt"}});
+        fireEvent.click(screen.getByRole("button", {name: "Manage usage"}));
+        expect(await screen.findByRole("alert")).toHaveTextContent("Could not open ChatGPT usage settings. Open https://chatgpt.com/settings/usage in your browser.");
+        fireEvent.click(screen.getByRole("button", {name: "Manage usage"}));
+        await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+        expect(mocks.openUrl).toHaveBeenCalledTimes(2);
+        expect(mocks.openUrl).toHaveBeenLastCalledWith("https://chatgpt.com/settings/usage");
+
+        mocks.openUrl.mockRejectedValueOnce(new Error("opener denied"));
+        fireEvent.click(screen.getByRole("button", {name: "Manage usage"}));
+        await screen.findByRole("alert");
+        fireEvent.change(screen.getByLabelText("AI provider"), {target: {value: "OpenAi"}});
+        expect(screen.queryByRole("button", {name: "Manage usage"})).not.toBeInTheDocument();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        fireEvent.change(screen.getByLabelText("AI provider"), {target: {value: "ChatGpt"}});
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("uses each history record's provider for its usage action", async () => {
+        const record = {timestamp: 1, profileId: "profile", model: "model", task: "commit", durationMs: 10, inputTokens: 1, outputTokens: 2, reasoningTokens: null, cachedTokens: null, cost: null, byok: null, requestId: null, generationId: null, routedProvider: null, routedModel: null, diagnostic: null, status: "success"};
+        const settingsWithHistory = {...settings, extensions: {ai: {...settings.extensions.ai, usageHistory: [
+            {...record, provider: "ChatGpt"},
+            {...record, timestamp: 2, provider: "OpenAi"},
+        ]}}};
+        mocks.invoke.mockImplementation(async command => command === "get_settings" ? settingsWithHistory : defaultInvoke(command));
+        render(<SettingsWindow/>);
+        await screen.findByLabelText("Terminal");
+        openAiSettings();
+        fireEvent.change(screen.getByLabelText("AI provider"), {target: {value: "OpenAi"}});
+
+        const chatRecord = screen.getByText("commit · ChatGpt · model").parentElement!;
+        const otherRecord = screen.getByText("commit · OpenAi · model").parentElement!;
+        expect(within(otherRecord).queryByRole("button", {name: "Manage usage"})).not.toBeInTheDocument();
+        fireEvent.click(within(chatRecord).getByRole("button", {name: "Manage usage"}));
+        await waitFor(() => expect(mocks.openUrl).toHaveBeenCalledWith("https://chatgpt.com/settings/usage"));
+        expect(screen.getAllByRole("button", {name: "Manage usage"})).toHaveLength(1);
+    });
+
+    it("connects ChatGPT with an explicit profile and refreshes account models", async () => {
+        const profile = {id: "chatgpt-profile", name: "ChatGPT profile", provider: "ChatGpt", endpoint: "https://api.openai.com/v1", model: "", commitMessageModel: "", apiStyle: "Responses", requestPath: "", modelsPath: "", authMode: "Bearer", authHeader: "", maxTokensField: "", reasoningPreference: "Automatic", openRouter: {}};
+        const configuration = {...await mocks.getAiConfiguration(), enabled: true, provider: "ChatGpt", endpoint: profile.endpoint, selectedProfileId: profile.id, profiles: [profile], model: "", chatGptAccount: null};
+        const account = {id: "registration", label: "Account (workspace one)", email: "user@example.test", signedIn: true, planEnabled: true, planNoticeAcknowledged: false};
+        const connected = {...configuration, chatGptAccount: account};
+        mocks.getAiConfiguration.mockResolvedValue(configuration);
+        mocks.saveAiConfiguration.mockResolvedValueOnce(configuration);
+        mocks.invoke.mockImplementation(async command => {
+            if (command === "connect_chatgpt") return connected;
+            if (command === "acknowledge_chatgpt_plan") return undefined;
+            return defaultInvoke(command);
+        });
+        render(<SettingsWindow/>);
+        await screen.findByLabelText("Terminal");
+        openAiSettings();
+        await waitFor(() => expect(screen.getByLabelText("AI provider")).toHaveValue("ChatGpt"));
+        expect(screen.queryByLabelText("API key")).not.toBeInTheDocument();
+        expect(screen.queryByLabelText("Base URL")).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", {name: "Continue with ChatGPT"}));
+        await screen.findByText("ChatGPT account connected.");
+        fireEvent.change(screen.getByLabelText("Model"), {target: {value: "available-model"}});
+        await waitFor(() => expect(screen.getByRole("button", {name: "Test connection"})).toBeEnabled());
+        expect(mocks.invoke).toHaveBeenCalledWith("connect_chatgpt", expect.objectContaining({profileId: profile.id, reconsent: false, operationId: expect.stringMatching(/^chatgpt-/)}));
+        expect(mocks.invoke).toHaveBeenCalledWith("acknowledge_chatgpt_plan", {accountId: account.id});
+        expect(mocks.message).toHaveBeenCalledWith(expect.stringContaining("ChatGPT plan or credits"), expect.objectContaining({okLabel: "Got it"}));
+        expect(mocks.discoverAiModelsDraft).toHaveBeenCalledWith(expect.objectContaining({profileId: profile.id, provider: "ChatGpt", apiStyle: "Responses"}), expect.objectContaining({programmingOnly: false, maximumPromptPrice: null}));
+        for (const button of screen.getAllByRole("button", {name: "Manage usage"})) fireEvent.click(button);
+        expect(mocks.openUrl).toHaveBeenCalledWith("https://chatgpt.com/settings/usage");
+    });
+
+    it("cancels ChatGPT sign-in while its profile is still being saved", async () => {
+        const configuration = {...await mocks.getAiConfiguration(), enabled: true, provider: "ChatGpt", selectedProfileId: "chat", profiles: [], model: "", chatGptAccount: null};
+        mocks.getAiConfiguration.mockResolvedValue(configuration);
+        let finishSave: ((value: typeof configuration) => void) | undefined;
+        mocks.saveAiConfiguration.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; }));
+        render(<SettingsWindow/>);
+        await screen.findByLabelText("Terminal");
+        openAiSettings();
+        fireEvent.click(await screen.findByRole("button", {name: "Continue with ChatGPT"}));
+        fireEvent.click(screen.getByRole("button", {name: "Cancel sign-in"}));
+        await act(async () => { finishSave?.(configuration); });
+        expect(mocks.invoke.mock.calls.some(([command]) => command === "connect_chatgpt")).toBe(false);
+        expect(screen.getByRole("button", {name: "Continue with ChatGPT"})).toBeEnabled();
+    });
+
+    it("keeps the selected profile when a ChatGPT browser callback finishes late", async () => {
+        const chat = {id: "chat", name: "ChatGPT profile", provider: "ChatGpt", endpoint: "https://api.openai.com/v1", model: "", commitMessageModel: "", apiStyle: "Responses", requestPath: "", modelsPath: "", authMode: "Bearer", authHeader: "", maxTokensField: "", reasoningPreference: "Automatic", openRouter: {}};
+        const other = {...chat, id: "other", name: "Other profile", provider: "OpenAi", endpoint: "https://api.openai.com/v1", model: "other-model", apiStyle: "ChatCompletions"};
+        const configuration = {...await mocks.getAiConfiguration(), enabled: true, provider: "ChatGpt", selectedProfileId: chat.id, profiles: [chat, other], model: "", chatGptAccount: null};
+        const otherConfiguration = {...configuration, selectedProfileId: other.id, provider: other.provider, model: other.model};
+        mocks.getAiConfiguration.mockImplementation(async profileId => profileId === other.id ? otherConfiguration : configuration);
+        mocks.saveAiConfiguration.mockResolvedValueOnce(configuration);
+        let finish: ((value: unknown) => void) | undefined;
+        mocks.invoke.mockImplementation(command => {
+            if (command === "connect_chatgpt") return new Promise(resolve => { finish = resolve; });
+            return Promise.resolve(defaultInvoke(command));
+        });
+        render(<SettingsWindow/>);
+        await screen.findByLabelText("Terminal");
+        openAiSettings();
+        fireEvent.click(await screen.findByRole("button", {name: "Continue with ChatGPT"}));
+        await waitFor(() => expect(finish).toBeDefined());
+        fireEvent.change(screen.getByLabelText("Profile"), {target: {value: other.id}});
+        await waitFor(() => expect(screen.getByLabelText("AI provider")).toHaveValue("OpenAi"));
+        await act(async () => { finish?.({...configuration, chatGptAccount: {id: "account", signedIn: true, planEnabled: false}}); });
+        expect(screen.queryByText("ChatGPT account connected.")).not.toBeInTheDocument();
+        expect(screen.getByLabelText("AI provider")).toHaveValue("OpenAi");
+        expect(screen.getByLabelText("Model")).toHaveValue("other-model");
+    });
+
+    describe("profile ChatGPT connections", () => {
+        const account = {id: "registration", label: "Profile account", email: "user@example.test", signedIn: true, planEnabled: true, planNoticeAcknowledged: true};
+        let configuration: Awaited<ReturnType<typeof mocks.getAiConfiguration>>;
+        let disconnected: boolean;
+
+        beforeEach(async () => {
+            disconnected = false;
+            const profile = {id: "chat-profile", name: "ChatGPT profile", provider: "ChatGpt", model: "chat-model", commitMessageModel: "commit-model"};
+            configuration = {...await mocks.getAiConfiguration(), enabled: true, selectedProfileId: profile.id, profiles: [profile], provider: "ChatGpt", endpoint: "https://api.openai.com/v1", model: profile.model, commitMessageModel: profile.commitMessageModel, chatGptAccount: account};
+            mocks.getAiConfiguration.mockImplementation(async () => disconnected
+                ? {...configuration, chatGptAccount: {...account, signedIn: false, planEnabled: false}, model: "", commitMessageModel: "", configured: false}
+                : configuration);
+            mocks.invoke.mockImplementation(async command => {
+                if (command === "disconnect_chatgpt") {
+                    disconnected = true;
+                    return {revocationConfirmed: true};
+                }
+                if (command === "connect_chatgpt") return configuration;
+                return defaultInvoke(command);
+            });
+        });
+
+        it("shows only this profile's connection without an account picker", async () => {
+            render(<SettingsWindow/>);
+            await screen.findByLabelText("Terminal");
+            openAiSettings();
+            expect(screen.getByText(account.label)).toBeInTheDocument();
+            expect(screen.queryByRole("combobox", {name: "ChatGPT account"})).not.toBeInTheDocument();
+            expect(screen.queryByRole("button", {name: "Add another account"})).not.toBeInTheDocument();
+            expect(screen.getByRole("button", {name: "Reconnect"})).toBeEnabled();
+            expect(screen.getByRole("button", {name: "Disconnect"})).toBeEnabled();
+        });
+
+        it("disconnects only the selected profile and clears model choices", async () => {
+            render(<SettingsWindow/>);
+            await screen.findByLabelText("Terminal");
+            openAiSettings();
+            fireEvent.click(screen.getByRole("button", {name: "Disconnect"}));
+            await screen.findByText("ChatGPT disconnected from this profile.");
+            expect(mocks.invoke).toHaveBeenCalledWith("disconnect_chatgpt", {profileId: "chat-profile"});
+            expect(screen.getByText(account.label)).toBeInTheDocument();
+            expect(screen.getByRole("button", {name: "Continue with ChatGPT"})).toBeEnabled();
+            expect(screen.queryByRole("button", {name: "Disconnect"})).not.toBeInTheDocument();
+            expect(screen.getByLabelText("Model")).toHaveValue("");
+            expect(screen.getByLabelText("Use a different model for commit messages")).not.toBeChecked();
+        });
+
+        it("reports local disconnect when remote sign-out cannot be confirmed", async () => {
+            mocks.invoke.mockImplementation(async command => {
+                if (command === "disconnect_chatgpt") { disconnected = true; return {revocationConfirmed: false}; }
+                return defaultInvoke(command);
+            });
+            render(<SettingsWindow/>);
+            await screen.findByLabelText("Terminal");
+            openAiSettings();
+            fireEvent.click(screen.getByRole("button", {name: "Disconnect"}));
+            await screen.findByText("Disconnected this profile locally. Remote sign-out could not be confirmed; disconnect Gitmun in ChatGPT settings if needed.");
+            expect(screen.getByRole("button", {name: "Continue with ChatGPT"})).toBeEnabled();
+        });
+
+        it("preserves the displayed connection when disconnect fails", async () => {
+            mocks.invoke.mockImplementation(async command => {
+                if (command === "disconnect_chatgpt") throw {code: "credentialStoreUnavailable"};
+                return defaultInvoke(command);
+            });
+            render(<SettingsWindow/>);
+            await screen.findByLabelText("Terminal");
+            openAiSettings();
+            fireEvent.click(screen.getByRole("button", {name: "Disconnect"}));
+            await screen.findByText("The operating system credential store is unavailable.");
+            expect(screen.getByText(account.label)).toBeInTheDocument();
+            expect(screen.getByRole("button", {name: "Disconnect"})).toBeEnabled();
+        });
+
+        it("reconnects using the profile without accepting an account selection", async () => {
+            mocks.saveAiConfiguration.mockResolvedValueOnce(configuration);
+            render(<SettingsWindow/>);
+            await screen.findByLabelText("Terminal");
+            openAiSettings();
+            fireEvent.click(screen.getByRole("button", {name: "Reconnect"}));
+            await screen.findByText("ChatGPT account connected.");
+            expect(mocks.invoke).toHaveBeenCalledWith("connect_chatgpt", {
+                profileId: "chat-profile", reconsent: false,
+                callbackMessage: "You can return to Gitmun and close this window.",
+                operationId: expect.stringMatching(/^chatgpt-/),
+            });
+        });
+
+        it.each(["connect_chatgpt", "disconnect_chatgpt"])("keeps a changed-provider draft when %s finishes late", async command => {
+            if (command === "connect_chatgpt") mocks.saveAiConfiguration.mockResolvedValueOnce(configuration);
+            let finish: ((value: unknown) => void) | undefined;
+            mocks.invoke.mockImplementation(current => current === command
+                ? new Promise(resolve => { finish = resolve; })
+                : Promise.resolve(defaultInvoke(current)));
+            render(<SettingsWindow/>);
+            await screen.findByLabelText("Terminal");
+            openAiSettings();
+            fireEvent.click(screen.getByRole("button", {name: command === "connect_chatgpt" ? "Reconnect" : "Disconnect"}));
+            await waitFor(() => expect(finish).toBeDefined());
+            fireEvent.change(screen.getByLabelText("AI provider"), {target: {value: "OpenAi"}});
+            fireEvent.change(screen.getByLabelText("Model"), {target: {value: "new-provider-model"}});
+            await act(async () => { finish?.(command === "connect_chatgpt" ? configuration : {revocationConfirmed: true}); });
+            expect(screen.getByLabelText("AI provider")).toHaveValue("OpenAi");
+            expect(screen.getByLabelText("Model")).toHaveValue("new-provider-model");
+            expect(screen.queryByText("ChatGPT account connected.")).not.toBeInTheDocument();
+            expect(screen.queryByText("ChatGPT disconnected from this profile.")).not.toBeInTheDocument();
+        });
+
+        it("ignores an older configuration refresh after a newer disconnect status", async () => {
+            render(<SettingsWindow/>);
+            await screen.findByLabelText("Terminal");
+            openAiSettings();
+            let finishOlder: ((value: unknown) => void) | undefined;
+            let finishNewer: ((value: unknown) => void) | undefined;
+            mocks.getAiConfiguration.mockImplementationOnce(() => new Promise(resolve => { finishOlder = resolve; }))
+                .mockImplementationOnce(() => new Promise(resolve => { finishNewer = resolve; }));
+            act(() => {
+                mocks.listeners.get("ai-configuration-updated")?.();
+                mocks.listeners.get("instance-settings-updated")?.();
+            });
+            await act(async () => { finishNewer?.({...configuration, chatGptAccount: {...account, signedIn: false}}); });
+            expect(screen.getByRole("button", {name: "Continue with ChatGPT"})).toBeEnabled();
+            await act(async () => { finishOlder?.(configuration); });
+            expect(screen.getByRole("button", {name: "Continue with ChatGPT"})).toBeEnabled();
+            expect(screen.queryByRole("button", {name: "Disconnect"})).not.toBeInTheDocument();
+        });
+
+        it("disconnects a ChatGPT connection before deleting its profile", async () => {
+            mocks.deleteAiProfile.mockResolvedValueOnce({...configuration, enabled: false, selectedProfileId: "", profiles: [], provider: "Disabled", chatGptAccount: null});
+            render(<SettingsWindow/>);
+            await screen.findByLabelText("Terminal");
+            openAiSettings();
+            fireEvent.click(screen.getByRole("button", {name: "Delete profile"}));
+            await waitFor(() => expect(mocks.deleteAiProfile).toHaveBeenCalledWith("chat-profile"));
+            expect(mocks.invoke).toHaveBeenCalledWith("disconnect_chatgpt", {profileId: "chat-profile"});
+            const disconnectCall = mocks.invoke.mock.calls.findIndex(([command]) => command === "disconnect_chatgpt");
+            expect(mocks.invoke.mock.invocationCallOrder[disconnectCall]).toBeLessThan(mocks.deleteAiProfile.mock.invocationCallOrder[0]);
+            await waitFor(() => expect(screen.queryByRole("button", {name: "Disconnect"})).not.toBeInTheDocument());
+        });
+
+        it("starts another profile without inheriting the previous ChatGPT connection", async () => {
+            const newConfiguration = {...configuration, selectedProfileId: "new-chat-profile", chatGptAccount: null, model: "", commitMessageModel: ""};
+            mocks.saveAiConfiguration.mockResolvedValueOnce(newConfiguration);
+            mocks.invoke.mockImplementation(async command => command === "connect_chatgpt" ? newConfiguration : defaultInvoke(command));
+            render(<SettingsWindow/>);
+            await screen.findByLabelText("Terminal");
+            openAiSettings();
+            fireEvent.click(screen.getByRole("button", {name: "New profile"}));
+            fireEvent.change(screen.getByLabelText("AI provider"), {target: {value: "ChatGpt"}});
+            expect(screen.queryByText(account.label)).not.toBeInTheDocument();
+            fireEvent.click(screen.getByRole("button", {name: "Continue with ChatGPT"}));
+            await screen.findByText("ChatGPT account connected.");
+            expect(mocks.invoke).toHaveBeenCalledWith("connect_chatgpt", expect.objectContaining({profileId: "new-chat-profile"}));
+        });
+
+        it("ignores a connection probe completed after disconnect", async () => {
+            let finishProbe: ((value: Awaited<ReturnType<typeof mocks.testAiConnectionDraft>>) => void) | undefined;
+            mocks.testAiConnectionDraft.mockImplementationOnce(() => new Promise(resolve => { finishProbe = resolve; }));
+            render(<SettingsWindow/>);
+            await screen.findByLabelText("Terminal");
+            openAiSettings();
+            fireEvent.click(screen.getByRole("button", {name: "Test connection"}));
+            await waitFor(() => expect(finishProbe).toBeDefined());
+            fireEvent.click(screen.getByRole("button", {name: "Disconnect"}));
+            await screen.findByText("ChatGPT disconnected from this profile.");
+            await act(async () => { finishProbe?.({effortCapability: {status: "accepted"}, usage: {inputTokens: 1, outputTokens: 1, reasoningTokens: null}, requestId: null}); });
+            expect(screen.getByText("ChatGPT disconnected from this profile.")).toBeInTheDocument();
+        });
+
+        it("requests plan permission for the profile's existing connection", async () => {
+            configuration = {...configuration, chatGptAccount: {...account, planEnabled: false}};
+            mocks.saveAiConfiguration.mockResolvedValueOnce(configuration);
+            render(<SettingsWindow/>);
+            await screen.findByLabelText("Terminal");
+            openAiSettings();
+            fireEvent.click(screen.getByRole("button", {name: "Enable plan usage"}));
+            await screen.findByText("ChatGPT account connected.");
+            expect(mocks.invoke).toHaveBeenCalledWith("connect_chatgpt", expect.objectContaining({profileId: "chat-profile", reconsent: true}));
+        });
     });
 
     it("connects an OpenRouter profile through the browser OAuth flow", async () => {

@@ -48,6 +48,7 @@ describe("AiWritingDialog", () => {
             destinationAuthority: "api.openai.com",
             task: "stagedReview",
             files: ["src/report.ts"],
+            excludedFiles: [],
             contextSizeKib: 2,
             contextLimitKib: 24,
             includesCommitHistory: false,
@@ -68,6 +69,21 @@ describe("AiWritingDialog", () => {
     afterEach(() => {
         vi.clearAllMocks();
         vi.useRealTimers();
+    });
+
+    it("shows omitted files and explains the limited scope of generated writing", async () => {
+        getAiWritingContextPreview.mockResolvedValueOnce({
+            provider: "OpenAi", destinationAuthority: "api.openai.com", files: ["src/report.ts"],
+            excludedFiles: [".env", "certs/test.pem"], contextSizeKib: 2, contextLimitKib: 24,
+        });
+        render(<AiWritingDialog repoPath="/work/repository" onClose={vi.fn()}/>);
+        fireEvent.click(screen.getByRole("button", {name: "Preview context"}));
+        const excluded = await screen.findByText("2 files excluded by the AI privacy policy");
+        expect(screen.getByRole("note")).toHaveTextContent("Generated text covers only the included files");
+        fireEvent.click(excluded);
+        expect(screen.getByText(".env")).toBeVisible();
+        expect(screen.getByText("certs/test.pem")).toBeVisible();
+        expect(generateAiWriting).not.toHaveBeenCalled();
     });
 
     it("requires a context preview and keeps generated content preview-only", async () => {

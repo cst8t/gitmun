@@ -1,3 +1,6 @@
+import i18n from "../../i18n";
+import {confirmAiPlan} from "./aiPlan";
+import {isAiUsageLimitError} from "./errors";
 import {useCallback, useEffect, useRef, useState} from "react";
 import {listen} from "@tauri-apps/api/event";
 import {ask} from "@tauri-apps/plugin-dialog";
@@ -58,6 +61,7 @@ export function localiseAiError(error: unknown, translate: TFunction<"projectVie
             limit: aiError.contextLimitKib,
         });
     }
+    if (aiError?.code?.startsWith("chatGpt")) return i18n.t(`errors.${aiError.code}`, {ns: "ai"});
     return translate(`aiErrors.${aiError?.code ?? "unknown"}`);
 }
 
@@ -140,6 +144,7 @@ export function useAiConflictResolution({
         setResolvingPath(path);
         try {
             const configuration = await getAiConfiguration();
+            if (!await confirmAiPlan(configuration, tAi)) return;
             if (configuration.consentRequired) {
                 const preview = await getAiConflictContextPreview(repoPath, path);
                 const confirmed = await ask([
@@ -203,6 +208,7 @@ export function useAiConflictResolution({
         setResolvingPath(paths[0]);
         try {
             const configuration = await getAiConfiguration();
+            if (!await confirmAiPlan(configuration, tAi)) return;
             const previews = new Map<string, AiContextPreview>();
             const failures = new Map<string, string>();
             for (const path of paths) {
@@ -254,6 +260,10 @@ export function useAiConflictResolution({
                     }
                     const message = localiseAiError(error, t);
                     failures.set(path, message);
+                    if (isAiUsageLimitError(error)) {
+                        for (const remaining of preparedPaths.slice(index + 1)) failures.set(remaining, message);
+                        break;
+                    }
                     setBatchFailure({filePath: path, message});
                     const continueBatch = await new Promise<boolean>(resolve => { batchDecisionRef.current = resolve; });
                     if (!continueBatch) break;

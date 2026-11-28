@@ -18,6 +18,7 @@ pub enum AiProvider {
     #[default]
     Disabled,
     OpenAi,
+    ChatGpt,
     Claude,
     Bedrock,
     Mistral,
@@ -32,7 +33,7 @@ pub enum AiProvider {
 impl AiProvider {
     pub fn default_endpoint(self) -> &'static str {
         match self {
-            Self::OpenAi => "https://api.openai.com/v1",
+            Self::OpenAi | Self::ChatGpt => "https://api.openai.com/v1",
             Self::Claude => "https://api.anthropic.com/v1",
             Self::Bedrock => "https://bedrock-runtime.eu-west-2.amazonaws.com",
             Self::Mistral => "https://api.mistral.ai/v1",
@@ -156,6 +157,8 @@ impl Default for OpenRouterSettings {
 #[serde(default, rename_all = "camelCase")]
 pub struct AiProfile {
     pub id: String,
+    pub chat_gpt_account_id: Option<String>,
+    pub chat_gpt_disconnected: bool,
     pub name: String,
     pub provider: AiProvider,
     pub endpoint: String,
@@ -179,6 +182,8 @@ impl Default for AiProfile {
     fn default() -> Self {
         Self {
             id: "default".to_string(),
+            chat_gpt_account_id: None,
+            chat_gpt_disconnected: false,
             name: String::new(),
             provider: AiProvider::OpenRouter,
             endpoint: String::new(),

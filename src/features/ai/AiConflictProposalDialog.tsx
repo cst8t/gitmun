@@ -1,3 +1,4 @@
+import {AiPlanStatus} from "./AiPlanStatus";
 import {type KeyboardEvent, useEffect, useMemo, useRef, useState} from "react";
 import {useTranslation} from "react-i18next";
 import {CheckIcon} from "../../components/icons";
@@ -242,6 +243,7 @@ export function AiConflictProposalDialog({items, operation, onApply, onRegenerat
                         </p>
                     </div>
                 </header>
+                <AiPlanStatus/>
 
                 <div className="ai-conflict-review">
                     {items.length > 1 && (

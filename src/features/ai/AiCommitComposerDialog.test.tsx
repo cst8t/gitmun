@@ -50,6 +50,7 @@ describe("AiCommitComposerDialog", () => {
             destinationAuthority: "https://openrouter.ai",
             task: "commitMessage",
             files: ["src/example.ts"],
+            excludedFiles: [],
             contextSizeKib: 2,
             contextLimitKib: 24,
             includesCommitHistory: true,
@@ -66,6 +67,7 @@ describe("AiCommitComposerDialog", () => {
             destinationAuthority: "https://openrouter.ai",
             task: "commitMessage",
             files: Array.from({length: 46}, (_, index) => `src/file-${index}.ts`),
+            excludedFiles: [],
             contextSizeKib: 566,
             contextLimitKib: 512,
             includesCommitHistory: true,
@@ -88,6 +90,22 @@ describe("AiCommitComposerDialog", () => {
         fireEvent.click(filesSummary);
         expect(filesSummary.closest("details")).toHaveClass("ai-context-preview__files");
         expect(screen.getByRole("list")).toBeVisible();
+    });
+
+    it("shows protected files separately before generating commit candidates", async () => {
+        getAiCommitContextPreview.mockResolvedValueOnce({
+            provider: "OpenRouter", destinationAuthority: "https://openrouter.ai", files: ["src/example.ts"],
+            excludedFiles: ["certs/test.pem"], contextSizeKib: 2, contextLimitKib: 24,
+        });
+        render(<AiCommitComposerDialog
+            repoPath="/work/repository" subjectLimit={72} workflow="Normal" existingMessage=""
+            otherBusy={false} onAccept={vi.fn(async () => true)} onClose={vi.fn()} onBusyChange={vi.fn()}
+        />);
+        const excluded = await screen.findByText("1 file excluded by the AI privacy policy");
+        expect(screen.getByRole("note")).toHaveTextContent("Generated text covers only the included files");
+        fireEvent.click(excluded);
+        expect(screen.getByText("certs/test.pem")).toBeVisible();
+        expect(generateAiCommitMessages).not.toHaveBeenCalled();
     });
 
     it("uses the shared close icon in its centred close control", async () => {

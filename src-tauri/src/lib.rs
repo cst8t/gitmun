@@ -1478,6 +1478,7 @@ pub fn run() {
 
             if let Ok(config_dir) = app.path().app_config_dir() {
                 let state = app.state::<AppState>();
+                state.ai_extension.initialise_chatgpt(config_dir.join("ai-chatgpt"));
                 state
                     .git_service
                     .initialise_config(config_dir.join("config.toml"));
@@ -1546,6 +1547,9 @@ pub fn run() {
             ai::commands::set_ai_api_key,
             ai::commands::clear_ai_api_key,
             ai::commands::connect_openrouter,
+            ai::commands::connect_chatgpt,
+            ai::commands::disconnect_chatgpt,
+            ai::commands::acknowledge_chatgpt_plan,
             ai::commands::grant_ai_consent,
             ai::commands::set_ai_repository_policy,
             ai::commands::get_ai_repository_policy,

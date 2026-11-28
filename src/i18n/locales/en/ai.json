@@ -1,5 +1,7 @@
 {
   "actions": {
+    "manageUsage": "Manage usage",
+    "gotIt": "Got it",
     "accept": "Accept",
     "allowDestination": "Allow this destination",
     "applyAndMarkResolved": "Apply and mark resolved",
@@ -67,9 +69,15 @@
     "destination": "{{provider}} via {{authority}}",
     "files_one": "1 file included",
     "files_other": "{{count}} files included",
+    "excludedFiles_one": "1 file excluded by the AI privacy policy",
+    "excludedFiles_other": "{{count}} files excluded by the AI privacy policy",
+    "excludedScope": "Generated text covers only the included files. Review it against the full changes before using it.",
     "size": "{{size}} KiB of the {{limit}} KiB context limit",
     "sizeRequiresSummary": "{{size}} KiB of source context. Gitmun will summarise it to fit the {{limit}} KiB per-request limit.",
-    "title": "Outbound context preview"
+    "title": "Outbound context preview",
+    "chatGptPlanTitle": "You’re using your ChatGPT plan",
+    "chatGptPlanNotice": "Eligible AI requests in Gitmun use your ChatGPT plan or credits. You can manage usage and limits in ChatGPT settings.",
+    "chatGptUsingPlan": "Using ChatGPT plan"
   },
   "conflict": {
     "ancestor": "Ancestor",
@@ -196,13 +204,29 @@
     "responseTooLarge": "The provider response exceeded Gitmun's safety limit.",
     "routeInvalid": "A custom provider route is invalid.",
     "sensitivePath": "The outbound context includes a path blocked by the AI privacy policy.",
+    "noEligibleChanges": "All changed files are excluded by the AI privacy policy. No request was sent. Review the sensitive-path rules and your AI exclusion settings.",
+    "chatGptUsageOpenFailed": "Could not open ChatGPT usage settings. Open {{url}} in your browser.",
     "stagedChangesChanged": "The staged changes changed while the message was generated. Generate again.",
     "timeout": "The AI request timed out.",
     "unknown": "The AI request failed.",
     "unknownConflictRegion": "The provider returned a conflict region that was not requested.",
     "unresolvedConflictMarkers": "The provider returned a resolution that still contains conflict markers.",
     "unsafeRedirect": "The provider attempted an unsafe redirect.",
-    "unsupportedFile": "The file type cannot be handled safely."
+    "unsupportedFile": "The file type cannot be handled safely.",
+    "chatGptSignInRequired": "Sign in to ChatGPT to continue.",
+    "chatGptPlanDisabled": "Enable ChatGPT plan usage in AI settings.",
+    "chatGptNotEligible": "ChatGPT plan usage is unavailable for this account, workspace or region.",
+    "chatGptUsageLimit": "A ChatGPT plan or app usage limit was reached. Manage usage in ChatGPT settings.",
+    "chatGptUnavailable": "ChatGPT plan usage is temporarily unavailable.",
+    "chatGptUnsupportedCapability": "This capability is unavailable for ChatGPT plan usage.",
+    "chatGptInvalidCallback": "The ChatGPT sign-in response was invalid.",
+    "chatGptOAuthDenied": "ChatGPT sign-in was declined.",
+    "chatGptOAuthTimedOut": "ChatGPT sign-in timed out.",
+    "chatGptIdentityInvalid": "The ChatGPT account identity could not be verified.",
+    "chatGptStorageFailed": "ChatGPT credentials could not be stored securely.",
+    "chatGptConfigurationInvalid": "The ChatGPT provider configuration is invalid.",
+    "chatGptModelUnavailable": "The selected ChatGPT model is unavailable.",
+    "chatGptOAuthFailed": "ChatGPT sign-in failed."
   },
   "progress": {
     "collectingContext": "Collecting bounded context",

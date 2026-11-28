@@ -74,6 +74,7 @@ describe("AiCommitControls", () => {
             destinationAuthority: "https://openrouter.ai",
             task: "commitMessage",
             files: ["src/example.ts"],
+            excludedFiles: [],
             contextSizeKib: 2,
             contextLimitKib: 24,
             includesCommitHistory: true,
@@ -150,7 +151,7 @@ describe("AiCommitControls", () => {
     });
 
     it("requires destination consent before generation", async () => {
-        getAiConfiguration.mockResolvedValueOnce({consentRequired: true});
+        getAiConfiguration.mockResolvedValue({consentRequired: true});
         renderControls();
 
         fireEvent.click(screen.getByRole("button", {name: "Generate"}));
@@ -162,7 +163,7 @@ describe("AiCommitControls", () => {
     });
 
     it("does not generate when destination consent is refused", async () => {
-        getAiConfiguration.mockResolvedValueOnce({consentRequired: true});
+        getAiConfiguration.mockResolvedValue({consentRequired: true});
         vi.mocked(ask).mockResolvedValueOnce(false);
         renderControls();
 
@@ -173,9 +174,36 @@ describe("AiCommitControls", () => {
         expect(generateAiCommitMessages).not.toHaveBeenCalled();
     });
 
+    it.each([true, false])("confirms omitted files after destination consent has already been granted (%s)", async allowed => {
+        getAiCommitContextPreview.mockResolvedValueOnce({
+            provider: "OpenRouter", destinationAuthority: "https://openrouter.ai",
+            files: ["src/example.ts"], excludedFiles: ["certs/test.pem"],
+            contextSizeKib: 2, contextLimitKib: 24,
+        });
+        vi.mocked(ask).mockResolvedValueOnce(allowed);
+        renderControls();
+        fireEvent.click(screen.getByRole("button", {name: "Generate"}));
+
+        await waitFor(() => expect(ask).toHaveBeenCalledWith(
+            expect.stringContaining("1 file excluded by the AI privacy policy\ncerts/test.pem"),
+            expect.objectContaining({okLabel: "Generate"}),
+        ));
+        await waitFor(() => expect(screen.getByRole("button", {name: "Generate"})).toBeEnabled());
+        expect(generateAiCommitMessages).toHaveBeenCalledTimes(allowed ? 1 : 0);
+        expect(grantAiConsent).not.toHaveBeenCalled();
+    });
+
+    it("explains when every staged file is excluded without generating", async () => {
+        getAiCommitContextPreview.mockRejectedValueOnce({code: "noEligibleChanges"});
+        renderControls();
+        fireEvent.click(screen.getByRole("button", {name: "Generate"}));
+        expect(await screen.findByRole("alert")).toHaveTextContent("All changed files are excluded by the AI privacy policy");
+        expect(generateAiCommitMessages).not.toHaveBeenCalled();
+    });
+
     it("does not generate when cancelled while destination consent is being saved", async () => {
         let finishConsent: (() => void) | undefined;
-        getAiConfiguration.mockResolvedValueOnce({consentRequired: true});
+        getAiConfiguration.mockResolvedValue({consentRequired: true});
         grantAiConsent.mockReturnValueOnce(new Promise<void>(resolve => {
             finishConsent = resolve;
         }));

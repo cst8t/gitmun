@@ -439,7 +439,7 @@ impl GitService {
     pub fn save_ai_profile(
         &self,
         enabled: bool,
-        profile: crate::ai::AiProfile,
+        mut profile: crate::ai::AiProfile,
     ) -> Result<Settings, String> {
         self.update_settings_persisted(|settings| {
             let ai = &mut settings.extensions.ai;
@@ -450,11 +450,58 @@ impl GitService {
                 .iter_mut()
                 .find(|existing| existing.id == profile.id)
             {
+                if existing.provider == crate::ai::AiProvider::ChatGpt
+                    && profile.provider == existing.provider
+                {
+                    profile.chat_gpt_account_id = existing.chat_gpt_account_id.clone();
+                    profile.chat_gpt_disconnected = existing.chat_gpt_disconnected;
+                    if profile.chat_gpt_disconnected {
+                        profile.model.clear();
+                        profile.commit_message_model.clear();
+                        profile.effort_capability = crate::ai::AiEffortCapability::Unknown;
+                    }
+                } else {
+                    profile.chat_gpt_account_id = None;
+                    profile.chat_gpt_disconnected = false;
+                }
                 *existing = profile;
             } else {
+                profile.chat_gpt_account_id = None;
+                profile.chat_gpt_disconnected = false;
                 ai.profiles.push(profile);
             }
         })
+    }
+
+    pub fn set_ai_profile_chatgpt_account(
+        &self,
+        profile_id: &str,
+        account_id: String,
+        expected_account_id: Option<&str>,
+        expected_disconnected: bool,
+    ) -> Result<Settings, String> {
+        let mut updated = false;
+        let settings = self.update_settings_persisted(|settings| {
+            if let Some(profile) = settings.extensions.ai.profiles.iter_mut().find(|profile| {
+                profile.id == profile_id
+                    && profile.provider == crate::ai::AiProvider::ChatGpt
+                    && profile.chat_gpt_account_id.as_deref() == expected_account_id
+                    && profile.chat_gpt_disconnected == expected_disconnected
+            }) {
+                if profile.chat_gpt_account_id.as_ref() != Some(&account_id) {
+                    profile.model.clear();
+                    profile.commit_message_model.clear();
+                    profile.effort_capability = crate::ai::AiEffortCapability::Unknown;
+                }
+                profile.chat_gpt_account_id = Some(account_id);
+                profile.chat_gpt_disconnected = false;
+                updated = true;
+            }
+        })?;
+        if !updated {
+            return Err("operationCancelled".to_string());
+        }
+        Ok(settings)
     }
 
     pub fn delete_ai_profile(&self, profile_id: &str) -> Result<Settings, String> {
@@ -472,6 +519,25 @@ impl GitService {
                 ai.enabled = false;
             }
         })
+    }
+
+    pub fn disconnect_ai_profile_chatgpt(&self, profile_id: &str) -> Result<Settings, String> {
+        let mut found = false;
+        let settings = self.update_settings_persisted(|settings| {
+            if let Some(profile) = settings.extensions.ai.profiles.iter_mut().find(|profile| {
+                profile.id == profile_id && profile.provider == crate::ai::AiProvider::ChatGpt
+            }) {
+                profile.chat_gpt_disconnected = true;
+                profile.model.clear();
+                profile.commit_message_model.clear();
+                profile.effort_capability = crate::ai::AiEffortCapability::Unknown;
+                found = true;
+            }
+        })?;
+        if !found {
+            return Err("profileNotFound".into());
+        }
+        Ok(settings)
     }
 
     pub fn update_structured_output_modes(
@@ -500,7 +566,11 @@ impl GitService {
                 .ai
                 .profiles
                 .iter_mut()
-                .find(|profile| profile.id == profile_id)
+                .find(|profile| {
+                    profile.id == profile_id
+                        && !(profile.provider == crate::ai::AiProvider::ChatGpt
+                            && profile.chat_gpt_disconnected)
+                })
             {
                 profile.effort_capability = capability;
             }
@@ -877,6 +947,138 @@ impl GitService {
 #[cfg(test)]
 mod tests {
     use super::GitService;
+
+    #[test]
+    fn chatgpt_callbacks_update_the_original_profile_without_changing_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = GitService::new();
+        service.initialise_config(directory.path().join("config.toml"));
+        let profile = crate::ai::AiProfile {
+            id: "chatgpt".into(),
+            provider: crate::ai::AiProvider::ChatGpt,
+            model: "old-model".into(),
+            ..Default::default()
+        };
+        service.save_ai_profile(true, profile).unwrap();
+        service
+            .save_ai_profile(
+                true,
+                crate::ai::AiProfile {
+                    id: "other".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        service
+            .set_ai_profile_chatgpt_account("chatgpt", "registration".into(), None, false)
+            .unwrap();
+        let settings = service.get_settings();
+        assert_eq!(settings.extensions.ai.selected_profile_id, "other");
+        let profile = settings
+            .extensions
+            .ai
+            .profiles
+            .iter()
+            .find(|profile| profile.id == "chatgpt")
+            .unwrap();
+        assert_eq!(profile.chat_gpt_account_id.as_deref(), Some("registration"));
+        assert!(profile.model.is_empty());
+        assert!(
+            service
+                .set_ai_profile_chatgpt_account("other", "registration".into(), None, false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn disconnecting_chatgpt_profile_preserves_other_profiles_and_reconnect_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let service = GitService::new();
+        service.initialise_config(path.clone());
+        for id in ["first", "second"] {
+            service
+                .save_ai_profile(
+                    true,
+                    crate::ai::AiProfile {
+                        id: id.into(),
+                        provider: crate::ai::AiProvider::ChatGpt,
+                        model: "model".into(),
+                        commit_message_model: "commit-model".into(),
+                        effort_capability: crate::ai::AiEffortCapability::Accepted,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            service
+                .set_ai_profile_chatgpt_account(id, "shared".into(), None, false)
+                .unwrap();
+        }
+        service.disconnect_ai_profile_chatgpt("first").unwrap();
+        service.set_ai_effort_capability("first", crate::ai::AiEffortCapability::Accepted);
+        let reloaded = GitService::new();
+        reloaded.initialise_config(path);
+        let settings = reloaded.get_settings();
+        let first = settings
+            .extensions
+            .ai
+            .profiles
+            .iter()
+            .find(|p| p.id == "first")
+            .unwrap();
+        let second = settings
+            .extensions
+            .ai
+            .profiles
+            .iter()
+            .find(|p| p.id == "second")
+            .unwrap();
+        assert_eq!(first.chat_gpt_account_id.as_deref(), Some("shared"));
+        assert!(first.chat_gpt_disconnected);
+        assert!(first.model.is_empty() && first.commit_message_model.is_empty());
+        assert_eq!(
+            first.effort_capability,
+            crate::ai::AiEffortCapability::Unknown
+        );
+        assert!(!second.chat_gpt_disconnected);
+        assert_eq!(second.chat_gpt_account_id.as_deref(), Some("shared"));
+        let mut stale = first.clone();
+        stale.chat_gpt_disconnected = false;
+        stale.model = "stale-model".into();
+        stale.effort_capability = crate::ai::AiEffortCapability::Accepted;
+        service.save_ai_profile(true, stale).unwrap();
+        assert!(
+            service
+                .get_settings()
+                .extensions
+                .ai
+                .profiles
+                .iter()
+                .find(|p| p.id == "first")
+                .unwrap()
+                .chat_gpt_disconnected
+        );
+        assert!(service.get_settings().extensions.ai.profiles.iter().find(|profile| profile.id == "first").unwrap().model.is_empty());
+        assert!(
+            service
+                .set_ai_profile_chatgpt_account("first", "shared".into(), Some("shared"), false)
+                .is_err()
+        );
+        service
+            .set_ai_profile_chatgpt_account("first", "shared".into(), Some("shared"), true)
+            .unwrap();
+        assert!(
+            !service
+                .get_settings()
+                .extensions
+                .ai
+                .profiles
+                .iter()
+                .find(|p| p.id == "first")
+                .unwrap()
+                .chat_gpt_disconnected
+        );
+    }
 
     #[test]
     fn set_enable_local_copy_updates_settings() {

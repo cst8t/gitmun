@@ -2,6 +2,8 @@ export * from "./commands";
 export {AiConflictProposalDialog} from "./AiConflictProposalDialog";
 export {AiCommitComposerDialog} from "./AiCommitComposerDialog";
 export {AiCommitControls} from "./AiCommitControls";
+export {AiPlanStatus} from "./AiPlanStatus";
+export {AiManageUsageButton} from "./AiManageUsageButton";
 export {AiWritingDialog} from "./AiWritingDialog";
 export {localiseAiError, useAiConflictResolution} from "./useAiConflictResolution";
 export type {AiConflictBatchFailure, AiConflictBatchProgress} from "./useAiConflictResolution";

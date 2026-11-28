@@ -32,6 +32,7 @@ const COMMIT_PATH_LIST_MAX_BYTES: usize = 1536;
 const COMMIT_STYLE_EXAMPLES_MAX_BYTES: usize = 2048;
 const MAX_GIT_PATH_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_GIT_METADATA_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_GIT_DIFF_ARGUMENT_BYTES: usize = 8 * 1024;
 const AI_OPERATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const COMMIT_SUMMARY_PROMPT: &str = "Summarise this staged Git diff chunk for a later commit-message writer in at most 120 words. State only concrete changes and their purpose. Do not review the code, give advice, or write a commit message. Return concise plain text.";
 const COMMIT_SUMMARY_REDUCTION_PROMPT: &str = "Consolidate these staged-change summaries for a later commit-message writer in at most 120 words. Preserve concrete changes and their purpose. Do not review the code, give advice, or write a commit message. Return concise plain text.";
@@ -76,6 +77,8 @@ pub struct SaveAiConfigurationRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiConfigurationView {
+    pub chat_gpt_account: Option<super::chatgpt::ChatGptAccountView>,
+    pub chat_gpt_error: Option<AiError>,
     pub enabled: bool,
     pub selected_profile_id: String,
     pub profiles: Vec<AiProfile>,
@@ -108,6 +111,7 @@ pub struct AiContextPreview {
     pub destination_authority: String,
     pub task: &'static str,
     pub files: Vec<String>,
+    pub excluded_files: Vec<String>,
     pub context_size_kib: usize,
     pub context_limit_kib: u32,
     pub includes_commit_history: bool,
@@ -497,6 +501,7 @@ struct CommitContext {
     existing_message: String,
     subject_limit: u32,
     path_list: String,
+    excluded_files: Vec<String>,
     recent_messages: String,
     diff: String,
     staged_snapshot: md5::Digest,
@@ -505,6 +510,7 @@ struct CommitContext {
 #[derive(Debug, Clone)]
 struct WritingContext {
     files: Vec<String>,
+    excluded_files: Vec<String>,
     content: String,
     snapshot: md5::Digest,
 }
@@ -553,7 +559,35 @@ async fn configuration_view_for_settings(
     settings: crate::git::types::Settings,
 ) -> Result<AiConfigurationView, AiError> {
     let configuration = state.ai_extension.environment.resolve(&settings)?;
-    let has_api_key = if configuration.provider == AiProvider::Disabled {
+    let (chat_gpt_account, chat_gpt_error) = if configuration.provider == AiProvider::ChatGpt {
+        let result = match chatgpt_accounts(state) {
+            Ok(accounts) => accounts.accounts().await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(accounts) => {
+                let profile = settings.extensions.ai.selected_profile();
+                let mut account = accounts.into_iter().find(|account| {
+                    Some(&account.id)
+                        == profile.and_then(|profile| profile.chat_gpt_account_id.as_ref())
+                });
+                if profile.is_some_and(|profile| profile.chat_gpt_disconnected) {
+                    if let Some(account) = &mut account {
+                        account.signed_in = false;
+                        account.plan_enabled = false;
+                    }
+                }
+                (account, None)
+            }
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
+    };
+    let has_api_key = if matches!(
+        configuration.provider,
+        AiProvider::Disabled | AiProvider::ChatGpt
+    ) {
         false
     } else {
         read_api_key(state, &configuration, true).await?.is_some()
@@ -561,11 +595,17 @@ async fn configuration_view_for_settings(
     let insecure_transport =
         Url::parse(&configuration.endpoint).is_ok_and(|url| url.scheme() == "http");
     let configured = validate_effective_configuration(&configuration, true).is_ok()
-        && (has_api_key || api_key_optional(&configuration));
+        && (has_api_key
+            || api_key_optional(&configuration)
+            || chat_gpt_account
+                .as_ref()
+                .is_some_and(|account| account.signed_in && account.plan_enabled));
     let consent_required = configuration
         .consent_key()
         .is_ok_and(|key| !settings.extensions.ai.consented_destinations.contains(&key));
     Ok(AiConfigurationView {
+        chat_gpt_account,
+        chat_gpt_error,
         enabled: configuration.enabled,
         selected_profile_id: settings.extensions.ai.selected_profile_id,
         profiles: settings.extensions.ai.profiles,
@@ -723,6 +763,34 @@ async fn apply_repository_prompts(
 }
 
 fn validate_configuration(request: &SaveAiConfigurationRequest) -> Result<(), AiError> {
+    if request.provider == AiProvider::ChatGpt
+        && ((!request.endpoint.is_empty() && request.endpoint != "https://api.openai.com/v1")
+            || request.api_key.is_some()
+            || request
+                .api_style
+                .is_some_and(|style| style != AiApiStyle::Responses)
+            || request
+                .auth_mode
+                .is_some_and(|mode| mode != AiAuthMode::Bearer)
+            || request
+                .request_path
+                .as_deref()
+                .is_some_and(|path| !path.is_empty() && path != "/responses")
+            || request
+                .models_path
+                .as_deref()
+                .is_some_and(|path| !path.is_empty() && path != "/models")
+            || request
+                .auth_header
+                .as_deref()
+                .is_some_and(|header| !header.is_empty() && header != "Authorization")
+            || request
+                .max_tokens_field
+                .as_deref()
+                .is_some_and(|field| !field.is_empty()))
+    {
+        return Err(AiError::new("chatGptConfigurationInvalid"));
+    }
     let endpoint = request.endpoint.trim().to_string();
     if request.provider == AiProvider::Disabled {
         return Ok(());
@@ -792,6 +860,7 @@ fn validate_effective_configuration(
         return Err(AiError::new("notConfigured"));
     }
     configuration.endpoint_url()?;
+    configuration.validate_chatgpt_route()?;
     if require_model && configuration.model.trim().is_empty() {
         return Err(AiError::new("modelRequired"));
     }
@@ -838,6 +907,12 @@ fn profile_from_request(
         || profile.endpoint.trim() != request.endpoint.trim()
         || profile.model.trim() != request.model.trim();
     profile.provider = request.provider;
+    if profile.provider != AiProvider::ChatGpt
+        || current.is_none_or(|current| current.provider != AiProvider::ChatGpt)
+    {
+        profile.chat_gpt_account_id = None;
+        profile.chat_gpt_disconnected = false;
+    }
     profile.endpoint = request.endpoint.trim().to_string();
     profile.model = request.model.trim().to_string();
     if let Some(value) = &request.commit_message_model {
@@ -874,6 +949,16 @@ fn profile_from_request(
     if let Some(value) = &request.open_router {
         profile.open_router = value.clone();
     }
+    if profile.provider == AiProvider::ChatGpt {
+        profile.endpoint = "https://api.openai.com/v1".to_string();
+        profile.api_style = AiApiStyle::Responses;
+        profile.request_path = "/responses".to_string();
+        profile.models_path = "/models".to_string();
+        profile.auth_mode = AiAuthMode::Bearer;
+        profile.auth_header = "Authorization".to_string();
+        profile.max_tokens_field.clear();
+        profile.extra_headers.clear();
+    }
     profile
 }
 
@@ -892,6 +977,9 @@ async fn read_api_key(
     configuration: &EffectiveAiConfiguration,
     migrate_legacy: bool,
 ) -> Result<Option<String>, AiError> {
+    if configuration.provider == AiProvider::ChatGpt {
+        return Ok(None);
+    }
     if let Some(api_key) = state
         .ai_extension
         .environment
@@ -924,6 +1012,9 @@ async fn write_api_key(
     configuration: &EffectiveAiConfiguration,
     api_key: String,
 ) -> Result<(), AiError> {
+    if configuration.provider == AiProvider::ChatGpt {
+        return Err(AiError::new("chatGptConfigurationInvalid"));
+    }
     if configuration.environment_api_key {
         return Err(AiError::new("environmentManaged"));
     }
@@ -952,6 +1043,9 @@ async fn read_stored_api_key_for(
     state: &AppState,
     configuration: &EffectiveAiConfiguration,
 ) -> Result<Option<String>, AiError> {
+    if configuration.provider == AiProvider::ChatGpt {
+        return Ok(None);
+    }
     let scope = configuration.credential_scope()?;
     let credentials = Arc::clone(&state.ai_extension.credentials);
     tauri::async_runtime::spawn_blocking(move || credentials.read_api_key(&scope))
@@ -975,6 +1069,9 @@ async fn clear_stored_api_key_for(
     state: &AppState,
     configuration: &EffectiveAiConfiguration,
 ) -> Result<(), AiError> {
+    if configuration.provider == AiProvider::ChatGpt {
+        return Ok(());
+    }
     let scope = configuration.credential_scope()?;
     let credentials = Arc::clone(&state.ai_extension.credentials);
     tauri::async_runtime::spawn_blocking(move || credentials.clear_api_key(&scope))
@@ -1224,6 +1321,194 @@ fn openrouter_oauth_endpoint_allowed(endpoint: &Url) -> bool {
     endpoint.origin().ascii_serialization() == "https://openrouter.ai"
 }
 
+fn chatgpt_accounts(state: &AppState) -> Result<&Arc<super::chatgpt::ChatGptAccounts>, AiError> {
+    state
+        .ai_extension
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.chatgpt.get())
+        .ok_or_else(|| AiError::new("chatGptStorageFailed"))
+}
+
+async fn require_chatgpt_account(
+    state: &AppState,
+    configuration: &EffectiveAiConfiguration,
+) -> Result<(), AiError> {
+    let id = configuration
+        .chat_gpt_account_id
+        .as_deref()
+        .ok_or_else(|| AiError::new("chatGptSignInRequired"))?;
+    let account = chatgpt_accounts(state)?
+        .accounts()
+        .await?
+        .into_iter()
+        .find(|account| account.id == id)
+        .ok_or_else(|| AiError::new("chatGptSignInRequired"))?;
+    if !account.signed_in {
+        return Err(AiError::new("chatGptSignInRequired"));
+    }
+    if !account.plan_enabled {
+        return Err(AiError::new("chatGptPlanDisabled"));
+    }
+    Ok(())
+}
+
+fn chatgpt_profile_settings(
+    state: &AppState,
+    profile_id: &str,
+) -> Result<crate::git::types::Settings, AiError> {
+    let mut settings = state.git_service.get_settings();
+    if !settings
+        .extensions
+        .ai
+        .profiles
+        .iter()
+        .any(|profile| profile.id == profile_id && profile.provider == AiProvider::ChatGpt)
+    {
+        return Err(AiError::new("profileNotFound"));
+    }
+    settings.extensions.ai.selected_profile_id = profile_id.to_string();
+    let configuration = state.ai_extension.environment.resolve(&settings)?;
+    if configuration.provider != AiProvider::ChatGpt {
+        return Err(AiError::new("environmentManaged"));
+    }
+    configuration.validate_chatgpt_route()?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub async fn connect_chatgpt(
+    profile_id: String,
+    reconsent: bool,
+    callback_message: String,
+    operation_id: String,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<AiConfigurationView, AiError> {
+    let cancellation = state.ai_extension.operations.begin(&operation_id)?;
+    let result = async {
+        let _connection_guard = tokio::select! {
+            guard = state.ai_extension.chatgpt_connection_lock.lock() => guard,
+            _ = cancellation.cancelled() => return Err(AiError::new("operationCancelled")),
+        };
+        let settings = chatgpt_profile_settings(&state, &profile_id)?;
+        let profile = settings
+            .extensions
+            .ai
+            .selected_profile()
+            .ok_or_else(|| AiError::new("profileNotFound"))?;
+        let account_id = profile.chat_gpt_account_id.clone();
+        let disconnected = profile.chat_gpt_disconnected;
+        let runtime = state
+            .ai_extension
+            .runtime
+            .as_ref()
+            .ok_or_else(|| AiError::new("network"))?;
+        let result = chatgpt_accounts(&state)?
+            .connect(
+                &runtime.client,
+                &app,
+                account_id.as_deref(),
+                reconsent,
+                callback_message,
+                cancellation.clone(),
+            )
+            .await;
+        let account = result?;
+        if cancellation.is_cancelled() {
+            return Err(AiError::new("operationCancelled"));
+        }
+        chatgpt_profile_settings(&state, &profile_id)?;
+        let account_id = account.id;
+        state
+            .git_service
+            .set_ai_profile_chatgpt_account(
+                &profile_id,
+                account_id.clone(),
+                settings
+                    .extensions
+                    .ai
+                    .selected_profile()
+                    .and_then(|profile| profile.chat_gpt_account_id.as_deref()),
+                disconnected,
+            )
+            .map_err(|error| {
+                AiError::new(if error == "operationCancelled" {
+                    "operationCancelled"
+                } else {
+                    "configurationWriteFailed"
+                })
+            })?;
+        emit_configuration_updated(&app);
+        configuration_view_for_settings(&state, chatgpt_profile_settings(&state, &profile_id)?)
+            .await
+    }
+    .await;
+    state.ai_extension.operations.finish(&operation_id);
+    result
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatGptSignOutResult {
+    pub revocation_confirmed: bool,
+}
+
+#[tauri::command]
+pub async fn disconnect_chatgpt(
+    profile_id: String,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<ChatGptSignOutResult, AiError> {
+    let _connection_guard = state.ai_extension.chatgpt_connection_lock.lock().await;
+    let settings = chatgpt_profile_settings(&state, &profile_id)?;
+    let account_id = settings
+        .extensions
+        .ai
+        .selected_profile()
+        .and_then(|profile| profile.chat_gpt_account_id.clone());
+    let updated = state
+        .git_service
+        .disconnect_ai_profile_chatgpt(&profile_id)
+        .map_err(|_| AiError::new("configurationWriteFailed"))?;
+    emit_configuration_updated(&app);
+    state.ai_extension.operations.cancel_profile(&profile_id)?;
+    let shared = updated.extensions.ai.profiles.iter().any(|profile| {
+        profile.provider == AiProvider::ChatGpt
+            && !profile.chat_gpt_disconnected
+            && profile.chat_gpt_account_id == account_id
+            && account_id.is_some()
+    });
+    let revocation_confirmed = if let Some(account_id) = account_id.filter(|_| !shared) {
+        let runtime = state
+            .ai_extension
+            .runtime
+            .as_ref()
+            .ok_or_else(|| AiError::new("network"))?;
+        chatgpt_accounts(&state)?
+            .sign_out(&runtime.client, &account_id)
+            .await?
+    } else {
+        true
+    };
+    Ok(ChatGptSignOutResult {
+        revocation_confirmed,
+    })
+}
+
+#[tauri::command]
+pub async fn acknowledge_chatgpt_plan(
+    account_id: String,
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), AiError> {
+    chatgpt_accounts(&state)?
+        .acknowledge_plan(&account_id)
+        .await?;
+    emit_configuration_updated(&app);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn grant_ai_consent(
     state: tauri::State<'_, AppState>,
@@ -1377,7 +1662,10 @@ async fn configured_settings(
     let mut configuration = state.ai_extension.environment.resolve(&settings)?;
     configuration.apply_task_model(task);
     validate_effective_configuration(&configuration, require_model)?;
-    let key = if api_key_optional(&configuration) {
+    let key = if configuration.provider == AiProvider::ChatGpt {
+        require_chatgpt_account(state, &configuration).await?;
+        String::new()
+    } else if api_key_optional(&configuration) {
         String::new()
     } else {
         read_api_key(state, &configuration, true)
@@ -1387,6 +1675,44 @@ async fn configured_settings(
     Ok((configuration, key))
 }
 
+fn require_unchanged_chatgpt_profile(
+    state: &AppState,
+    configuration: &EffectiveAiConfiguration,
+) -> Result<(), AiError> {
+    if configuration.provider == AiProvider::ChatGpt {
+        let settings = state.git_service.get_settings();
+        let current = settings
+            .extensions
+            .ai
+            .profiles
+            .iter()
+            .find(|profile| profile.id == configuration.profile_id);
+        if !current.is_some_and(|profile| {
+            profile.provider == AiProvider::ChatGpt
+                && !profile.chat_gpt_disconnected
+                && profile.chat_gpt_account_id == configuration.chat_gpt_account_id
+        }) {
+            return Err(AiError::new("operationCancelled"));
+        }
+    }
+    Ok(())
+}
+
+fn attach_chatgpt_operation(
+    state: &AppState,
+    operation_id: &str,
+    configuration: &EffectiveAiConfiguration,
+) -> Result<(), AiError> {
+    if configuration.provider == AiProvider::ChatGpt {
+        state
+            .ai_extension
+            .operations
+            .attach_profile(operation_id, &configuration.profile_id)?;
+        require_unchanged_chatgpt_profile(state, configuration)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn test_ai_connection(
     state: tauri::State<'_, AppState>,
@@ -1394,33 +1720,14 @@ pub async fn test_ai_connection(
 ) -> Result<AiConnectionTestResult, AiError> {
     let (configuration, api_key) =
         configured_settings(&state, true, AiTask::ConnectionTest).await?;
-    let runtime = state
-        .ai_extension
-        .runtime
-        .as_ref()
-        .ok_or_else(|| AiError::new("network"))?;
     require_consent(&state, &configuration)?;
-    let discovered = discover_effort(runtime, &configuration, &api_key).await;
-    let mut budget = AiRequestBudget::new();
-    let (result, tested_capability) = run_provider(
-        runtime,
-        &configuration,
-        &api_key,
-        "Return only the requested text.",
-        "Reply with OK only.",
-        64,
-        AiTask::ConnectionTest,
-        &mut budget,
-        None,
-    )
-    .await?;
+    let (result, capability) = run_connection_probe(&state, &configuration, &api_key).await?;
     if result.output_truncated {
         return Err(AiError::new("outputTruncated"));
     }
     if result.text.trim().is_empty() {
         return Err(AiError::new("invalidResponse"));
     }
-    let capability = discovered.unwrap_or(tested_capability);
     state
         .git_service
         .set_ai_effort_capability(&configuration.profile_id, capability.clone());
@@ -1441,36 +1748,52 @@ pub async fn test_ai_connection_draft(
     state: tauri::State<'_, AppState>,
 ) -> Result<AiConnectionTestResult, AiError> {
     let (configuration, api_key) = draft_configuration(&request, &state, true).await?;
-    let runtime = state
-        .ai_extension
-        .runtime
-        .as_ref()
-        .ok_or_else(|| AiError::new("network"))?;
-    let discovered = discover_effort(runtime, &configuration, &api_key).await;
-    let mut budget = AiRequestBudget::new();
-    let (result, tested_capability) = run_provider(
-        runtime,
-        &configuration,
-        &api_key,
-        "Return only the requested text.",
-        "Reply with OK only.",
-        64,
-        AiTask::ConnectionTest,
-        &mut budget,
-        None,
-    )
-    .await?;
+    let (result, capability) = run_connection_probe(&state, &configuration, &api_key).await?;
     if result.output_truncated || result.text.trim().is_empty() {
         return Err(AiError::new("invalidResponse"));
     }
     Ok(AiConnectionTestResult {
-        effort_capability: discovered.unwrap_or(tested_capability),
+        effort_capability: capability,
         usage: result.usage,
         request_id: result.request_id,
         generation_id: result.generation_id,
         routed_provider: result.routed_provider,
         routed_model: result.routed_model,
     })
+}
+
+async fn run_connection_probe(
+    state: &AppState,
+    configuration: &EffectiveAiConfiguration,
+    api_key: &str,
+) -> Result<(ProviderResult, AiEffortCapability), AiError> {
+    let operation_id = format!("connection-{}", operation_nonce());
+    let cancellation = state.ai_extension.operations.begin(&operation_id)?;
+    let result = async {
+        attach_chatgpt_operation(state, &operation_id, configuration)?;
+        let runtime = state
+            .ai_extension
+            .runtime
+            .as_ref()
+            .ok_or_else(|| AiError::new("network"))?;
+        tokio::select! {
+            _ = cancellation.cancelled() => Err(AiError::new("operationCancelled")),
+            result = async {
+                let discovered = discover_effort(runtime, configuration, api_key).await;
+                let mut budget = AiRequestBudget::new();
+                let (result, tested_capability) = run_provider(
+                    runtime, configuration, api_key, "Return only the requested text.",
+                    "Reply with OK only.", 64, AiTask::ConnectionTest, &mut budget,
+                    Some(cancellation.clone()),
+                ).await?;
+                require_unchanged_chatgpt_profile(state, configuration)?;
+                Ok((result, discovered.unwrap_or(tested_capability)))
+            } => result,
+        }
+    }
+    .await;
+    state.ai_extension.operations.finish(&operation_id);
+    result
 }
 
 async fn draft_configuration(
@@ -1498,6 +1821,10 @@ async fn draft_configuration(
     }
     let configuration = state.ai_extension.environment.resolve(&proposed)?;
     validate_effective_configuration(&configuration, require_model)?;
+    if configuration.provider == AiProvider::ChatGpt {
+        require_chatgpt_account(state, &configuration).await?;
+        return Ok((configuration, String::new()));
+    }
     let api_key = if configuration.environment_api_key {
         state
             .ai_extension
@@ -1732,7 +2059,27 @@ fn is_sensitive_path(path: &str) -> bool {
         .any(|suffix| file_name.ends_with(suffix))
 }
 
-fn parse_name_status(output: &[u8]) -> Result<Vec<(String, String)>, AiError> {
+#[derive(Debug, Clone)]
+struct ChangedPath {
+    status: String,
+    paths: Vec<String>,
+}
+
+impl ChangedPath {
+    fn label(&self) -> String {
+        self.paths.join(" -> ")
+    }
+
+    fn diff_paths(&self) -> &[String] {
+        if self.status.starts_with('C') {
+            &self.paths[1..]
+        } else {
+            &self.paths
+        }
+    }
+}
+
+fn parse_name_status(output: &[u8]) -> Result<Vec<ChangedPath>, AiError> {
     let fields = output
         .split(|byte| *byte == 0)
         .filter(|field| !field.is_empty())
@@ -1740,34 +2087,111 @@ fn parse_name_status(output: &[u8]) -> Result<Vec<(String, String)>, AiError> {
     let mut result = Vec::new();
     let mut index = 0;
     while index < fields.len() {
-        let status = String::from_utf8_lossy(fields[index]).to_string();
+        let status = std::str::from_utf8(fields[index])
+            .map_err(|_| AiError::new("gitFailed"))?
+            .to_string();
         index += 1;
-        if index >= fields.len() {
+        let count = if status.starts_with('R') || status.starts_with('C') {
+            2
+        } else {
+            1
+        };
+        if index + count > fields.len() {
             return Err(AiError::new("gitFailed"));
         }
-        if status.starts_with('R') || status.starts_with('C') {
-            if index + 1 >= fields.len() {
-                return Err(AiError::new("gitFailed"));
-            }
-            let old_path = String::from_utf8_lossy(fields[index]).to_string();
-            let new_path = String::from_utf8_lossy(fields[index + 1]).to_string();
-            result.push((status, format!("{old_path} -> {new_path}")));
-            index += 2;
-        } else {
-            result.push((status, String::from_utf8_lossy(fields[index]).to_string()));
-            index += 1;
-        }
+        let paths = fields[index..index + count]
+            .iter()
+            .map(|field| {
+                std::str::from_utf8(field)
+                    .map(str::to_string)
+                    .map_err(|_| AiError::new("gitFailed"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        result.push(ChangedPath { status, paths });
+        index += count;
     }
     Ok(result)
 }
 
-fn staged_paths(repo_path: &str) -> Result<Vec<(String, String)>, AiError> {
+fn staged_paths(repo_path: &str) -> Result<Vec<ChangedPath>, AiError> {
     let output = git_output(
         repo_path,
-        &["diff", "--cached", "--name-status", "-z"],
+        &[
+            "diff",
+            "--cached",
+            "--name-status",
+            "-z",
+            "--find-renames",
+            "--find-copies",
+            "--find-copies-harder",
+        ],
         MAX_GIT_PATH_OUTPUT_BYTES,
     )?;
     parse_name_status(&output)
+}
+
+fn split_context_paths(
+    paths: Vec<ChangedPath>,
+    exclusions: &[String],
+) -> (Vec<ChangedPath>, Vec<ChangedPath>) {
+    paths.into_iter().partition(|change| {
+        !change
+            .paths
+            .iter()
+            .any(|path| is_sensitive_path(path) || excluded_path(path, exclusions))
+    })
+}
+
+fn context_diff(
+    repo_path: &str,
+    arguments: &[&str],
+    eligible: &[ChangedPath],
+    excluded: &[ChangedPath],
+) -> Result<String, AiError> {
+    let excluded_paths = excluded
+        .iter()
+        .flat_map(ChangedPath::diff_paths)
+        .collect::<HashSet<_>>();
+    let mut seen = HashSet::new();
+    let paths = eligible
+        .iter()
+        .flat_map(ChangedPath::diff_paths)
+        .filter(|path| !excluded_paths.contains(path) && seen.insert(*path))
+        .map(|path| format!(":(literal){path}"))
+        .collect::<Vec<_>>();
+    if paths.is_empty() {
+        return Err(AiError::new("noEligibleChanges"));
+    }
+    let mut prefix = arguments
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect::<Vec<_>>();
+    prefix.push("--no-renames".to_string());
+    prefix.push("--".to_string());
+    let prefix_bytes = repo_path.len() + prefix.iter().map(|arg| arg.len() + 1).sum::<usize>();
+    let mut output = Vec::new();
+    let mut path_index = 0;
+    while path_index < paths.len() {
+        let mut args = prefix.clone();
+        let mut argument_bytes = prefix_bytes;
+        while path_index < paths.len()
+            && argument_bytes + paths[path_index].len() + 1 <= MAX_GIT_DIFF_ARGUMENT_BYTES
+        {
+            argument_bytes += paths[path_index].len() + 1;
+            args.push(paths[path_index].clone());
+            path_index += 1;
+        }
+        if args.len() == prefix.len() {
+            return Err(AiError::new("contextTooLarge"));
+        }
+        let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+        output.extend(git_output(
+            repo_path,
+            &refs,
+            MAX_COMMIT_TOTAL_CONTEXT_BYTES - output.len(),
+        )?);
+    }
+    String::from_utf8(output).map_err(|_| AiError::new("gitFailed"))
 }
 
 fn recent_commit_messages(repo_path: &str) -> String {
@@ -1814,8 +2238,9 @@ fn render_commit_context(context: &CommitContext) -> String {
     } else {
         context.subject_limit.to_string()
     };
+    let omitted = context.excluded_files.len();
     format!(
-        "Branch: {}\nWorkflow: {}\nSubject limit: {subject_limit}\nExisting Git-provided or user message:\n{}\n\nStaged files:\n{}\n\nRecent commit messages for style:\n{}\n\nStaged diff:\n{}\n\n{}",
+        "Protected changes omitted: {omitted}\nBranch: {}\nWorkflow: {}\nSubject limit: {subject_limit}\nExisting Git-provided or user message:\n{}\n\nStaged files:\n{}\n\nRecent commit messages for style:\n{}\n\nStaged diff:\n{}\n\n{}",
         context.branch,
         context.workflow.label(),
         if context.existing_message.is_empty() {
@@ -1866,29 +2291,19 @@ fn excluded_path(path: &str, exclusions: &[String]) -> bool {
         .any(|pattern| wildcard_matches(&pattern, &path.replace('\\', "/")))
 }
 
-fn staged_diff(repo_path: &str) -> Result<String, AiError> {
-    String::from_utf8(git_output(
+fn staged_snapshot(repo_path: &str) -> Result<md5::Digest, AiError> {
+    let index_changes = git_output(
         repo_path,
         &[
             "diff",
             "--cached",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--unified=1",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
         ],
-        MAX_COMMIT_TOTAL_CONTEXT_BYTES,
-    )?)
-    .map_err(|_| AiError::new("gitFailed"))
-}
-
-fn staged_snapshot(repo_path: &str) -> Result<md5::Digest, AiError> {
-    let path_list = staged_paths(repo_path)?
-        .iter()
-        .map(|(status, path)| format!("{status}\t{path}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let diff = staged_diff(repo_path)?;
+        MAX_GIT_PATH_OUTPUT_BYTES,
+    )?;
     let head = git_output(
         repo_path,
         &["rev-parse", "--verify", "HEAD"],
@@ -1898,10 +2313,9 @@ fn staged_snapshot(repo_path: &str) -> Result<md5::Digest, AiError> {
     .and_then(|value| String::from_utf8(value).ok())
     .unwrap_or_else(|| "unborn".to_string());
     let operation = repository_operation(repo_path)?.unwrap_or("none");
-    Ok(md5::compute(format!(
-        "{}\0{operation}\0{path_list}\0{diff}",
-        head.trim()
-    )))
+    let mut snapshot = format!("{}\0{operation}\0", head.trim()).into_bytes();
+    snapshot.extend_from_slice(&index_changes);
+    Ok(md5::compute(snapshot))
 }
 
 fn build_commit_context(
@@ -1920,12 +2334,11 @@ fn build_commit_context(
     if paths.is_empty() {
         return Err(AiError::new("noStagedChanges"));
     }
-    if paths.iter().any(|(_, path)| {
-        path.split(" -> ")
-            .any(|path| is_sensitive_path(path) || excluded_path(path, exclusions))
-    }) {
-        return Err(AiError::new("sensitivePath"));
+    let (paths, excluded) = split_context_paths(paths, exclusions);
+    if paths.is_empty() {
+        return Err(AiError::new("noEligibleChanges"));
     }
+    let excluded_files = excluded.iter().map(ChangedPath::label).collect::<Vec<_>>();
     let branch = git_output(
         repo_path,
         &["symbolic-ref", "--short", "-q", "HEAD"],
@@ -1936,10 +2349,22 @@ fn build_commit_context(
     .map(|branch| branch.trim().to_string())
     .filter(|branch| !branch.is_empty())
     .unwrap_or_else(|| "detached HEAD".to_string());
-    let diff = staged_diff(repo_path)?;
+    let diff = context_diff(
+        repo_path,
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--unified=1",
+        ],
+        &paths,
+        &excluded,
+    )?;
     let path_list = paths
         .iter()
-        .map(|(status, path)| format!("{status}\t{path}"))
+        .map(|change| format!("{}\t{}", change.status, change.label()))
         .collect::<Vec<_>>()
         .join("\n");
     let recent_messages = if include_commit_history {
@@ -1954,6 +2379,7 @@ fn build_commit_context(
         existing_message: existing_message.trim().to_string(),
         subject_limit,
         path_list,
+        excluded_files,
         recent_messages,
         diff,
         staged_snapshot,
@@ -2019,8 +2445,12 @@ fn writing_context(
             "",
         )?;
         let content = format!(
-            "Branch: {}\nStaged files:\n{}\n\nRecent commit messages:\n{}\n\nStaged diff:\n{}",
-            context.branch, context.path_list, context.recent_messages, context.diff
+            "Protected changes omitted: {}\nBranch: {}\nStaged files:\n{}\n\nRecent commit messages:\n{}\n\nStaged diff:\n{}",
+            context.excluded_files.len(),
+            context.branch,
+            context.path_list,
+            context.recent_messages,
+            context.diff
         );
         return Ok(WritingContext {
             files: context
@@ -2028,6 +2458,7 @@ fn writing_context(
                 .lines()
                 .filter_map(|line| line.split_once('\t').map(|(_, path)| path.to_string()))
                 .collect(),
+            excluded_files: context.excluded_files,
             content,
             snapshot: context.staged_snapshot,
         });
@@ -2049,20 +2480,27 @@ fn writing_context(
     let range = format!("{base_commit}{separator}HEAD");
     let path_output = git_output(
         repo_path,
-        &["diff", "--name-status", "-z", &range],
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--find-renames",
+            "--find-copies",
+            "--find-copies-harder",
+            &range,
+        ],
         MAX_GIT_PATH_OUTPUT_BYTES,
     )?;
     let paths = parse_name_status(&path_output)?;
     if paths.is_empty() {
         return Err(AiError::new("noChanges"));
     }
-    if paths.iter().any(|(_, path)| {
-        path.split(" -> ")
-            .any(|path| is_sensitive_path(path) || excluded_path(path, exclusions))
-    }) {
-        return Err(AiError::new("sensitivePath"));
+    let (paths, excluded) = split_context_paths(paths, exclusions);
+    if paths.is_empty() {
+        return Err(AiError::new("noEligibleChanges"));
     }
-    let diff = String::from_utf8(git_output(
+    let excluded_files = excluded.iter().map(ChangedPath::label).collect::<Vec<_>>();
+    let diff = context_diff(
         repo_path,
         &[
             "diff",
@@ -2072,9 +2510,9 @@ fn writing_context(
             "--unified=1",
             &range,
         ],
-        MAX_COMMIT_TOTAL_CONTEXT_BYTES,
-    )?)
-    .map_err(|_| AiError::new("gitFailed"))?;
+        &paths,
+        &excluded,
+    )?;
     let commit_range = format!("{base_commit}..HEAD");
     let commits = if include_commit_history {
         String::from_utf8(git_output(
@@ -2098,11 +2536,12 @@ fn writing_context(
     .unwrap_or_else(|| "detached HEAD".to_string());
     let path_list = paths
         .iter()
-        .map(|(status, path)| format!("{status}\t{path}"))
+        .map(|change| format!("{}\t{}", change.status, change.label()))
         .collect::<Vec<_>>()
         .join("\n");
     let content = format!(
-        "Branch: {branch}\nBase reference: {base_reference}\nChanged files:\n{path_list}\n\nCommits:\n{}\nChanges:\n{diff}",
+        "Protected changes omitted: {}\nBranch: {branch}\nBase reference: {base_reference}\nChanged files:\n{path_list}\n\nCommits:\n{}\nChanges:\n{diff}",
+        excluded_files.len(),
         commits.trim()
     );
     let head = String::from_utf8(git_output(
@@ -2112,7 +2551,8 @@ fn writing_context(
     )?)
     .map_err(|_| AiError::new("gitFailed"))?;
     Ok(WritingContext {
-        files: paths.into_iter().map(|(_, path)| path).collect(),
+        files: paths.iter().map(ChangedPath::label).collect(),
+        excluded_files,
         snapshot: md5::compute(format!("{}\0{base_commit}\0{content}", head.trim())),
         content,
     })
@@ -2169,8 +2609,9 @@ fn render_summary_context(context: &CommitContext, summaries: &[String]) -> Stri
     } else {
         context.subject_limit.to_string()
     };
+    let omitted = context.excluded_files.len();
     format!(
-        "Branch: {}\nWorkflow: {}\nSubject limit: {subject_limit}\nExisting Git-provided or user message:\n{}\n\nStaged files:\n{}\n\nRecent commit messages for style:\n{}\n\nStaged change summaries:\n{}\n\n{}",
+        "Protected changes omitted: {omitted}\nBranch: {}\nWorkflow: {}\nSubject limit: {subject_limit}\nExisting Git-provided or user message:\n{}\n\nStaged files:\n{}\n\nRecent commit messages for style:\n{}\n\nStaged change summaries:\n{}\n\n{}",
         context.branch,
         context.workflow.label(),
         if context.existing_message.is_empty() {
@@ -2554,6 +2995,7 @@ async fn generate_ai_commit_messages_inner(
     );
     let (mut configuration, api_key) =
         configured_settings(state, true, AiTask::CommitMessage).await?;
+    attach_chatgpt_operation(state, &request.operation_id, &configuration)?;
     apply_repository_prompts(
         state,
         &request.repo_path,
@@ -2596,6 +3038,7 @@ async fn generate_ai_commit_messages_inner(
     let mut budget = AiRequestBudget::new();
     let mut candidates = Vec::with_capacity(request.candidate_count as usize);
     for _ in 0..request.candidate_count {
+        require_unchanged_chatgpt_profile(state, &configuration)?;
         candidates.push(
             generate_commit_message_from_context(
                 runtime,
@@ -2616,6 +3059,7 @@ async fn generate_ai_commit_messages_inner(
     if current_snapshot != expected_snapshot {
         return Err(AiError::new("stagedChangesChanged"));
     }
+    require_unchanged_chatgpt_profile(state, &configuration)?;
     emit_ai_progress(app, &request.operation_id, "commitMessage", "complete");
     Ok(AiCommitCandidatesResult { candidates })
 }
@@ -2750,6 +3194,7 @@ pub async fn get_ai_commit_context_preview(
         destination_authority: configuration.destination_authority()?,
         task: "commitMessage",
         files,
+        excluded_files: context.excluded_files,
         context_size_kib: context_bytes.div_ceil(1024),
         context_limit_kib: configuration.commit_context_limit_kib,
         includes_commit_history: include_commit_history,
@@ -2806,6 +3251,7 @@ pub async fn get_ai_writing_context_preview(
         destination_authority: configuration.destination_authority()?,
         task: request.task.identifier(),
         files: context.files,
+        excluded_files: context.excluded_files,
         context_size_kib: context_bytes.div_ceil(1024),
         context_limit_kib: configuration.commit_context_limit_kib,
         includes_commit_history: include_commit_history,
@@ -2826,6 +3272,7 @@ async fn generate_ai_writing_inner(
         "collectingContext",
     );
     let (configuration, api_key) = configured_settings(state, true, AiTask::Writing).await?;
+    attach_chatgpt_operation(state, &request.operation_id, &configuration)?;
     require_consent(state, &configuration)?;
     let (context, _) = prepare_writing_context(
         state,
@@ -2894,6 +3341,7 @@ async fn generate_ai_writing_inner(
     if current.snapshot != context.snapshot {
         return Err(AiError::new("repositoryChanged"));
     }
+    require_unchanged_chatgpt_profile(state, &configuration)?;
     emit_ai_progress(
         app,
         &request.operation_id,
@@ -3438,6 +3886,7 @@ async fn resolve_conflict_with_ai_inner_filtered(
     );
     let (mut configuration, api_key) =
         configured_settings(state, true, AiTask::ConflictResolution).await?;
+    attach_chatgpt_operation(state, &request.operation_id, &configuration)?;
     let (_, exclusions) = repository_context_options(state, &request.repo_path, &configuration);
     if excluded_path(&request.file_path, &exclusions) {
         return Err(AiError::new("sensitivePath"));
@@ -3534,6 +3983,7 @@ async fn resolve_conflict_with_ai_inner_filtered(
         structured_output_mode.unwrap_or(AiStructuredOutputMode::PromptOnly),
     )
     .map_err(|error| error.with_provider_response(result.metadata()))?;
+    require_unchanged_chatgpt_profile(state, &configuration)?;
     let proposal_id = proposal_id(&prepared.original_bytes);
     let proposals = regions
         .iter()
@@ -3730,6 +4180,7 @@ pub async fn get_ai_conflict_context_preview(
         destination_authority: configuration.destination_authority()?,
         task: "conflictResolution",
         files: vec![file_path],
+        excluded_files: Vec::new(),
         context_size_kib: context_bytes.div_ceil(1024),
         context_limit_kib: configuration.conflict_context_limit_kib,
         includes_commit_history: false,
@@ -3937,6 +4388,7 @@ mod tests {
     fn provider_configuration(provider: AiProvider, endpoint: String) -> EffectiveAiConfiguration {
         EffectiveAiConfiguration {
             enabled: true,
+            chat_gpt_account_id: None,
             profile_id: "test".to_string(),
             provider,
             endpoint,
@@ -4018,6 +4470,145 @@ mod tests {
                 "usage task {task} should record {expected_model}"
             );
         }
+    }
+
+    #[test]
+    fn chatgpt_profiles_fix_routes_and_reject_api_key_or_endpoint_overrides() {
+        let mut request = configuration_request(Some("chatgpt"));
+        request.provider = AiProvider::ChatGpt;
+        let profile = profile_from_request(&request, None);
+        assert_eq!(profile.api_style, AiApiStyle::Responses);
+        assert_eq!(profile.request_path, "/responses");
+        assert_eq!(profile.models_path, "/models");
+        assert!(profile.max_tokens_field.is_empty());
+        assert!(validate_configuration(&request).is_ok());
+        request.api_key = Some("api-key".into());
+        assert_eq!(
+            validate_configuration(&request).unwrap_err().code,
+            "chatGptConfigurationInvalid"
+        );
+        request.api_key = None;
+        request.endpoint = "https://proxy.example/v1".into();
+        assert_eq!(
+            validate_configuration(&request).unwrap_err().code,
+            "chatGptConfigurationInvalid"
+        );
+        request.endpoint = "https://api.openai.com/v1".into();
+        request.request_path = Some("/chat/completions".into());
+        assert_eq!(
+            validate_configuration(&request).unwrap_err().code,
+            "chatGptConfigurationInvalid"
+        );
+    }
+
+    #[test]
+    fn chatgpt_profile_credentials_are_references_and_never_api_keys() {
+        let mut request = configuration_request(Some("chatgpt"));
+        request.provider = AiProvider::ChatGpt;
+        let mut profile = profile_from_request(&request, None);
+        assert!(profile.chat_gpt_account_id.is_none());
+        profile.chat_gpt_account_id = Some("registration".into());
+        profile.chat_gpt_disconnected = true;
+        let encoded = serde_json::to_value(&profile).unwrap();
+        assert_eq!(encoded["chatGptAccountId"], "registration");
+        assert!(encoded.get("accessToken").is_none());
+        assert_eq!(
+            profile_from_request(&request, Some(&profile))
+                .chat_gpt_account_id
+                .as_deref(),
+            Some("registration")
+        );
+        assert!(profile_from_request(&request, Some(&profile)).chat_gpt_disconnected);
+        request.provider = AiProvider::OpenAi;
+        assert!(
+            profile_from_request(&request, Some(&profile))
+                .chat_gpt_account_id
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unavailable_chatgpt_storage_does_not_break_the_settings_view() {
+        let directory = tempfile::tempdir().unwrap();
+        let git_service = crate::git::handler::GitService::new();
+        git_service.initialise_config(directory.path().join("config.toml"));
+        let mut request = configuration_request(Some("chatgpt"));
+        request.provider = AiProvider::ChatGpt;
+        git_service
+            .save_ai_profile(true, profile_from_request(&request, None))
+            .unwrap();
+        let state = AppState {
+            git_service,
+            avatar_service: Arc::new(crate::avatar::AvatarService::new(
+                crate::git::types::AvatarProviderMode::default(),
+                false,
+            )),
+            ai_extension: crate::ai::AiExtensionState::new(),
+        };
+        let view = tauri::async_runtime::block_on(configuration_view(&state)).unwrap();
+        assert!(!view.configured);
+        assert!(view.chat_gpt_account.is_none());
+        assert_eq!(view.chat_gpt_error.unwrap().code, "chatGptStorageFailed");
+        assert_eq!(
+            state
+                .git_service
+                .get_settings()
+                .extensions
+                .ai
+                .profiles
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn attaching_after_disconnect_rejects_the_old_profile_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let git_service = crate::git::handler::GitService::new();
+        git_service.initialise_config(directory.path().join("config.toml"));
+        git_service
+            .save_ai_profile(
+                true,
+                AiProfile {
+                    id: "chatgpt".into(),
+                    provider: AiProvider::ChatGpt,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        git_service
+            .set_ai_profile_chatgpt_account("chatgpt", "account".into(), None, false)
+            .unwrap();
+        let state = AppState {
+            git_service,
+            avatar_service: Arc::new(crate::avatar::AvatarService::new(
+                crate::git::types::AvatarProviderMode::default(),
+                false,
+            )),
+            ai_extension: crate::ai::AiExtensionState::new(),
+        };
+        let configuration = state
+            .ai_extension
+            .environment
+            .resolve(&state.git_service.get_settings())
+            .unwrap();
+        state.ai_extension.operations.begin("operation").unwrap();
+        state
+            .git_service
+            .disconnect_ai_profile_chatgpt("chatgpt")
+            .unwrap();
+        state
+            .ai_extension
+            .operations
+            .cancel_profile("chatgpt")
+            .unwrap();
+        assert_eq!(
+            attach_chatgpt_operation(&state, "operation", &configuration)
+                .unwrap_err()
+                .code,
+            "operationCancelled"
+        );
+        state.ai_extension.operations.finish("operation");
     }
 
     #[test]
@@ -4809,6 +5400,265 @@ mod tests {
     }
 
     #[test]
+    fn protected_changes_are_omitted_from_commit_and_writing_contexts() {
+        let repository = tempfile::tempdir().unwrap();
+        let dir = repository.path();
+        run_git(dir, &["init", "-q"]);
+        for (path, content) in [
+            ("safe[1].txt", "safe contents\n"),
+            ("safe1.txt", "glob secret\n"),
+            (".env", "environment secret\n"),
+            ("key.pem", "private key\n"),
+            ("private.txt", "excluded content\n"),
+        ] {
+            std::fs::write(dir.join(path), content).unwrap();
+        }
+        run_git(dir, &["add", "--all"]);
+        let exclusions = vec!["safe1.txt".to_string(), "private*".to_string()];
+        let repo = dir.to_str().unwrap();
+        let context =
+            build_commit_context(repo, 72, false, &exclusions, AiCommitWorkflow::Normal, "")
+                .unwrap();
+        assert_eq!(context.excluded_files.len(), 4);
+        let rendered = render_commit_context(&context);
+        assert!(rendered.contains("safe contents"));
+        assert!(rendered.contains("Protected changes omitted: 4"));
+        for secret in [
+            "glob secret",
+            "environment secret",
+            "private key",
+            "excluded content",
+            "safe1.txt",
+            ".env",
+            "key.pem",
+            "private.txt",
+        ] {
+            assert!(!rendered.contains(secret), "leaked {secret}");
+        }
+        let staged =
+            writing_context(repo, AiWritingTask::StagedReview, "", false, &exclusions).unwrap();
+        assert_eq!(staged.excluded_files.len(), 4);
+        assert!(!staged.content.contains("private key"));
+        run_git(
+            dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        let base = String::from_utf8(
+            git_output(repo, &["rev-parse", "HEAD"], MAX_GIT_METADATA_OUTPUT_BYTES).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("safe[1].txt"), "new safe contents\n").unwrap();
+        std::fs::write(dir.join("key.pem"), "new private key\n").unwrap();
+        run_git(dir, &["add", "--all"]);
+        run_git(
+            dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "changes",
+            ],
+        );
+        for task in [
+            AiWritingTask::BranchSummary,
+            AiWritingTask::PullRequestDescription,
+            AiWritingTask::ReleaseNotes,
+        ] {
+            let context = writing_context(repo, task, base.trim(), false, &exclusions).unwrap();
+            assert_eq!(context.excluded_files, vec!["key.pem"]);
+            assert!(context.content.contains("new safe contents"));
+            assert!(!context.content.contains("key.pem"));
+            assert!(!context.content.contains("new private key"));
+        }
+    }
+
+    #[test]
+    fn rename_and_copy_exclude_both_paths_when_either_is_protected() {
+        let paths =
+            parse_name_status(b"R100\0old.pem\0public.txt\0C100\0safe.txt\0.env\0M\0safe[1].txt\0")
+                .unwrap();
+        let (eligible, excluded) = split_context_paths(paths, &[]);
+        assert_eq!(eligible[0].label(), "safe[1].txt");
+        assert_eq!(excluded.len(), 2);
+        assert_eq!(excluded[0].label(), "old.pem -> public.txt");
+        assert_eq!(excluded[1].label(), "safe.txt -> .env");
+    }
+
+    #[test]
+    fn staged_rename_from_protected_path_is_excluded_as_a_whole() {
+        let repository = tempfile::tempdir().unwrap();
+        let dir = repository.path();
+        run_git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("old.pem"), "private material\n").unwrap();
+        run_git(dir, &["add", "--all"]);
+        run_git(
+            dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        run_git(dir, &["mv", "old.pem", "public.txt"]);
+        std::fs::write(dir.join("safe.txt"), "safe material\n").unwrap();
+        run_git(dir, &["add", "safe.txt"]);
+        let context = build_commit_context(
+            dir.to_str().unwrap(),
+            72,
+            false,
+            &[],
+            AiCommitWorkflow::Normal,
+            "",
+        )
+        .unwrap();
+        assert_eq!(context.excluded_files, vec!["old.pem -> public.txt"]);
+        let rendered = render_commit_context(&context);
+        assert!(rendered.contains("safe material"));
+        assert!(!rendered.contains("old.pem"));
+        assert!(!rendered.contains("public.txt"));
+        assert!(!rendered.contains("private material"));
+    }
+
+    #[test]
+    fn staged_copy_from_protected_path_is_excluded_as_a_whole() {
+        let repository = tempfile::tempdir().unwrap();
+        let dir = repository.path();
+        run_git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("old.pem"), "private material\n").unwrap();
+        run_git(dir, &["add", "--all"]);
+        run_git(
+            dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        std::fs::copy(dir.join("old.pem"), dir.join("public.txt")).unwrap();
+        std::fs::write(dir.join("safe.txt"), "safe material\n").unwrap();
+        run_git(dir, &["add", "--all"]);
+        let context = build_commit_context(
+            dir.to_str().unwrap(),
+            72,
+            false,
+            &[],
+            AiCommitWorkflow::Normal,
+            "",
+        )
+        .unwrap();
+        assert_eq!(context.excluded_files, vec!["old.pem -> public.txt"]);
+        let rendered = render_commit_context(&context);
+        assert!(rendered.contains("safe material"));
+        assert!(!rendered.contains("public.txt"));
+        assert!(!rendered.contains("private material"));
+    }
+
+    #[test]
+    fn excluding_a_copy_keeps_independent_source_changes() {
+        let repository = tempfile::tempdir().unwrap();
+        let dir = repository.path();
+        run_git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("source.txt"), "base contents\n").unwrap();
+        run_git(dir, &["add", "--all"]);
+        run_git(
+            dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        std::fs::copy(dir.join("source.txt"), dir.join(".env")).unwrap();
+        std::fs::write(
+            dir.join("source.txt"),
+            "base contents\nindependent change\n",
+        )
+        .unwrap();
+        run_git(dir, &["add", "--all"]);
+        let context = build_commit_context(
+            dir.to_str().unwrap(),
+            72,
+            false,
+            &[],
+            AiCommitWorkflow::Normal,
+            "",
+        )
+        .unwrap();
+        assert_eq!(context.excluded_files, vec!["source.txt -> .env"]);
+        assert!(context.diff.contains("independent change"));
+        assert!(!context.diff.contains(".env"));
+    }
+
+    #[test]
+    fn literal_diff_allowlists_are_batched_without_losing_files() {
+        let repository = tempfile::tempdir().unwrap();
+        let dir = repository.path();
+        run_git(dir, &["init", "-q"]);
+        let mut expected = Vec::new();
+        for index in 0..100 {
+            let name = format!("report_{index}_{}.txt", "x".repeat(100));
+            let content = format!("unique report contents {index}\n");
+            std::fs::write(dir.join(name), &content).unwrap();
+            expected.push(content);
+        }
+        std::fs::write(dir.join(".env"), "omitted credentials\n").unwrap();
+        run_git(dir, &["add", "--all"]);
+        let context = build_commit_context(
+            dir.to_str().unwrap(),
+            72,
+            false,
+            &[],
+            AiCommitWorkflow::Normal,
+            "",
+        )
+        .unwrap();
+        assert!(context.path_list.len() > MAX_GIT_DIFF_ARGUMENT_BYTES);
+        for content in expected {
+            assert_eq!(context.diff.matches(&format!("+{content}")).count(), 1);
+        }
+        assert!(!context.diff.contains("omitted credentials"));
+        assert_eq!(context.excluded_files, vec![".env"]);
+    }
+
+    #[test]
     fn commit_context_refuses_sensitive_and_oversized_changes() {
         let sensitive_repository = tempfile::tempdir().unwrap();
         run_git(sensitive_repository.path(), &["init", "-q"]);
@@ -4823,7 +5673,16 @@ mod tests {
             "",
         )
         .unwrap_err();
-        assert_eq!(error.code, "sensitivePath");
+        assert_eq!(error.code, "noEligibleChanges");
+        let writing_error = writing_context(
+            sensitive_repository.path().to_str().unwrap(),
+            AiWritingTask::StagedReview,
+            "",
+            false,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(writing_error.code, "noEligibleChanges");
 
         let large_repository = tempfile::tempdir().unwrap();
         run_git(large_repository.path(), &["init", "-q"]);
@@ -4875,6 +5734,7 @@ mod tests {
             existing_message: String::new(),
             subject_limit: 72,
             path_list: "M\tsrc/main.rs".to_string(),
+            excluded_files: Vec::new(),
             recent_messages: "feat: existing style".to_string(),
             diff: "diff --git a/src/main.rs b/src/main.rs".to_string(),
             staged_snapshot: md5::compute("snapshot"),
@@ -4925,6 +5785,7 @@ mod tests {
             existing_message: String::new(),
             subject_limit: 72,
             path_list: "M\tsrc/main.rs".to_string(),
+            excluded_files: Vec::new(),
             recent_messages: "feat: existing style".to_string(),
             diff: "x".repeat(request_context_bytes + 1),
             staged_snapshot: md5::compute("snapshot"),
@@ -4999,6 +5860,7 @@ mod tests {
             existing_message: String::new(),
             subject_limit: 72,
             path_list: "M\tsrc/main.rs".to_string(),
+            excluded_files: Vec::new(),
             recent_messages: "feat: existing style".to_string(),
             diff: diff.clone(),
             staged_snapshot: md5::compute("snapshot"),

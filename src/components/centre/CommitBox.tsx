@@ -3,7 +3,7 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import type { CommitPrimaryAction } from "../../types";
 import { getCommitMessageRecovery, openSettingsWindow } from "../../api/commands";
-import {AiCommitControls, type AiCommitWorkflow} from "../../features/ai";
+import {AiCommitControls, AiPlanStatus, type AiCommitWorkflow} from "../../features/ai";
 import {
   clearCommitMessageDraft,
   loadCommitMessageDraft,
@@ -421,6 +421,7 @@ export function CommitBox({
         data-allow-native-context-menu="true"
       />
 
+      {aiEnabled && aiConfigured && <AiPlanStatus className="commit-box__plan"/>}
       <div className="commit-box__meta">
         <div className="commit-box__meta-actions">
           <div
