@@ -1,0 +1,39 @@
+name: Feature request
+description: Suggest an idea or improvement for Gitmun
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement. Describe the problem you are trying to solve before the solution, so we can consider alternatives.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: What is currently awkward, missing or impossible to do?
+      placeholder: I'm frustrated when...
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: What would you like to happen?
+      description: A clear and concise description of the feature or change.
+      placeholder: Describe the solution you'd like
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Have you considered any alternatives or workarounds?
+      description: Include any other designs you've considered, or how you get by today.
+      placeholder: Describe alternatives you've considered
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Add screenshots, mockups or examples from other tools that show what you mean.
+    validations:
+      required: false
