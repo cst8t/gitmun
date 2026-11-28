@@ -59,6 +59,14 @@ body:
         - Linux
     validations:
       required: true
+  - type: input
+    id: git-version
+    attributes:
+      label: Git version
+      description: Output of `git --version`. Optional, but helps with version-specific behaviour.
+      placeholder: e.g. git version 2.43.0
+    validations:
+      required: false
   - type: textarea
     id: context
     attributes:
