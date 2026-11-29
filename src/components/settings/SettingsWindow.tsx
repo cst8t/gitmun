@@ -354,6 +354,8 @@ export function SettingsWindow() {
     const [loadedGlobalPullAutostash, setLoadedGlobalPullAutostash] = useState("");
     const [globalFetchPrune, setGlobalFetchPrune] = useState<GitBooleanConfig>("");
     const [loadedGlobalFetchPrune, setLoadedGlobalFetchPrune] = useState("");
+    const [globalSubmoduleRecurse, setGlobalSubmoduleRecurse] = useState<GitBooleanConfig>("");
+    const [loadedGlobalSubmoduleRecurse, setLoadedGlobalSubmoduleRecurse] = useState("");
     const [globalPushDefault, setGlobalPushDefault] = useState<PushDefaultMode>("");
     const [loadedGlobalPushDefault, setLoadedGlobalPushDefault] = useState("");
     const [globalPushAutoSetupRemote, setGlobalPushAutoSetupRemote] = useState<GitBooleanConfig>("");
@@ -579,6 +581,12 @@ export function SettingsWindow() {
             );
             setGlobalFetchPrune(fetchPrune);
             setLoadedGlobalFetchPrune(fetchPrune);
+            const submoduleRecurse = normaliseChoice<GitBooleanConfig>(
+                await invoke<string | null>("get_global_submodule_recurse"),
+                ["", "true", "false"],
+            );
+            setGlobalSubmoduleRecurse(submoduleRecurse);
+            setLoadedGlobalSubmoduleRecurse(submoduleRecurse);
             const pushDefault = normaliseChoice<PushDefaultMode>(
                 await invoke<string | null>("get_global_push_default"),
                 ["", "nothing", "current", "upstream", "simple", "matching"],
@@ -1292,6 +1300,7 @@ export function SettingsWindow() {
                 await saveGlobalConfigIfChanged(globalPullFastForward, loadedGlobalPullFastForward, "get_global_pull_ff", "set_global_pull_ff", "pullFf"),
                 await saveGlobalConfigIfChanged(globalPullAutostash, loadedGlobalPullAutostash, "get_global_pull_autostash", "set_global_pull_autostash", "pullAutostash"),
                 await saveGlobalConfigIfChanged(globalFetchPrune, loadedGlobalFetchPrune, "get_global_fetch_prune", "set_global_fetch_prune", "fetchPrune"),
+                await saveGlobalConfigIfChanged(globalSubmoduleRecurse, loadedGlobalSubmoduleRecurse, "get_global_submodule_recurse", "set_global_submodule_recurse", "submoduleRecurse"),
                 await saveGlobalConfigIfChanged(globalPushDefault, loadedGlobalPushDefault, "get_global_push_default", "set_global_push_default", "pushDefault"),
                 await saveGlobalConfigIfChanged(globalPushAutoSetupRemote, loadedGlobalPushAutoSetupRemote, "get_global_push_auto_setup_remote", "set_global_push_auto_setup_remote", "pushAutoSetupRemote"),
                 await saveGlobalConfigIfChanged(globalCoreEditor, loadedGlobalCoreEditor, "get_global_core_editor", "set_global_core_editor", "coreEditor"),
@@ -1428,6 +1437,12 @@ export function SettingsWindow() {
             );
             setGlobalFetchPrune(savedFetchPrune);
             setLoadedGlobalFetchPrune(savedFetchPrune);
+            const savedSubmoduleRecurse = normaliseChoice<GitBooleanConfig>(
+                await invoke<string | null>("get_global_submodule_recurse"),
+                ["", "true", "false"],
+            );
+            setGlobalSubmoduleRecurse(savedSubmoduleRecurse);
+            setLoadedGlobalSubmoduleRecurse(savedSubmoduleRecurse);
             const savedPushDefault = normaliseChoice<PushDefaultMode>(
                 await invoke<string | null>("get_global_push_default"),
                 ["", "nothing", "current", "upstream", "simple", "matching"],
@@ -1509,6 +1524,8 @@ export function SettingsWindow() {
         loadedGlobalPullAutostash,
         globalFetchPrune,
         loadedGlobalFetchPrune,
+        globalSubmoduleRecurse,
+        loadedGlobalSubmoduleRecurse,
         globalPushDefault,
         loadedGlobalPushDefault,
         globalPushAutoSetupRemote,
@@ -3278,6 +3295,21 @@ export function SettingsWindow() {
                                 className="settings-window__select"
                                 value={globalFetchPrune}
                                 onChange={e => setGlobalFetchPrune(e.target.value as GitBooleanConfig)}
+                            >
+                                <option value="">{t("options.booleanDefault")}</option>
+                                <option value="true">{t("options.booleanTrue")}</option>
+                                <option value="false">{t("options.booleanFalse")}</option>
+                            </select>
+                        </div>
+
+                        <div className="settings-window__row">
+                            <label className="settings-window__label">
+                                <GitConfigLabel configKey="submodule.recurse">{t("labels.submoduleRecurse")}</GitConfigLabel>
+                            </label>
+                            <select
+                                className="settings-window__select"
+                                value={globalSubmoduleRecurse}
+                                onChange={e => setGlobalSubmoduleRecurse(e.target.value as GitBooleanConfig)}
                             >
                                 <option value="">{t("options.booleanDefault")}</option>
                                 <option value="true">{t("options.booleanTrue")}</option>

@@ -143,6 +143,7 @@ function GitSettingsSkeleton() {
                 <SkeletonSelectRow label={<GitConfigLabel configKey="pull.ff">{t("labels.pullFastForward")}</GitConfigLabel>}/>
                 <SkeletonSelectRow label={<GitConfigLabel configKey="pull.autostash">{t("labels.pullAutostash")}</GitConfigLabel>}/>
                 <SkeletonSelectRow label={<GitConfigLabel configKey="fetch.prune">{t("labels.fetchBehaviour")}</GitConfigLabel>}/>
+                <SkeletonSelectRow label={<GitConfigLabel configKey="submodule.recurse">{t("labels.submoduleRecurse")}</GitConfigLabel>}/>
                 <SkeletonSelectRow label={<GitConfigLabel configKey="push.default">{t("labels.pushDefault")}</GitConfigLabel>}/>
                 <SkeletonSelectRow label={<GitConfigLabel configKey="push.autoSetupRemote">{t("labels.pushUpstream")}</GitConfigLabel>}/>
             </section>

@@ -141,6 +141,7 @@
     "errorMessages": "Error messages",
     "errorToastClearDelayMs": "Error message auto-close delay (ms)",
     "pullAutostash": "Pull autostash",
+    "submoduleRecurse": "Submodule recursion",
     "pullFastForward": "Pull fast-forward",
     "pullRebase": "Pull strategy",
     "pushBehaviour": "Push behaviour",

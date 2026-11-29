@@ -487,6 +487,11 @@ pub fn get_global_fetch_prune() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+pub fn get_global_submodule_recurse() -> Result<Option<String>, String> {
+    git_config_global_get("submodule.recurse")
+}
+
+#[tauri::command]
 pub fn get_global_push_default() -> Result<Option<String>, String> {
     git_config_global_get("push.default")
 }
@@ -950,6 +955,20 @@ pub fn set_global_fetch_prune(fetch_prune: String) -> Result<OperationResult, St
         "fetch.prune",
         &value,
         "Cleared fetch.prune from global git config",
+    )
+}
+
+#[tauri::command]
+pub fn set_global_submodule_recurse(submodule_recurse: String) -> Result<OperationResult, String> {
+    let value = validate_config_choice(
+        &submodule_recurse,
+        &["", "true", "false"],
+        "submodule.recurse",
+    )?;
+    set_optional_global_config(
+        "submodule.recurse",
+        &value,
+        "Cleared submodule.recurse from global git config",
     )
 }
 
