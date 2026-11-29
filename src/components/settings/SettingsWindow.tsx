@@ -244,13 +244,20 @@ function aiErrorCode(error: unknown): string {
     return "unknown";
 }
 
-function localiseAiSettingsError(error: unknown, translate: TFunction<"settings">): string {
+function localiseAiSettingsError(
+    error: unknown,
+    translate: TFunction<"settings">,
+    translateAi: TFunction<"ai">,
+): string {
     const code = aiErrorCode(error);
     const detail = typeof error === "object" && error !== null && "detail" in error
         ? String((error as AiError).detail ?? "")
         : "";
     if (code === "invalidEnvironment" && /^[A-Z][A-Z0-9_]+$/.test(detail)) {
         return translate("aiErrors.invalidEnvironmentVariable", {variable: detail});
+    }
+    if (code.startsWith("chatGpt")) {
+        return translateAi(`errors.${code}`, {defaultValue: translateAi("errors.unknown")});
     }
     return translate(`aiErrors.${code}`, {defaultValue: translate("aiErrors.unknown")});
 }
@@ -840,7 +847,7 @@ export function SettingsWindow() {
             })
             .catch(error => {
                 if (aiProfileSelectionRef.current === profile.id && aiDraftRevisionRef.current === revision) {
-                    setStatus(localiseAiSettingsError(error, t));
+                    setStatus(localiseAiSettingsError(error, t, tAi));
                 }
             });
     }, [aiConfiguration, t]);
@@ -910,7 +917,7 @@ export function SettingsWindow() {
             setAiAzureDeployment(profile?.azureDeployment ?? "");
             setAiAzureApiVersion(profile?.azureApiVersion || "2024-10-21");
         } catch (error) {
-            setStatus(localiseAiSettingsError(error, t));
+            setStatus(localiseAiSettingsError(error, t, tAi));
         }
     }, [aiConfiguration, aiProfileId, t]);
 
@@ -954,7 +961,7 @@ export function SettingsWindow() {
             setAiModelPage(page.page);
             setAiModelsHaveMore(page.hasMore);
         } catch (error) {
-            setStatus(localiseAiSettingsError(error, t));
+            setStatus(localiseAiSettingsError(error, t, tAi));
         } finally {
             setDiscoveringAiModels(false);
         }
@@ -997,7 +1004,7 @@ export function SettingsWindow() {
                 ? {...currentModel, ...details, zeroDataRetention: currentModel.zeroDataRetention}
                 : currentModel));
         } catch (error) {
-            setStatus(localiseAiSettingsError(error, t));
+            setStatus(localiseAiSettingsError(error, t, tAi));
         } finally {
             setDiscoveringAiModels(false);
         }
@@ -1009,7 +1016,7 @@ export function SettingsWindow() {
             setAiUsageHistory([]);
             setStatus(t("status.aiUsageHistoryCleared"));
         } catch (error) {
-            setStatus(localiseAiSettingsError(error, t));
+            setStatus(localiseAiSettingsError(error, t, tAi));
         }
     }, [t]);
 
@@ -1041,7 +1048,7 @@ export function SettingsWindow() {
             setAiApiKeyState("");
             setStatus(t("status.aiKeyCleared"));
         } catch (error) {
-            setStatus(localiseAiSettingsError(error, t));
+            setStatus(localiseAiSettingsError(error, t, tAi));
         }
     }, [aiProfileId, t]);
 
@@ -1055,7 +1062,7 @@ export function SettingsWindow() {
             if (!profileId) return;
             void getAiConfiguration(profileId).then(configuration => {
                 if (active && request === requestRevision && aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision && configuration.provider === aiProviderRef.current) setAiConfiguration(configuration);
-            }).catch(error => { if (active && request === requestRevision && aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) setStatus(localiseAiSettingsError(error, t)); });
+            }).catch(error => { if (active && request === requestRevision && aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) setStatus(localiseAiSettingsError(error, t, tAi)); });
         }).catch(() => () => {}));
         return () => { active = false; for (const subscription of subscriptions) void subscription.then(remove => remove()).catch(() => {}); };
     }, [t]);
@@ -1099,7 +1106,7 @@ export function SettingsWindow() {
             await emit("ai-configuration-updated");
             if (aiDraftRevisionRef.current === revision && chatGptAttemptRef.current === operationId) setStatus(t("status.aiChatGptConnected"));
         } catch (error) {
-            if (aiDraftRevisionRef.current === revision && chatGptAttemptRef.current === operationId) setStatus(localiseAiSettingsError(error, t));
+            if (aiDraftRevisionRef.current === revision && chatGptAttemptRef.current === operationId) setStatus(localiseAiSettingsError(error, t, tAi));
         }
         finally {
             if (chatGptAttemptRef.current === operationId) {
@@ -1114,7 +1121,7 @@ export function SettingsWindow() {
         chatGptAttemptRef.current = "";
         setChatGptOperation("");
         if (operationId) void cancelAiOperation(operationId).catch(error => {
-            if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "operationNotFound") setStatus(localiseAiSettingsError(error, t));
+            if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "operationNotFound") setStatus(localiseAiSettingsError(error, t, tAi));
         });
     };
 
@@ -1130,7 +1137,7 @@ export function SettingsWindow() {
             }
             await emit("ai-configuration-updated");
         } catch (error) {
-            if (aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) setStatus(localiseAiSettingsError(error, t));
+            if (aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) setStatus(localiseAiSettingsError(error, t, tAi));
         } finally {
             try {
                 const configuration = await getAiConfiguration(profileId);
@@ -1142,7 +1149,7 @@ export function SettingsWindow() {
                     setAiModels([]);
                 }
             } catch (error) {
-                if (aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) setStatus(localiseAiSettingsError(error, t));
+                if (aiProfileSelectionRef.current === profileId && aiDraftRevisionRef.current === revision) setStatus(localiseAiSettingsError(error, t, tAi));
             }
             setChatGptOperation("");
         }
@@ -1161,7 +1168,7 @@ export function SettingsWindow() {
             setStatus(t("status.aiOpenRouterConnected"));
         } catch (error) {
             setStatus(t("status.aiOpenRouterConnectionFailed", {
-                message: localiseAiSettingsError(error, t),
+                message: localiseAiSettingsError(error, t, tAi),
             }));
         } finally {
             setConnectingOpenRouter(false);
@@ -1177,7 +1184,7 @@ export function SettingsWindow() {
             setAiBedrockSessionToken("");
             setStatus(t("status.aiKeyStored"));
         } catch (error) {
-            setStatus(localiseAiSettingsError(error, t));
+            setStatus(localiseAiSettingsError(error, t, tAi));
         }
     }, [aiCredentialValue, saveCurrentAiConfiguration, t]);
 
@@ -1208,7 +1215,7 @@ export function SettingsWindow() {
             const tokenCount = (result.usage.inputTokens ?? 0) + (result.usage.outputTokens ?? 0);
             if (aiDraftRevisionRef.current === revision) setStatus(t("status.aiConnectionSucceeded", {count: tokenCount}));
         } catch (error) {
-            if (aiDraftRevisionRef.current === revision) setStatus(t("status.aiConnectionFailed", {message: localiseAiSettingsError(error, t)}));
+            if (aiDraftRevisionRef.current === revision) setStatus(t("status.aiConnectionFailed", {message: localiseAiSettingsError(error, t, tAi)}));
         } finally {
             setTestingAi(false);
         }
@@ -2257,7 +2264,7 @@ export function SettingsWindow() {
                                         {aiConfiguration?.chatGptAccount && <div className="settings-window__section-note">{aiConfiguration.chatGptAccount.label}</div>}
                                         <div className="settings-window__section-note">{aiConfiguration?.chatGptAccount ? t(aiConfiguration.chatGptAccount.signedIn ? (aiConfiguration.chatGptAccount.planEnabled ? "notes.aiChatGptConnected" : "notes.aiChatGptPlanDisabled") : "notes.aiChatGptSignedOut") : t("notes.aiChatGptSignIn")}</div>
                                         <div className="settings-window__section-note">{t("notes.aiChatGptProfile")}</div>
-                                        {aiConfiguration?.chatGptError && <div className="settings-window__section-note" role="alert">{localiseAiSettingsError(aiConfiguration.chatGptError, t)}</div>}
+                                        {aiConfiguration?.chatGptError && <div className="settings-window__section-note" role="alert">{localiseAiSettingsError(aiConfiguration.chatGptError, t, tAi)}</div>}
                                         {chatGptOperation.startsWith("chatgpt-") && <div className="settings-window__section-note" role="status">{t("notes.aiChatGptConnecting")}</div>}
                                         <div className="settings-window__inline-controls">
                                             {!aiConfiguration?.chatGptAccount?.signedIn && <button type="button" data-oai-siwc-button className="settings-window__btn settings-window__chatgpt-button" disabled={Boolean(chatGptOperation)} onClick={() => void handleChatGptConnect()}><OpenAiLogo size={18} aria-hidden="true"/>{t("actions.aiChatGptContinue")}</button>}

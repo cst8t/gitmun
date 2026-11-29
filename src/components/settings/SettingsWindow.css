@@ -701,9 +701,9 @@
 }
 
 .settings-window__chatgpt-button {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    background: var(--text-primary);
-    color: var(--bg);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--text-primary);
+  color: var(--bg);
 }

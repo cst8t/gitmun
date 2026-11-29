@@ -15,7 +15,6 @@ export function AiPlanStatus({className = ""}: {className?: string}) {
         let revision = 0;
         const refresh = () => {
             const request = ++revision;
-            setConfiguration(null);
             void Promise.resolve().then(() => getAiConfiguration()).then(configuration => {
                 if (active && request === revision) setConfiguration(configuration);
             }).catch(() => { if (active && request === revision) setConfiguration(null); });

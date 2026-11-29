@@ -444,21 +444,7 @@
     "routeInvalid": "Enter valid provider route and routing values.",
     "timeout": "The provider request timed out.",
     "unsafeRedirect": "Gitmun blocked an authenticated provider redirect.",
-    "unknown": "The AI request failed.",
-    "chatGptSignInRequired": "Sign in to ChatGPT to continue.",
-    "chatGptPlanDisabled": "Enable ChatGPT plan usage in AI settings.",
-    "chatGptNotEligible": "ChatGPT plan usage is unavailable for this account, workspace or region.",
-    "chatGptUsageLimit": "A ChatGPT plan or app usage limit was reached. Manage usage in ChatGPT settings.",
-    "chatGptUnavailable": "ChatGPT plan usage is temporarily unavailable.",
-    "chatGptUnsupportedCapability": "This capability is unavailable for ChatGPT plan usage.",
-    "chatGptInvalidCallback": "The ChatGPT sign-in response was invalid.",
-    "chatGptOAuthDenied": "ChatGPT sign-in was declined.",
-    "chatGptOAuthTimedOut": "ChatGPT sign-in timed out.",
-    "chatGptIdentityInvalid": "The ChatGPT account identity could not be verified.",
-    "chatGptStorageFailed": "ChatGPT credentials could not be stored securely.",
-    "chatGptConfigurationInvalid": "The ChatGPT provider configuration is invalid.",
-    "chatGptModelUnavailable": "The selected ChatGPT model is unavailable.",
-    "chatGptOAuthFailed": "ChatGPT sign-in failed."
+    "unknown": "The AI request failed."
   },
   "switches": {
     "autoCheckUpdates": "Automatically check for updates on launch",

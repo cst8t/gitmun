@@ -79,7 +79,7 @@ fn provider_error(status: StatusCode, headers: &HeaderMap, value: &Value) -> AiE
             "chatGptUnavailable"
         }
         _ if status == StatusCode::UNAUTHORIZED => "chatGptSignInRequired",
-        _ if status == StatusCode::TOO_MANY_REQUESTS => "chatGptUsageLimit",
+        _ if status == StatusCode::TOO_MANY_REQUESTS => "chatGptUnavailable",
         _ if status == StatusCode::FORBIDDEN => "chatGptNotEligible",
         _ => "chatGptUnavailable",
     };
@@ -174,7 +174,11 @@ pub(crate) async fn catalogue(
     if !status.is_success() {
         return Err(provider_error(status, &headers, &value));
     }
-    parse_models(&value)
+    let models = parse_models(&value)?;
+    if let Some(accounts) = runtime.chatgpt.get() {
+        accounts.cache_catalogue(account, models.iter().map(|model| model.id.clone()).collect());
+    }
+    Ok(models)
 }
 
 fn parse_models(value: &Value) -> Result<Vec<AiModelInfo>, AiError> {
@@ -221,15 +225,16 @@ pub(crate) async fn send_request(
         return Err(AiError::new("operationCancelled"));
     }
     let work = async {
-        let models = catalogue(runtime, configuration).await?;
-        if !models.iter().any(|model| model.id == configuration.model) {
-            return Err(AiError::new("chatGptModelUnavailable"));
-        }
         let accounts = runtime
             .chatgpt
             .get()
             .ok_or_else(|| AiError::new("chatGptSignInRequired"))?;
         let revision = accounts.session_revision(account).await?;
+        if let Some(catalogue) = accounts.cached_catalogue(account) {
+            if !catalogue.iter().any(|model| model == &configuration.model) {
+                return Err(AiError::new("chatGptModelUnavailable"));
+            }
+        }
         let credential = token(runtime, account).await?;
         let body = request_body(configuration, system, user, effort, contract, mode);
         budget.charge(&body)?;

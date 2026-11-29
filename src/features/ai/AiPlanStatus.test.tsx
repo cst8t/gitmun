@@ -72,13 +72,13 @@ describe("AI plan feedback", () => {
         await waitFor(() => expect(mocks.remove).toHaveBeenCalledTimes(2));
     });
 
-    it("clears obsolete status while configuration refreshes and recovers after a failure", async () => {
+    it("keeps the current status while configuration refreshes and clears it after a failure", async () => {
         render(<AiPlanStatus/>);
         await screen.findByText("Using ChatGPT plan");
         const nextConfiguration = deferred<AiConfigurationView>();
         mocks.configuration.mockReturnValueOnce(nextConfiguration.promise);
         await act(async () => { mocks.listeners.get("instance-settings-updated")!(); });
-        expect(screen.queryByText("Using ChatGPT plan")).not.toBeInTheDocument();
+        expect(screen.getByText("Using ChatGPT plan")).toBeInTheDocument();
         await act(async () => { nextConfiguration.reject(new Error("extension unavailable")); });
         expect(screen.queryByRole("button", {name: "Manage usage"})).not.toBeInTheDocument();
         await act(async () => { mocks.listeners.get("ai-configuration-updated")!(); });

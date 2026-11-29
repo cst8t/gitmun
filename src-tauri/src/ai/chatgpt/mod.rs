@@ -1,6 +1,7 @@
 mod oauth;
 mod storage;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,13 +29,42 @@ pub struct ChatGptAccountView {
 
 pub(crate) struct ChatGptAccounts {
     storage: Arc<Storage>,
+    /// Cached model catalogues keyed by account, filled only by explicit discovery
+    /// and dropped on sign-out. In-memory only: a restart re-fetches `/v1/models`,
+    /// so a stale entry can never outlive the process that observed it.
+    catalogues: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>,
 }
 
 impl ChatGptAccounts {
     pub fn new(directory: PathBuf) -> Self {
         Self {
             storage: Arc::new(Storage::new(directory)),
+            catalogues: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) fn cache_catalogue(&self, account_id: &str, models: Vec<String>) {
+        let mut catalogues = self
+            .catalogues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        catalogues.insert(account_id.to_string(), models);
+    }
+
+    pub(crate) fn cached_catalogue(&self, account_id: &str) -> Option<Vec<String>> {
+        let catalogues = self
+            .catalogues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        catalogues.get(account_id).cloned()
+    }
+
+    pub(crate) fn forget_catalogue(&self, account_id: &str) {
+        let mut catalogues = self
+            .catalogues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        catalogues.remove(account_id);
     }
 
     pub async fn accounts(&self) -> Result<Vec<ChatGptAccountView>, AiError> {
@@ -74,6 +104,7 @@ impl ChatGptAccounts {
     pub async fn access_token(&self, client: &Client, account_id: &str) -> Result<String, AiError> {
         let accounts = Self {
             storage: self.storage.clone(),
+            catalogues: self.catalogues.clone(),
         };
         let client = client.clone();
         let id = account_id.to_string();
@@ -90,19 +121,21 @@ impl ChatGptAccounts {
     ) -> Result<String, AiError> {
         let storage = self.storage.clone();
         let account_id = account_id.to_string();
-        let (guard, registration, tokens) = blocking(move || {
+        let lookup_id = account_id.clone();
+        let (registration, tokens) = blocking(move || {
             let guard = storage.lock()?;
             let registry = storage.registry()?;
             let registration = registry
                 .accounts
                 .iter()
-                .find(|account| account.id == account_id && account.signed_in)
+                .find(|account| account.id == lookup_id && account.signed_in)
                 .cloned()
                 .ok_or_else(|| AiError::new("chatGptSignInRequired"))?;
             let tokens = storage
-                .tokens(&account_id)?
+                .tokens(&lookup_id)?
                 .ok_or_else(|| AiError::new("chatGptSignInRequired"))?;
-            Ok((guard, registration, tokens))
+            drop(guard);
+            Ok((registration, tokens))
         })
         .await?;
         if !tokens.plan_enabled() {
@@ -127,9 +160,10 @@ impl ChatGptAccounts {
                 let token = renewed.access_token.clone();
                 let enabled = renewed.plan_enabled();
                 blocking(move || {
-                    storage.save_tokens(&id, &renewed)?;
+                    let guard = storage.lock()?;
+                    let result = storage.save_tokens(&id, &renewed);
                     drop(guard);
-                    Ok(())
+                    result
                 })
                 .await?;
                 if !enabled {
@@ -139,6 +173,7 @@ impl ChatGptAccounts {
             }
             Err(error) if error.code == "chatGptSignInRequired" => {
                 blocking(move || {
+                    let guard = storage.lock()?;
                     let mut registry = storage.registry()?;
                     if let Some(account) = registry
                         .accounts
@@ -148,12 +183,14 @@ impl ChatGptAccounts {
                         account.signed_in = false;
                         account.session_revision = account.session_revision.saturating_add(1);
                     }
-                    storage.save_registry(&registry)?;
-                    storage.clear_tokens(&id)?;
+                    let result = storage
+                        .save_registry(&registry)
+                        .and_then(|()| storage.clear_tokens(&id));
                     drop(guard);
-                    Ok(())
+                    result
                 })
                 .await?;
+                self.forget_catalogue(&account_id);
                 Err(error)
             }
             Err(error) => Err(error),
@@ -254,7 +291,7 @@ impl ChatGptAccounts {
     pub async fn sign_out(&self, client: &Client, account_id: &str) -> Result<bool, AiError> {
         let storage = self.storage.clone();
         let id = account_id.to_string();
-        let (guard, registration, tokens) = blocking(move || {
+        let (registration, tokens) = blocking(move || {
             let guard = storage.lock()?;
             let mut registry = storage.registry()?;
             let registration = registry
@@ -266,8 +303,9 @@ impl ChatGptAccounts {
             registration.signed_in = false;
             registration.session_revision = registration.session_revision.saturating_add(1);
             let registration = registration.clone();
-            storage.save_registry(&registry)?;
-            Ok((guard, registration, tokens))
+            let result = storage.save_registry(&registry);
+            drop(guard);
+            result.map(|()| (registration, tokens))
         })
         .await?;
         let confirmed = match tokens {
@@ -286,13 +324,15 @@ impl ChatGptAccounts {
             }
         };
         let storage = self.storage.clone();
-        let id = registration.id;
+        let id = registration.id.clone();
         blocking(move || {
-            storage.clear_tokens(&id)?;
+            let guard = storage.lock()?;
+            let result = storage.clear_tokens(&id);
             drop(guard);
-            Ok(())
+            result
         })
         .await?;
+        self.forget_catalogue(account_id);
         Ok(confirmed)
     }
 
@@ -398,7 +438,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let accounts = ChatGptAccounts { storage };
+        let accounts = ChatGptAccounts {
+            storage,
+            catalogues: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        };
         let client = Client::new();
         assert_eq!(accounts.accounts().await.unwrap().len(), 2);
         assert_eq!(
@@ -468,7 +511,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let accounts = ChatGptAccounts { storage };
+        let accounts = ChatGptAccounts {
+            storage,
+            catalogues: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        };
         assert_eq!(
             accounts
                 .access_token(&Client::new(), "account")
