@@ -585,7 +585,7 @@ impl CliGitHandler {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout)
-            .trim_end()
+            .trim_end_matches(['\n', '\r'])
             .to_string();
         Ok(stdout)
     }
@@ -1455,7 +1455,9 @@ impl CliGitHandler {
     }
 
     fn append_patch(target: &mut String, patch: &str) {
-        let patch = patch.trim_end();
+        // Strip trailing newlines only: a final blank context line is a single
+        // space that must survive so git can parse the hunk.
+        let patch = patch.trim_end_matches(['\n', '\r']);
         if patch.is_empty() {
             return;
         }
