@@ -1350,6 +1350,42 @@ fn export_commit_patch_contains_selected_commit_changes() {
 }
 
 #[test]
+fn export_commit_patch_preserves_final_blank_context_line() {
+    let dir = init_repo();
+    write_file(dir.path(), "sonde-record.txt", "alpha\nbeta\n\n");
+    git(dir.path(), &["add", "sonde-record.txt"]);
+    git(dir.path(), &["commit", "-m", "add sonde record"]);
+    write_file(dir.path(), "sonde-record.txt", "gamma\nbeta\n\n");
+    git(dir.path(), &["add", "sonde-record.txt"]);
+    git(dir.path(), &["commit", "-m", "change sonde header"]);
+    let hash = head_hash(dir.path());
+
+    let patch = dir.path().join("sonde-record.patch");
+    handler()
+        .export_commit_patch_file(&export_commit_patch_request(&dir, &patch, vec![hash]))
+        .expect("export commit patch");
+
+    let output = fs::read_to_string(&patch).expect("read patch");
+    assert!(
+        output.ends_with(" \n"),
+        "patch must end with a blank context line, got {:?}",
+        output
+    );
+
+    // git must parse the exported patch without a corrupt-patch error.
+    let status = Command::new("git")
+        .args(["apply", "--stat", patch.to_str().unwrap()])
+        .current_dir(dir.path())
+        .output()
+        .expect("git apply --stat");
+    assert!(
+        status.status.success(),
+        "git apply --stat failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
+
+#[test]
 fn export_commit_patch_orders_multiple_commits_oldest_first() {
     let dir = init_repo();
     write_file(dir.path(), "survey-intake.txt", "morning survey\n");
