@@ -2531,6 +2531,32 @@ impl CliGitHandler {
         Self::validate_git_location(repo_url, "Repository URL")
     }
 
+    pub fn normalise_clone_branch(branch: Option<&str>) -> GitResult<Option<String>> {
+        let Some(raw) = branch else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+
+        if trimmed.starts_with('-') {
+            return Err(GitError::InvalidInput(
+                "Invalid branch name format".to_string(),
+            ));
+        }
+
+        if let Err(GitError::CommandFailed { .. }) =
+            Self::run_git(&["check-ref-format", "--branch", trimmed], None)
+        {
+            return Err(GitError::InvalidInput(
+                "Invalid branch name format".to_string(),
+            ));
+        }
+
+        Ok(Some(trimmed.to_string()))
+    }
+
     fn validate_remote_url(remote_url: &str) -> GitResult<()> {
         Self::validate_git_location(remote_url, "Remote URL")
     }
@@ -4365,9 +4391,17 @@ impl GitOperationHandler for CliGitHandler {
 
         Self::validate_clone_repo_url(repo_url)?;
 
+        let branch = Self::normalise_clone_branch(request.branch.as_deref())?;
         let final_destination = Self::resolve_clone_destination(repo_url, destination)?;
         let final_destination_str = final_destination.to_string_lossy().to_string();
-        let output = Self::run_git(&["clone", repo_url, &final_destination_str], None)?;
+        let mut args: Vec<&str> = vec!["clone", "--progress"];
+        if let Some(branch) = branch.as_deref() {
+            args.push("--branch");
+            args.push(branch);
+        }
+        args.push(repo_url);
+        args.push(&final_destination_str);
+        let output = Self::run_git(&args, None)?;
         Ok(OperationResult {
             message: format!("Cloned repository to {}", final_destination.display()),
             output: (!output.is_empty()).then_some(output),
@@ -8878,5 +8912,43 @@ UD deleted_by_them.rs
             index_after_stage
         );
         assert!(!index_path.with_file_name("index.lock").exists());
+    }
+
+    #[test]
+    fn normalise_clone_branch_treats_blank_as_none() {
+        assert_eq!(
+            CliGitHandler::normalise_clone_branch(None).expect("absent branch"),
+            None
+        );
+        assert_eq!(
+            CliGitHandler::normalise_clone_branch(Some("")).expect("empty branch"),
+            None
+        );
+        assert_eq!(
+            CliGitHandler::normalise_clone_branch(Some("   ")).expect("blank branch"),
+            None
+        );
+    }
+
+    #[test]
+    fn normalise_clone_branch_trims_a_valid_name() {
+        assert_eq!(
+            CliGitHandler::normalise_clone_branch(Some("  feature/payment-retry  "))
+                .expect("valid branch"),
+            Some("feature/payment-retry".to_string())
+        );
+        assert_eq!(
+            CliGitHandler::normalise_clone_branch(Some("main")).expect("plain branch"),
+            Some("main".to_string())
+        );
+    }
+
+    #[test]
+    fn normalise_clone_branch_rejects_unsafe_or_invalid_names() {
+        assert!(CliGitHandler::normalise_clone_branch(Some("--help")).is_err());
+        assert!(CliGitHandler::normalise_clone_branch(Some("-branch")).is_err());
+        assert!(CliGitHandler::normalise_clone_branch(Some("HEAD")).is_err());
+        assert!(CliGitHandler::normalise_clone_branch(Some("feat..fix")).is_err());
+        assert!(CliGitHandler::normalise_clone_branch(Some("my branch")).is_err());
     }
 }

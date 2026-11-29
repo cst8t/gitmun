@@ -45,6 +45,7 @@
     "featureDisabled": "Local Copy is disabled. Enable it in Experimental settings to use this feature.",
     "filesystemFailure": "Local Copy could not complete a filesystem operation at {{path}}. See the result log for details.",
     "gitFailure": "Git could not prepare the Local Copy source or destination. See the result log for details.",
+    "invalidBranch": "The branch name is not valid.",
     "invalidDestination": "The Local Copy destination is not valid: {{path}}.",
     "invalidSource": "The Local Copy source is not valid: {{path}}.",
     "overlappingPaths": "The source and destination must not contain one another.",
@@ -61,6 +62,7 @@
     "operation": "Operation",
     "repositoryUrl": "Repository URL or SSH path",
     "source": "Source",
+    "branch": "Branch",
     "title": "Clone Repository"
   },
   "log": {
@@ -81,11 +83,16 @@
     "sourceSet": "Source set to {{path}}",
     "ready": "Ready."
   },
+  "hints": {
+    "branchClone": "Optional. Leave blank to use the repository's default branch.",
+    "branchFilesOnly": "Optional. Leave blank to copy the current files from a local folder, or the default branch from a remote. Enter a branch to copy that branch's checkout instead of uncommitted and untracked files."
+  },
   "modes": {
     "clone": "Clone",
     "copy": "Local Copy"
   },
   "placeholders": {
+    "branch": "Default branch",
     "destinationLinux": "/home/username/GitmunProjects/repo",
     "destinationMac": "/Users/username/GitmunProjects/repo",
     "destinationWindows": "C:\\Users\\username\\GitmunProjects\\repo",

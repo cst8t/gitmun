@@ -649,6 +649,187 @@ mod tests {
             "new"
         );
     }
+
+    fn test_channel<T>() -> tauri::ipc::Channel<T> {
+        tauri::ipc::Channel::new(|_| Ok(()))
+    }
+
+    fn init_two_branch_repo() -> (tempfile::TempDir, tempfile::TempDir) {
+        let root = tempfile::TempDir::new().expect("create root dir");
+        let source = tempfile::TempDir::new().expect("create source dir");
+        let run_git = |args: &[&str], dir: &Path| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"], source.path());
+        run_git(&["config", "user.email", "test@gitmun.test"], source.path());
+        run_git(&["config", "user.name", "Gitmun Test"], source.path());
+        run_git(&["config", "commit.gpgsign", "false"], source.path());
+        std::fs::write(source.path().join("main.txt"), "main\n").expect("write main file");
+        run_git(&["add", "main.txt"], source.path());
+        run_git(&["commit", "-m", "initial"], source.path());
+        run_git(&["checkout", "-b", "feature/payment-retry"], source.path());
+        std::fs::write(source.path().join("feature.txt"), "feature\n").expect("write feature file");
+        run_git(&["add", "feature.txt"], source.path());
+        run_git(&["commit", "-m", "feature"], source.path());
+        run_git(&["checkout", "main"], source.path());
+        std::fs::write(source.path().join("untracked.txt"), "untracked\n").expect("write untracked file");
+        (root, source)
+    }
+
+    #[test]
+    fn normalise_local_copy_branch_treats_blank_as_none() {
+        assert_eq!(normalise_local_copy_branch(None).expect("absent branch"), None);
+        assert_eq!(normalise_local_copy_branch(Some("")).expect("empty branch"), None);
+        assert_eq!(normalise_local_copy_branch(Some("   ")).expect("blank branch"), None);
+    }
+
+    #[test]
+    fn normalise_local_copy_branch_trims_a_valid_name() {
+        assert_eq!(
+            normalise_local_copy_branch(Some("  feature/name  ")).expect("valid branch"),
+            Some("feature/name".to_string())
+        );
+    }
+
+    #[test]
+    fn normalise_local_copy_branch_rejects_a_leading_dash() {
+        let error = normalise_local_copy_branch(Some("--help")).expect_err("reject option-like branch");
+        assert_eq!(error.code, "invalidBranch");
+    }
+
+    #[test]
+    fn normalise_local_copy_branch_rejects_an_invalid_name() {
+        let error = normalise_local_copy_branch(Some("feat..fix")).expect_err("reject invalid branch");
+        assert_eq!(error.code, "invalidBranch");
+
+        let error = normalise_local_copy_branch(Some("HEAD")).expect_err("reject HEAD");
+        assert_eq!(error.code, "invalidBranch");
+    }
+
+    #[test]
+    fn normalise_requested_branch_treats_blank_as_none_and_trims_valid_names() {
+        assert_eq!(normalise_requested_branch(None).expect("absent branch"), None);
+        assert_eq!(normalise_requested_branch(Some(" \t ")).expect("blank branch"), None);
+        assert_eq!(
+            normalise_requested_branch(Some("  main  ")).expect("valid branch"),
+            Some("main".to_string())
+        );
+        assert!(normalise_requested_branch(Some("--help")).is_err());
+        assert!(normalise_requested_branch(Some("feat..fix")).is_err());
+    }
+
+    #[tokio::test]
+    async fn files_only_copy_without_a_branch_keeps_untracked_files() {
+        let (_root, source) = init_two_branch_repo();
+        let destination = tempfile::TempDir::new().expect("create destination dir");
+
+        run_files_only_copy(
+            source.path().to_str().expect("source path"),
+            &destination.path().join("copy"),
+            LocalCopyDestinationMode::DropOnTop,
+            None,
+            test_channel(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("copy working tree");
+
+        let copy = destination.path().join("copy");
+        assert!(copy.join("main.txt").exists());
+        assert!(copy.join("untracked.txt").exists());
+        assert!(!copy.join("feature.txt").exists());
+        assert!(
+            copy.join(".git").is_dir(),
+            "files-only copies exclude every .git entry but initialise fresh metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn files_only_copy_with_a_branch_copies_that_branch_checkout() {
+        let (_root, source) = init_two_branch_repo();
+        let destination = tempfile::TempDir::new().expect("create destination dir");
+
+        run_files_only_copy(
+            source.path().to_str().expect("source path"),
+            &destination.path().join("copy"),
+            LocalCopyDestinationMode::DropOnTop,
+            Some("feature/payment-retry"),
+            test_channel(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("copy branch checkout");
+
+        let copy = destination.path().join("copy");
+        assert!(copy.join("main.txt").exists());
+        assert!(copy.join("feature.txt").exists());
+        assert!(
+            !copy.join("untracked.txt").exists(),
+            "untracked files are not part of a branch checkout"
+        );
+        assert!(
+            copy.join(".git").is_dir(),
+            "files-only copies exclude every .git entry but initialise fresh metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn files_only_copy_with_an_unknown_branch_fails_without_leaving_a_destination() {
+        let (_root, source) = init_two_branch_repo();
+        let destination = tempfile::TempDir::new().expect("create destination dir");
+        let copy = destination.path().join("copy");
+
+        let error = run_files_only_copy(
+            source.path().to_str().expect("source path"),
+            &copy,
+            LocalCopyDestinationMode::DropOnTop,
+            Some("missing-branch"),
+            test_channel(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect_err("reject unknown branch");
+
+        assert_eq!(error.code, "gitFailure");
+        assert!(!copy.exists());
+    }
+
+    #[tokio::test]
+    async fn complete_repository_copy_with_a_branch_checks_out_that_branch() {
+        let (_root, source) = init_two_branch_repo();
+        let destination = tempfile::TempDir::new().expect("create destination dir");
+        let repo = destination.path().join("repo");
+
+        run_complete_repository_copy(
+            source.path().to_str().expect("source path"),
+            &repo,
+            Some("feature/payment-retry"),
+            test_channel(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("clone complete repository");
+
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("read HEAD");
+        assert_eq!(
+            String::from_utf8_lossy(&head.stdout).trim(),
+            "feature/payment-retry"
+        );
+        assert!(repo.join("feature.txt").exists());
+    }
 }
 
 #[tauri::command]
@@ -1043,6 +1224,7 @@ pub async fn local_copy_repo(
 
     let source = request.source.trim().to_string();
     let destination = PathBuf::from(request.destination.trim());
+    let branch = normalise_local_copy_branch(request.branch.as_deref())?;
 
     // Single-flight guard.  Reset the shared cancel flag after acquire so
     // a stale cancellation does not poison this operation.
@@ -1054,6 +1236,7 @@ pub async fn local_copy_repo(
         &destination,
         request.copy_mode,
         request.destination_mode,
+        branch.as_deref(),
         on_progress,
         cancel_flag.0.clone(),
     )
@@ -1092,6 +1275,7 @@ async fn run_local_copy_operation(
     destination: &Path,
     copy_mode: LocalCopyMode,
     destination_mode: LocalCopyDestinationMode,
+    branch: Option<&str>,
     on_progress: tauri::ipc::Channel<LocalCopyProgress>,
     shared_cancel: Arc<AtomicBool>,
 ) -> Result<LocalCopyResult, LocalCopyError> {
@@ -1105,7 +1289,14 @@ async fn run_local_copy_operation(
     let warning = match copy_mode {
         LocalCopyMode::CompleteRepository => {
             validate_complete_repository_copy_request(source, destination)?;
-            run_complete_repository_copy(source, destination, on_progress, cancel.clone()).await?
+            run_complete_repository_copy(
+                source,
+                destination,
+                branch,
+                on_progress,
+                cancel.clone(),
+            )
+            .await?
         }
         LocalCopyMode::FilesOnly => {
             validate_files_only_copy_request(source, destination)?;
@@ -1113,6 +1304,7 @@ async fn run_local_copy_operation(
                 source,
                 destination,
                 destination_mode,
+                branch,
                 on_progress,
                 cancel.clone(),
             )
@@ -1160,6 +1352,34 @@ fn require_local_copy_enabled(enabled: bool) -> Result<(), LocalCopyError> {
     } else {
         Err(local_copy_error("featureDisabled", None, None))
     }
+}
+
+fn normalise_local_copy_branch(branch: Option<&str>) -> Result<Option<String>, LocalCopyError> {
+    let Some(raw) = branch else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    if trimmed.starts_with('-') {
+        return Err(local_copy_error("invalidBranch", None, None));
+    }
+
+    let mut command = crate::git_command();
+    configure_command(&mut command);
+    let output = command
+        .args(["check-ref-format", "--branch", trimmed])
+        .output()
+        .map_err(|error| {
+            local_copy_error("invalidBranch", None, Some(error.to_string()))
+        })?;
+    if !output.status.success() {
+        return Err(local_copy_error("invalidBranch", None, None));
+    }
+
+    Ok(Some(trimmed.to_string()))
 }
 
 fn validate_complete_repository_copy_request(
@@ -1324,6 +1544,7 @@ fn canonical_destination_path(destination: &Path) -> Result<PathBuf, LocalCopyEr
 async fn run_complete_repository_copy(
     source: &str,
     destination: &Path,
+    branch: Option<&str>,
     on_progress: tauri::ipc::Channel<LocalCopyProgress>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Option<LocalCopyWarning>, LocalCopyError> {
@@ -1335,6 +1556,7 @@ async fn run_complete_repository_copy(
         source,
         &staged_repository,
         true,
+        branch,
         on_progress.clone(),
         cancel.clone(),
     )
@@ -1365,6 +1587,7 @@ async fn run_files_only_copy(
     source: &str,
     destination: &Path,
     destination_mode: LocalCopyDestinationMode,
+    branch: Option<&str>,
     on_progress: tauri::ipc::Channel<LocalCopyProgress>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Option<LocalCopyWarning>, LocalCopyError> {
@@ -1402,7 +1625,7 @@ async fn run_files_only_copy(
 
     let workspace = create_copy_workspace(destination)?;
     let staged_source = workspace.join("source");
-    let copy_source = if source_is_local {
+    let copy_source = if source_is_local && branch.is_none() {
         local_source
     } else {
         send_local_copy_phase(&on_progress, LocalCopyProgressPhase::Cloning);
@@ -1410,6 +1633,7 @@ async fn run_files_only_copy(
             source,
             &staged_source,
             true,
+            branch,
             on_progress.clone(),
             cancel.clone(),
         )
@@ -2301,6 +2525,7 @@ async fn run_local_copy_git_clone(
     source: &str,
     destination: &Path,
     recursive_submodules: bool,
+    branch: Option<&str>,
     on_progress: tauri::ipc::Channel<LocalCopyProgress>,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), LocalCopyError> {
@@ -2308,6 +2533,9 @@ async fn run_local_copy_git_clone(
     let mut command = crate::git_command();
     configure_command(&mut command);
     command.args(["clone", "--progress"]);
+    if let Some(branch) = branch {
+        command.args(["--branch", branch]);
+    }
     if recursive_submodules {
         command.arg("--recurse-submodules");
     }
@@ -2405,9 +2633,15 @@ async fn run_local_copy_git_clone(
     })?
 }
 
+fn normalise_requested_branch(branch: Option<&str>) -> Result<Option<String>, String> {
+    crate::git::cli::CliGitHandler::normalise_clone_branch(branch)
+        .map_err(|error| error.to_string())
+}
+
 async fn run_git_clone_with_progress(
     repo_url: &str,
     final_dest_str: &str,
+    branch: Option<&str>,
     on_progress: tauri::ipc::Channel<String>,
     cancel: Arc<AtomicBool>,
     dest_existed: bool,
@@ -2415,7 +2649,12 @@ async fn run_git_clone_with_progress(
     let cleanup_path = final_dest_str.to_string();
     let mut cmd = crate::git_command();
     configure_command(&mut cmd);
-    cmd.args(["clone", "--progress", repo_url, final_dest_str])
+    cmd.args(["clone", "--progress"]);
+    if let Some(branch) = branch {
+        cmd.args(["--branch", branch]);
+    }
+    cmd.arg(repo_url)
+        .arg(final_dest_str)
         .stderr(Stdio::piped())
         .stdout(Stdio::null());
 
@@ -2508,6 +2747,8 @@ pub async fn clone_repo(
 
     CliGitHandler::validate_clone_repo_url(&repo_url).map_err(|e| e.to_string())?;
 
+    let branch = normalise_requested_branch(request.branch.as_deref())?;
+
     let final_dest = CliGitHandler::resolve_clone_destination(&repo_url, &destination)
         .map_err(|e| e.to_string())?;
     let final_dest_str = final_dest.to_string_lossy().to_string();
@@ -2521,6 +2762,7 @@ pub async fn clone_repo(
     run_git_clone_with_progress(
         &repo_url,
         &final_dest_str,
+        branch.as_deref(),
         on_progress,
         cancel_flag.0.clone(),
         dest_existed,

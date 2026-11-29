@@ -24,6 +24,8 @@ pub struct CloneStartupOptions {
     pub repo_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub start_clone: bool,
 }
@@ -38,6 +40,8 @@ pub struct LocalCopyStartupOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub copy_mode: Option<LocalCopyMode>,
     pub destination_mode: LocalCopyDestinationMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub start_copy: bool,
 }
@@ -91,6 +95,8 @@ enum Command {
         destination: Option<PathBuf>,
         #[arg(long, value_name = "DESTINATION", conflicts_with = "destination")]
         to: Option<PathBuf>,
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
         #[arg(long)]
         start: bool,
     },
@@ -106,6 +112,8 @@ enum Command {
         mode: Option<CliLocalCopyMode>,
         #[arg(long)]
         delete_existing: bool,
+        #[arg(long, value_name = "BRANCH")]
+        branch: Option<String>,
         #[arg(long)]
         start: bool,
     },
@@ -178,20 +186,23 @@ pub fn parse_cli(args: impl IntoIterator<Item = OsString>) -> CliOutcome {
             repo,
             destination,
             to,
+            branch,
             start,
-        }) => clone_action(repo, destination.or(to), start, routing),
+        }) => clone_action(repo, destination.or(to), branch, start, routing),
         Some(Command::Copy {
             source,
             destination,
             to,
             mode,
             delete_existing,
+            branch,
             start,
         }) => copy_action(
             source,
             destination.or(to),
             mode,
             delete_existing,
+            branch,
             start,
             routing,
         ),
@@ -254,6 +265,7 @@ fn launch_action(
 fn clone_action(
     repo_url: Option<String>,
     destination: Option<PathBuf>,
+    branch: Option<String>,
     start_clone: bool,
     routing: Option<WindowRouting>,
 ) -> CliOutcome {
@@ -265,6 +277,7 @@ fn clone_action(
     let options = CloneStartupOptions {
         repo_url,
         destination: Some(path.clone()),
+        branch,
         start_clone,
     };
 
@@ -281,6 +294,7 @@ fn copy_action(
     destination: Option<PathBuf>,
     mode: Option<CliLocalCopyMode>,
     delete_existing: bool,
+    branch: Option<String>,
     start_copy: bool,
     routing: Option<WindowRouting>,
 ) -> CliOutcome {
@@ -311,6 +325,7 @@ fn copy_action(
         } else {
             LocalCopyDestinationMode::DropOnTop
         },
+        branch,
         start_copy,
     };
 
@@ -404,6 +419,7 @@ mod tests {
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: None,
                     destination: Some(current_dir_path().to_string_lossy().into_owned()),
+                    branch: None,
                     start_clone: false,
                 })),
             }))
@@ -428,6 +444,7 @@ mod tests {
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: Some("git@github.com:owner/repo.git".to_string()),
                     destination: Some(destination),
+                    branch: None,
                     start_clone: false,
                 })),
             }))
@@ -447,6 +464,7 @@ mod tests {
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: None,
                     destination: Some(destination),
+                    branch: None,
                     start_clone: false,
                 })),
             }))
@@ -469,8 +487,64 @@ mod tests {
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: Some("https://example.test/repo.git".to_string()),
                     destination: Some(current_dir_path().to_string_lossy().into_owned()),
+                    branch: None,
                     start_clone: true,
                 })),
+            }))
+        );
+    }
+
+    #[test]
+    fn parses_clone_branch_option() {
+        assert_eq!(
+            parse(&[
+                "gitmun",
+                "clone",
+                "https://example.test/repo.git",
+                "--branch",
+                "feature/name"
+            ]),
+            CliOutcome::Launch(Some(ShellStartupAction {
+                action: ContextAction::CloneRepo,
+                path: current_dir_path().to_string_lossy().into_owned(),
+                routing: None,
+                window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
+                    repo_url: Some("https://example.test/repo.git".to_string()),
+                    destination: Some(current_dir_path().to_string_lossy().into_owned()),
+                    branch: Some("feature/name".to_string()),
+                    start_clone: false,
+                })),
+            }))
+        );
+    }
+
+    #[test]
+    fn parses_copy_branch_option() {
+        let destination = cwd_path("copies/repo");
+
+        assert_eq!(
+            parse(&[
+                "gitmun",
+                "copy",
+                "https://example.test/repo.git",
+                &destination,
+                "--mode",
+                "files-only",
+                "--branch",
+                "release/1.0"
+            ]),
+            CliOutcome::Launch(Some(ShellStartupAction {
+                action: ContextAction::LocalCopyRepo,
+                path: destination.clone(),
+                routing: None,
+                window_options: Some(CloneWindowStartupOptions::Copy(LocalCopyStartupOptions {
+                    source: Some("https://example.test/repo.git".to_string()),
+                    destination: Some(destination),
+                    copy_mode: Some(LocalCopyMode::FilesOnly),
+                    destination_mode: LocalCopyDestinationMode::DropOnTop,
+                    branch: Some("release/1.0".to_string()),
+                    start_copy: false,
+                },)),
             }))
         );
     }
@@ -514,6 +588,7 @@ mod tests {
                     destination: None,
                     copy_mode: None,
                     destination_mode: LocalCopyDestinationMode::DropOnTop,
+                    branch: None,
                     start_copy: false,
                 },)),
             }))
@@ -542,6 +617,7 @@ mod tests {
                     destination: Some(destination),
                     copy_mode: Some(LocalCopyMode::CompleteRepository),
                     destination_mode: LocalCopyDestinationMode::DropOnTop,
+                    branch: None,
                     start_copy: false,
                 },)),
             }))
@@ -571,6 +647,7 @@ mod tests {
                     destination: Some(destination),
                     copy_mode: Some(LocalCopyMode::FilesOnly),
                     destination_mode: LocalCopyDestinationMode::DropOnTop,
+                    branch: None,
                     start_copy: false,
                 },)),
             }))
@@ -602,6 +679,7 @@ mod tests {
                     destination: Some(destination),
                     copy_mode: Some(LocalCopyMode::FilesOnly),
                     destination_mode: LocalCopyDestinationMode::DeleteExisting,
+                    branch: None,
                     start_copy: true,
                 },)),
             }))
@@ -682,6 +760,7 @@ mod tests {
             destination: Some("/destination".to_string()),
             copy_mode: Some(LocalCopyMode::FilesOnly),
             destination_mode: LocalCopyDestinationMode::DropOnTop,
+            branch: None,
             start_copy: true,
         });
 
