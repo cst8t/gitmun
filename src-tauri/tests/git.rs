@@ -776,6 +776,7 @@ fn commit_with_identities(
 
 fn push_request(repo: &TempDir) -> PushRequest {
     PushRequest {
+        branch_name: None,
         repo_path: repo.path().to_str().unwrap().to_string(),
         remote: None,
         remote_branch: None,
@@ -1346,6 +1347,42 @@ fn export_commit_patch_contains_selected_commit_changes() {
     assert!(output.contains("diff --git a/analysis-notes.txt b/analysis-notes.txt"));
     assert!(output.contains("+sonar baseline"));
     assert_patch_contains_full_index(&output);
+}
+
+#[test]
+fn export_commit_patch_preserves_final_blank_context_line() {
+    let dir = init_repo();
+    write_file(dir.path(), "sonde-record.txt", "alpha\nbeta\n\n");
+    git(dir.path(), &["add", "sonde-record.txt"]);
+    git(dir.path(), &["commit", "-m", "add sonde record"]);
+    write_file(dir.path(), "sonde-record.txt", "gamma\nbeta\n\n");
+    git(dir.path(), &["add", "sonde-record.txt"]);
+    git(dir.path(), &["commit", "-m", "change sonde header"]);
+    let hash = head_hash(dir.path());
+
+    let patch = dir.path().join("sonde-record.patch");
+    handler()
+        .export_commit_patch_file(&export_commit_patch_request(&dir, &patch, vec![hash]))
+        .expect("export commit patch");
+
+    let output = fs::read_to_string(&patch).expect("read patch");
+    assert!(
+        output.ends_with(" \n"),
+        "patch must end with a blank context line, got {:?}",
+        output
+    );
+
+    // git must parse the exported patch without a corrupt-patch error.
+    let status = Command::new("git")
+        .args(["apply", "--stat", patch.to_str().unwrap()])
+        .current_dir(dir.path())
+        .output()
+        .expect("git apply --stat");
+    assert!(
+        status.status.success(),
+        "git apply --stat failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
 }
 
 #[test]
@@ -5163,4 +5200,248 @@ fn gix_commit_details_invalid_hash_returns_error() {
         commit_hash: "notahash".to_string(),
     });
     assert!(result.is_err());
+}
+
+#[test]
+fn inactive_branch_push_and_pull_preserve_current_worktree() {
+    use gitmun_lib::git::types::{BranchPullState, PullBranchRequest};
+    let remote = TempDir::new().unwrap();
+    git(remote.path(), &["init", "--bare"]);
+    let local = init_repo();
+    let path = local.path();
+    git(
+        path,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(path, &["branch", "feature"]);
+    let mut push = push_request(&local);
+    push.branch_name = Some("feature".to_string());
+    push.remote = Some("origin".to_string());
+    push.remote_branch = Some("other-name".to_string());
+    push.set_upstream = true;
+    assert!(handler().push_changes(&push).unwrap().success);
+    assert_eq!(
+        git_stdout(path, &["rev-parse", "feature"]),
+        git_stdout(remote.path(), &["rev-parse", "refs/heads/other-name"])
+    );
+    let pull = PullBranchRequest {
+        repo_path: path.to_str().unwrap().to_string(),
+        branch_name: "feature".to_string(),
+    };
+    assert!(matches!(
+        handler().pull_branch(&pull).unwrap().state,
+        BranchPullState::UpToDate
+    ));
+    let second = TempDir::new().unwrap();
+    git(
+        second.path(),
+        &["clone", remote.path().to_str().unwrap(), "."],
+    );
+    git(second.path(), &["config", "user.email", "test@gitmun.test"]);
+    git(second.path(), &["config", "user.name", "Gitmun Test"]);
+    git(second.path(), &["checkout", "other-name"]);
+    git(second.path(), &["commit", "--allow-empty", "-m", "advance"]);
+    git(second.path(), &["push", "origin", "other-name"]);
+    write_file(path, "staged.txt", "staged");
+    git(path, &["add", "staged.txt"]);
+    write_file(path, "staged.txt", "unstaged");
+    write_file(path, "untracked.txt", "untracked");
+    let head = git_stdout(path, &["rev-parse", "HEAD"]);
+    let index = fs::read(path.join(".git/index")).unwrap();
+    assert!(matches!(
+        handler().pull_branch(&pull).unwrap().state,
+        BranchPullState::Updated
+    ));
+    assert_eq!(head, git_stdout(path, &["rev-parse", "HEAD"]));
+    assert_eq!(index, fs::read(path.join(".git/index")).unwrap());
+    assert_eq!(read_file(path, "staged.txt"), "unstaged");
+    assert_eq!(read_file(path, "untracked.txt"), "untracked");
+    assert_eq!(
+        git_stdout(path, &["rev-parse", "feature"]),
+        git_stdout(second.path(), &["rev-parse", "HEAD"])
+    );
+    push.remote = None;
+    push.remote_branch = None;
+    push.set_upstream = false;
+    assert!(handler().push_changes(&push).unwrap().success);
+    let worktree = TempDir::new().unwrap();
+    git(
+        path,
+        &[
+            "worktree",
+            "add",
+            worktree.path().to_str().unwrap(),
+            "feature",
+        ],
+    );
+    assert!(
+        handler()
+            .pull_branch(&pull)
+            .unwrap_err()
+            .to_string()
+            .contains("GITMUN_BRANCH_CHECKED_OUT")
+    );
+}
+
+#[test]
+fn inactive_branch_pull_reports_ahead_divergent_and_missing_upstream() {
+    use gitmun_lib::git::types::{BranchPullState, PullBranchRequest};
+    let remote = TempDir::new().unwrap();
+    git(remote.path(), &["init", "--bare"]);
+    let local = init_repo();
+    let path = local.path();
+    git(
+        path,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(path, &["branch", "feature"]);
+    git(path, &["push", "-u", "origin", "feature"]);
+    let pull = PullBranchRequest {
+        repo_path: path.to_str().unwrap().to_string(),
+        branch_name: "feature".to_string(),
+    };
+    git(path, &["checkout", "feature"]);
+    git(path, &["commit", "--allow-empty", "-m", "local"]);
+    git(path, &["checkout", "main"]);
+    assert!(matches!(
+        handler().pull_branch(&pull).unwrap().state,
+        BranchPullState::AheadOnly
+    ));
+    let second = TempDir::new().unwrap();
+    git(
+        second.path(),
+        &["clone", remote.path().to_str().unwrap(), "."],
+    );
+    git(second.path(), &["config", "user.email", "test@gitmun.test"]);
+    git(second.path(), &["config", "user.name", "Gitmun Test"]);
+    git(second.path(), &["checkout", "feature"]);
+    git(second.path(), &["commit", "--allow-empty", "-m", "remote"]);
+    git(second.path(), &["push", "origin", "feature"]);
+    write_file(path, "staged.txt", "staged");
+    git(path, &["add", "staged.txt"]);
+    write_file(path, "staged.txt", "unstaged");
+    write_file(path, "untracked.txt", "untracked");
+    let head = git_stdout(path, &["rev-parse", "HEAD"]);
+    let index = fs::read(path.join(".git/index")).unwrap();
+    assert!(
+        handler()
+            .pull_branch(&pull)
+            .unwrap_err()
+            .to_string()
+            .contains("GITMUN_BRANCH_DIVERGENT")
+    );
+    let mut push = push_request(&local);
+    push.branch_name = Some("feature".to_string());
+    push.force_with_lease = true;
+    let rejected = handler()
+        .push_changes_with_progress(&push, false, Arc::new(|_| {}))
+        .unwrap();
+    match rejected {
+        GitHookAttemptResult::Completed { result, .. } => {
+            assert!(!result.success);
+            assert_eq!(
+                result.rejection.unwrap().current_branch.as_deref(),
+                Some("feature")
+            );
+        }
+        _ => panic!("expected rejected push result"),
+    }
+    assert_eq!(
+        git_stdout(remote.path(), &["rev-parse", "refs/heads/feature"]),
+        git_stdout(second.path(), &["rev-parse", "HEAD"])
+    );
+    assert_eq!(head, git_stdout(path, &["rev-parse", "HEAD"]));
+    assert_eq!(index, fs::read(path.join(".git/index")).unwrap());
+    assert_eq!(read_file(path, "staged.txt"), "unstaged");
+    assert_eq!(read_file(path, "untracked.txt"), "untracked");
+    git(path, &["push", "origin", "--delete", "feature"]);
+    assert!(
+        handler()
+            .pull_branch(&pull)
+            .unwrap_err()
+            .to_string()
+            .contains("GITMUN_BRANCH_UPSTREAM_MISSING")
+    );
+    git(path, &["config", "--unset", "branch.feature.remote"]);
+    assert!(
+        handler()
+            .pull_branch(&pull)
+            .unwrap_err()
+            .to_string()
+            .contains("GITMUN_BRANCH_NO_UPSTREAM")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn inactive_branch_progress_push_retries_hook_with_selected_source() {
+    let remote = TempDir::new().unwrap();
+    git(remote.path(), &["init", "--bare"]);
+    let local = init_repo();
+    let path = local.path();
+    git(
+        path,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(path, &["checkout", "-b", "feature"]);
+    git(path, &["commit", "--allow-empty", "-m", "feature"]);
+    let feature = git_stdout(path, &["rev-parse", "HEAD"]);
+    git(path, &["checkout", "main"]);
+    install_hook(path, "pre-push", "#!/bin/sh\nexit 1\n");
+    let mut push = push_request(&local);
+    push.branch_name = Some("feature".to_string());
+    push.remote = Some("origin".to_string());
+    push.remote_branch = Some("published-name".to_string());
+    push.set_upstream = true;
+    assert!(matches!(
+        handler()
+            .push_changes_with_progress(&push, false, Arc::new(|_| {}))
+            .unwrap(),
+        GitHookAttemptResult::HookRejected {
+            bypass_supported: true,
+            ..
+        }
+    ));
+    assert!(
+        matches!(handler().push_changes_with_progress(&push, true, Arc::new(|_| {})).unwrap(), GitHookAttemptResult::Completed { result, .. } if result.success)
+    );
+    assert_eq!(
+        feature,
+        git_stdout(remote.path(), &["rev-parse", "refs/heads/published-name"])
+    );
+    assert_ne!(feature, git_stdout(path, &["rev-parse", "HEAD"]));
+}
+
+#[test]
+fn branch_operations_reject_invalid_and_checked_out_targets() {
+    use gitmun_lib::git::types::PullBranchRequest;
+    let local = init_repo();
+    let mut push = push_request(&local);
+    push.branch_name = Some("missing".to_string());
+    assert!(
+        handler()
+            .push_changes_with_progress(&push, false, Arc::new(|_| {}))
+            .unwrap_err()
+            .to_string()
+            .contains("GITMUN_BRANCH_INVALID")
+    );
+    let mut pull = PullBranchRequest {
+        repo_path: local.path().to_str().unwrap().to_string(),
+        branch_name: "missing".to_string(),
+    };
+    assert!(
+        handler()
+            .pull_branch(&pull)
+            .unwrap_err()
+            .to_string()
+            .contains("GITMUN_BRANCH_INVALID")
+    );
+    pull.branch_name = "main".to_string();
+    assert!(
+        handler()
+            .pull_branch(&pull)
+            .unwrap_err()
+            .to_string()
+            .contains("GITMUN_BRANCH_CHECKED_OUT")
+    );
 }

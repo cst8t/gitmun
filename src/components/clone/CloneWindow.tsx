@@ -9,6 +9,7 @@ import type { CloneStartupOptions, CloneWindowStartupOptions, LocalCopyDestinati
 import { CloseIcon, FolderIcon } from "../icons";
 import { appendResultLog } from "../../utils/resultLog";
 import { getCloneRepoUrlError } from "../../utils/gitInputValidation";
+import { getBranchNameError } from "../../utils/branchValidation";
 import { localCopyRepo, takePendingCloneWindowOptions } from "../../api/commands";
 import { applyThemeMode } from "../../utils/theme";
 import { applyUiTextScale } from "../../utils/uiTextScale";
@@ -55,10 +56,12 @@ export function CloneWindow() {
   const [copyMode, setCopyMode] = useState<LocalCopyMode>("filesOnly");
   const [destinationMode, setDestinationMode] = useState<LocalCopyDestinationMode>("dropOnTop");
   const [destination, setDestination] = useState("");
+  const [branch, setBranch] = useState("");
   const [status, setStatus] = useState(() => t("log.ready"));
   const [cloning, setCloning] = useState(false);
   const [progressLines, setProgressLines] = useState<string[]>([]);
   const [repoUrlError, setRepoUrlError] = useState<string | null>(null);
+  const [branchError, setBranchError] = useState<string | null>(null);
   const progressRef = useRef<HTMLDivElement>(null);
   const localCopyEnabledRef = useRef(false);
   // copyBusyRef: true while a copy or clone is in flight.  Prevents
@@ -80,7 +83,7 @@ export function CloneWindow() {
       ? t("placeholders.destinationMac")
       : t("placeholders.destinationLinux");
 
-  const cloneWithValues = useCallback(async (repoUrlValue: string, destinationValue: string) => {
+  const cloneWithValues = useCallback(async (repoUrlValue: string, destinationValue: string, branchValue: string) => {
     if (!repoUrlValue.trim()) {
       setStatus(t("log.repoUrlRequired"));
       return;
@@ -90,6 +93,7 @@ export function CloneWindow() {
       setStatus(t(inputError, { ns: "git", defaultValue: inputError }));
       return;
     }
+    const requestedBranch = branchValue.trim() || undefined;
     copyBusyRef.current = true;
     setCloning(true);
     setStatus(t("log.cloning"));
@@ -102,7 +106,7 @@ export function CloneWindow() {
 
     try {
       const result = await invoke<OperationResult>("clone_repo", {
-        request: { repoUrl: repoUrlValue, destination: destinationValue },
+        request: { repoUrl: repoUrlValue, destination: destinationValue, branch: requestedBranch },
         onProgress,
       });
 
@@ -140,6 +144,7 @@ export function CloneWindow() {
     destinationValue: string,
     modeValue: LocalCopyMode,
     destinationModeValue: LocalCopyDestinationMode,
+    branchValue: string,
   ) => {
     if (!localCopyEnabledRef.current) {
       setStatus(t("errors.featureDisabled"));
@@ -181,6 +186,7 @@ export function CloneWindow() {
       }
     }
 
+    const requestedBranch = branchValue.trim() || undefined;
     copyBusyRef.current = true;
     setCloning(true);
     setStatus(t("log.copying"));
@@ -202,6 +208,7 @@ export function CloneWindow() {
         destination: destinationValue,
         copyMode: modeValue,
         destinationMode: destinationModeValue,
+        branch: requestedBranch,
       }, onProgress);
       backendSuccess = true;
       resultDestinationPath = result.destinationPath;
@@ -273,9 +280,12 @@ export function CloneWindow() {
       setDestination(nextDestination);
       isAutoRef.current = options.destination == null;
     }
+    if (options.branch != null) {
+      setBranch(options.branch);
+    }
 
     if (options.startClone) {
-      void cloneWithValues(nextRepoUrl, nextDestination);
+      void cloneWithValues(nextRepoUrl, nextDestination, options.branch ?? "");
     }
   }, [cloneWithValues]);
 
@@ -313,6 +323,9 @@ export function CloneWindow() {
     } else {
       setDestinationMode(options.destinationMode);
     }
+    if (options.branch != null) {
+      setBranch(options.branch);
+    }
 
     if (options.startCopy && !copyBusyRef.current) {
       void copyWithValues(
@@ -320,6 +333,7 @@ export function CloneWindow() {
         derivedDestination || (options.destination ?? fallbackDestination),
         nextCopyMode,
         options.destinationMode,
+        options.branch ?? "",
       );
     }
   }, [copyWithValues, t]);
@@ -426,6 +440,10 @@ export function CloneWindow() {
     setRepoUrlError(getCloneRepoUrlError(repoUrl));
   }, [repoUrl]);
 
+  useEffect(() => {
+    setBranchError(getBranchNameError(branch));
+  }, [branch]);
+
   // When URL changes and destination is under auto-fill control, update destination
   // to baseDirRef + repo name (never strips the last segment of the base dir).
   useEffect(() => {
@@ -524,11 +542,11 @@ export function CloneWindow() {
 
   const handleClone = useCallback(async () => {
     if (operationMode === "clone") {
-      await cloneWithValues(repoUrl, destination);
+      await cloneWithValues(repoUrl, destination, branch);
     } else {
-      await copyWithValues(copySource, destination, copyMode, destinationMode);
+      await copyWithValues(copySource, destination, copyMode, destinationMode, branch);
     }
-  }, [cloneWithValues, copyMode, copySource, copyWithValues, destination, destinationMode, operationMode, repoUrl]);
+  }, [branch, cloneWithValues, copyMode, copySource, copyWithValues, destination, destinationMode, operationMode, repoUrl]);
 
   const handleCancel = useCallback(async () => {
     await invoke("cancel_clone");
@@ -541,8 +559,8 @@ export function CloneWindow() {
   }, []);
 
   const canClone = operationMode === "clone"
-    ? !cloning && !!repoUrl.trim() && !!destination.trim() && !repoUrlError
-    : !cloning && !!copySource.trim() && !!destination.trim();
+    ? !cloning && !!repoUrl.trim() && !!destination.trim() && !repoUrlError && !branchError
+    : !cloning && !!copySource.trim() && !!destination.trim() && !branchError;
   const actionLabel = operationMode === "clone" ? t("actions.clone") : t("actions.copy");
   const busyLabel = operationMode === "clone" ? t("actions.cloning") : t("actions.copying");
 
@@ -662,6 +680,25 @@ export function CloneWindow() {
             </div>
           </>
         )}
+
+        <div className="clone-window__row">
+          <label className="clone-window__label" htmlFor="clone-window-branch">{t("labels.branch")}</label>
+          <input
+            id="clone-window-branch"
+            className="clone-window__input"
+            type="text"
+            value={branch}
+            onChange={e => setBranch(e.target.value)}
+            placeholder={t("placeholders.branch")}
+            disabled={cloning}
+          />
+          <div className="clone-window__option-description">
+            {operationMode === "copy" && copyMode === "filesOnly"
+              ? t("hints.branchFilesOnly")
+              : t("hints.branchClone")}
+          </div>
+          {branchError && <div className="clone-window__error">{t(branchError, { ns: "git", defaultValue: branchError })}</div>}
+        </div>
 
         <div className="clone-window__row">
           <label className="clone-window__label">{t("labels.destination")}</label>

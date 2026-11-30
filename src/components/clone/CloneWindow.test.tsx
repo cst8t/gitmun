@@ -244,3 +244,185 @@ describe("CloneWindow Local Copy startup", () => {
     expect(mocks.close).not.toHaveBeenCalled();
   });
 });
+
+describe("CloneWindow branch field", () => {
+  beforeEach(() => {
+    mocks.ask.mockClear();
+    mocks.close.mockClear();
+    mocks.emit.mockClear();
+    mocks.invoke.mockClear();
+    mocks.listeners.clear();
+    mocks.localCopyEnabled = false;
+    mocks.localCopyRepo.mockClear();
+    mocks.open.mockClear();
+    mocks.storage.clear();
+    mocks.takePending.mockReset();
+    mocks.takePending.mockResolvedValue(null);
+    vi.stubGlobal("localStorage", {
+      clear: vi.fn(() => mocks.storage.clear()),
+      getItem: vi.fn((key: string) => mocks.storage.get(key) ?? null),
+      removeItem: vi.fn((key: string) => mocks.storage.delete(key)),
+      setItem: vi.fn((key: string, value: string) => mocks.storage.set(key, value)),
+    });
+  });
+
+  it("shows the branch field with the clone hint in Clone mode", async () => {
+    render(<CloneWindow />);
+
+    const branchInput = await screen.findByLabelText("Branch");
+    expect(branchInput).toBeInTheDocument();
+    expect(branchInput).toHaveAttribute("placeholder", "Default branch");
+    expect(screen.getByText(/Leave blank to use the repository's default branch/))
+      .toBeInTheDocument();
+  });
+
+  it("omits the branch from the clone request when the field is blank", async () => {
+    render(<CloneWindow />);
+
+    fireEvent.change(await screen.findByPlaceholderText("https://example.com/user/repo.git or git@example.com:user/repo.git"), {
+      target: {value: "https://example.test/repo.git"},
+    });
+    fireEvent.click(screen.getByRole("button", {name: "Clone"}));
+
+    await waitFor(() => {
+      expect(mocks.invoke).toHaveBeenCalledWith("clone_repo", {
+        request: {
+          repoUrl: "https://example.test/repo.git",
+          destination: "/default/repo",
+          branch: undefined,
+        },
+        onProgress: expect.anything(),
+      });
+    });
+  });
+
+  it("sends the trimmed branch with the clone request", async () => {
+    render(<CloneWindow />);
+
+    fireEvent.change(await screen.findByPlaceholderText("https://example.com/user/repo.git or git@example.com:user/repo.git"), {
+      target: {value: "https://example.test/repo.git"},
+    });
+    fireEvent.change(screen.getByLabelText("Branch"), {
+      target: {value: "  feature/name  "},
+    });
+    fireEvent.click(screen.getByRole("button", {name: "Clone"}));
+
+    await waitFor(() => {
+      expect(mocks.invoke).toHaveBeenCalledWith("clone_repo", {
+        request: {
+          repoUrl: "https://example.test/repo.git",
+          destination: "/default/repo",
+          branch: "feature/name",
+        },
+        onProgress: expect.anything(),
+      });
+    });
+  });
+
+  it("disables Clone and shows the branch error for an invalid branch name", async () => {
+    render(<CloneWindow />);
+
+    fireEvent.change(await screen.findByPlaceholderText("https://example.com/user/repo.git or git@example.com:user/repo.git"), {
+      target: {value: "https://example.test/repo.git"},
+    });
+    fireEvent.change(screen.getByLabelText("Branch"), {
+      target: {value: "HEAD"},
+    });
+
+    expect(await screen.findByText("Branch name cannot be HEAD")).toBeInTheDocument();
+    expect(screen.getByRole("button", {name: "Clone"})).toBeDisabled();
+    expect(mocks.invoke).not.toHaveBeenCalledWith("clone_repo", expect.anything());
+  });
+
+  it("sends the branch with a Local Copy request", async () => {
+    mocks.localCopyEnabled = true;
+
+    render(<CloneWindow />);
+    fireEvent.click(await screen.findByRole("button", {name: "Local Copy"}));
+    fireEvent.change(screen.getByPlaceholderText("Repository URL, SSH path, or local folder"), {
+      target: {value: "/source"},
+    });
+    fireEvent.change(screen.getByLabelText("Branch"), {
+      target: {value: "release/1.0"},
+    });
+    fireEvent.click(screen.getByRole("button", {name: "Copy"}));
+
+    await waitFor(() => {
+      expect(mocks.localCopyRepo).toHaveBeenCalledWith({
+        source: "/source",
+        destination: "/default",
+        copyMode: "filesOnly",
+        destinationMode: "dropOnTop",
+        branch: "release/1.0",
+      }, expect.anything());
+    });
+  });
+
+  it("shows the files-only hint in Local Copy mode and the clone hint for a complete repository", async () => {
+    mocks.localCopyEnabled = true;
+
+    render(<CloneWindow />);
+    fireEvent.click(await screen.findByRole("button", {name: "Local Copy"}));
+
+    expect(screen.getByText(/Enter a branch to copy that branch's checkout/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", {name: "Complete repository"}));
+
+    expect(screen.getByText(/Leave blank to use the repository's default branch/)).toBeInTheDocument();
+    expect(screen.queryByText(/Enter a branch to copy that branch's checkout/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the entered branch when switching between modes", async () => {
+    mocks.localCopyEnabled = true;
+
+    render(<CloneWindow />);
+    fireEvent.change(await screen.findByLabelText("Branch"), {
+      target: {value: "feature/name"},
+    });
+    fireEvent.click(screen.getByRole("button", {name: "Local Copy"}));
+    fireEvent.click(screen.getByRole("button", {name: "Clone"}));
+
+    expect(screen.getByLabelText("Branch")).toHaveValue("feature/name");
+  });
+
+  it("applies a branch received in pending clone options", async () => {
+    mocks.takePending.mockResolvedValue({
+      operationMode: "clone",
+      options: {
+        repoUrl: "https://example.test/repo.git",
+        destination: "/destination",
+        branch: "release/1.0",
+      },
+    });
+
+    render(<CloneWindow />);
+
+    expect(await screen.findByDisplayValue("release/1.0")).toBeInTheDocument();
+    expect(mocks.invoke).not.toHaveBeenCalledWith("clone_repo", expect.anything());
+  });
+
+  it("includes a startup branch in an automatic clone request", async () => {
+    mocks.takePending.mockResolvedValue({
+      operationMode: "clone",
+      options: {
+        repoUrl: "https://example.test/repo.git",
+        destination: "/destination",
+        branch: "  release/1.0  ",
+        startClone: true,
+      },
+    });
+
+    render(<CloneWindow />);
+
+    await waitFor(() => {
+      expect(mocks.invoke).toHaveBeenCalledWith("clone_repo", {
+        request: {
+          repoUrl: "https://example.test/repo.git",
+          destination: "/destination",
+          branch: "release/1.0",
+        },
+        onProgress: expect.anything(),
+      });
+    });
+  });
+});

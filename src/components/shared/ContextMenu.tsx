@@ -7,6 +7,7 @@ export type ContextMenuItem =
     label: string;
     onClick: () => void;
     danger?: boolean;
+    enabled?: boolean;
   }
   | {
     type: "separator";
@@ -37,7 +38,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
         for (const item of items) {
           const menuItem = isSeparator(item)
             ? await PredefinedMenuItem.new({ item: "Separator" })
-            : await MenuItem.new({ text: item.label, action: item.onClick });
+            : await MenuItem.new({ text: item.label, action: item.onClick, enabled: item.enabled });
           menuItems.push(menuItem);
           if (cancelled) return;
         }

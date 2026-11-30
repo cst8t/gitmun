@@ -1418,7 +1418,7 @@ async fn open_clone_window(
         "Clone Repository".to_string(),
         "clone.html".to_string(),
         520.0,
-        560.0,
+        640.0,
         false,
         false,
         state,
@@ -1478,6 +1478,7 @@ pub fn run() {
 
             if let Ok(config_dir) = app.path().app_config_dir() {
                 let state = app.state::<AppState>();
+                state.ai_extension.initialise_chatgpt(config_dir.join("ai-chatgpt"));
                 state
                     .git_service
                     .initialise_config(config_dir.join("config.toml"));
@@ -1546,6 +1547,9 @@ pub fn run() {
             ai::commands::set_ai_api_key,
             ai::commands::clear_ai_api_key,
             ai::commands::connect_openrouter,
+            ai::commands::connect_chatgpt,
+            ai::commands::disconnect_chatgpt,
+            ai::commands::acknowledge_chatgpt_plan,
             ai::commands::grant_ai_consent,
             ai::commands::set_ai_repository_policy,
             ai::commands::get_ai_repository_policy,
@@ -1608,6 +1612,7 @@ pub fn run() {
             commands::settings::get_global_pull_ff,
             commands::settings::get_global_pull_autostash,
             commands::settings::get_global_fetch_prune,
+            commands::settings::get_global_submodule_recurse,
             commands::settings::get_global_push_default,
             commands::settings::get_global_push_auto_setup_remote,
             commands::settings::get_global_core_editor,
@@ -1623,6 +1628,7 @@ pub fn run() {
             commands::settings::set_global_pull_ff,
             commands::settings::set_global_pull_autostash,
             commands::settings::set_global_fetch_prune,
+            commands::settings::set_global_submodule_recurse,
             commands::settings::set_global_push_default,
             commands::settings::set_global_push_auto_setup_remote,
             commands::settings::set_global_core_editor,
@@ -1691,6 +1697,7 @@ pub fn run() {
             commands::repo::get_repo_diff_tool,
             commands::repo::analyze_pull,
             commands::repo::pull_changes,
+            commands::repo::pull_branch,
             commands::repo::pull_with_strategy,
             commands::repo::get_repo_status,
             commands::repo::get_numstat,

@@ -1,3 +1,4 @@
+import {confirmAiPlan} from "./aiPlan";
 import {useCallback, useEffect, useRef, useState} from "react";
 import {listen} from "@tauri-apps/api/event";
 import {ask} from "@tauri-apps/plugin-dialog";
@@ -34,7 +35,7 @@ type Props = {
     onBusyChange: (busy: boolean) => void;
 };
 
-function consentMessage(preview: AiContextPreview, translate: TFunction<"ai">): string {
+function consentMessage(preview: AiContextPreview, translate: TFunction<"ai">, consentRequired: boolean): string {
     return [
         translate("context.destination", {
             provider: preview.provider,
@@ -48,7 +49,13 @@ function consentMessage(preview: AiContextPreview, translate: TFunction<"ai">): 
             {size: preview.contextSizeKib, limit: preview.contextLimitKib},
         ),
         "",
-        translate("context.consent", {authority: preview.destinationAuthority}),
+        ...(preview.excludedFiles.length > 0 ? [
+            translate("context.excludedFiles", {count: preview.excludedFiles.length}),
+            ...preview.excludedFiles,
+            translate("context.excludedScope"),
+            "",
+        ] : []),
+        ...(consentRequired ? [translate("context.consent", {authority: preview.destinationAuthority})] : []),
     ].join("\n");
 }
 
@@ -189,16 +196,19 @@ export function AiCommitControls({
             ]);
             if (operationVersion !== operationVersionRef.current) return;
 
-            if (configuration.consentRequired) {
-                const allowed = await ask(consentMessage(preview, t), {
+            if (!await confirmAiPlan(configuration, t)) return;
+            if (configuration.consentRequired || preview.excludedFiles.length > 0) {
+                const allowed = await ask(consentMessage(preview, t, configuration.consentRequired), {
                     title: t("context.title"),
                     kind: "warning",
-                    okLabel: t("actions.allowDestination"),
+                    okLabel: t(configuration.consentRequired ? "actions.allowDestination" : "actions.generate"),
                     cancelLabel: t("actions.cancel"),
                 });
                 if (!allowed || operationVersion !== operationVersionRef.current) return;
-                await grantAiConsent();
-                if (operationVersion !== operationVersionRef.current) return;
+                if (configuration.consentRequired) {
+                    await grantAiConsent();
+                    if (operationVersion !== operationVersionRef.current) return;
+                }
             }
 
             if (latestMessageRef.current !== startingMessage) {

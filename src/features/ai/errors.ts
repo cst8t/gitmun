@@ -1,6 +1,10 @@
 import type {TFunction} from "i18next";
 import type {AiError} from "./types";
 
+export function isAiUsageLimitError(error: unknown): boolean {
+    return typeof error === "object" && error !== null && "code" in error && error.code === "chatGptUsageLimit";
+}
+
 export function localiseAiError(error: unknown, translate: TFunction<"ai">): string {
     const aiError = typeof error === "object" && error !== null && "code" in error
         ? error as AiError

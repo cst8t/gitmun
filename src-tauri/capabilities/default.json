@@ -24,6 +24,12 @@
     "updater:default",
     "shell:allow-open",
     {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://chatgpt.com/settings/usage" }
+      ]
+    },
+    {
       "identifier": "opener:allow-open-path",
       "allow": [
         { "path": "$APPCONFIG" },

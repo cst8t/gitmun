@@ -133,6 +133,7 @@
 .ai-commit-action {
   position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
@@ -254,6 +255,13 @@
   background: var(--bg-elevated);
 }
 
+.ai-context-preview__exclusions {
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 8px;
+}
+
 .ai-consent {
   display: grid;
   gap: 10px;
@@ -290,6 +298,10 @@
   color: var(--text-secondary);
   font-size: var(--font-size-sm);
   cursor: pointer;
+}
+
+.ai-context-preview__exclusions summary {
+  color: var(--yellow);
 }
 
 .ai-context-preview__files[open] > summary {
@@ -902,4 +914,32 @@
     align-items: flex-end;
     flex-direction: column;
   }
+}
+.ai-plan-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.ai-plan-status button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.ai-plan-status button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+}
+
+.ai-manage-usage__error {
+  flex-basis: 100%;
+  font-size: var(--font-size-xs);
+  color: var(--red);
+  overflow-wrap: anywhere;
 }

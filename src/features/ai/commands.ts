@@ -208,3 +208,15 @@ export function getAiConflictEligibility(
         request: {repoPath, filePath},
     });
 }
+
+export function connectChatGpt(profileId: string, reconsent: boolean, callbackMessage: string, operationId: string): Promise<AiConfigurationView> {
+    return invoke("connect_chatgpt", {profileId, reconsent, callbackMessage, operationId});
+}
+
+export function disconnectChatGpt(profileId: string): Promise<{revocationConfirmed: boolean}> {
+    return invoke("disconnect_chatgpt", {profileId});
+}
+
+export function acknowledgeChatGptPlan(accountId: string): Promise<void> {
+    return invoke("acknowledge_chatgpt_plan", {accountId});
+}

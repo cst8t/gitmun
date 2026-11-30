@@ -102,6 +102,27 @@ pub(crate) async fn discover_models(
     api_key: &str,
     query: &AiModelQuery,
 ) -> Result<AiModelPage, AiError> {
+    if configuration.provider == AiProvider::ChatGpt {
+        let catalogue = api::chatgpt::catalogue(runtime, configuration).await?;
+        let models: Vec<_> = catalogue
+            .into_iter()
+            .filter(|model| model_matches(model, query))
+            .collect();
+        let page_size = query.page_size.clamp(1, 100);
+        let page = query.page.max(1);
+        let start = ((page - 1) as usize).saturating_mul(page_size as usize);
+        let has_more = start.saturating_add(page_size as usize) < models.len();
+        return Ok(AiModelPage {
+            models: models
+                .into_iter()
+                .skip(start)
+                .take(page_size as usize)
+                .collect(),
+            page,
+            page_size,
+            has_more,
+        });
+    }
     if configuration.provider == AiProvider::Bedrock {
         return discover_bedrock_models(runtime, configuration, api_key, query).await;
     }
@@ -238,6 +259,15 @@ impl ProviderRegistry {
     pub fn preset(provider: AiProvider) -> ProviderPreset {
         let endpoint = provider.default_endpoint();
         match provider {
+            AiProvider::ChatGpt => ProviderPreset {
+                endpoint,
+                api_style: AiApiStyle::Responses,
+                request_path: "/responses",
+                models_path: "/models",
+                auth_mode: AiAuthMode::Bearer,
+                auth_header: "Authorization",
+                max_tokens_field: "",
+            },
             AiProvider::Claude => ProviderPreset {
                 endpoint,
                 api_style: AiApiStyle::ChatCompletions,
@@ -303,7 +333,9 @@ impl ProviderRegistry {
         if provider == AiProvider::Disabled {
             return Err(AiError::new("notConfigured"));
         }
-        let adapter: &dyn ProtocolAdapter = if provider == AiProvider::Claude {
+        let adapter: &dyn ProtocolAdapter = if provider == AiProvider::ChatGpt {
+            &OPEN_AI_ADAPTER
+        } else if provider == AiProvider::Claude {
             &CLAUDE_ADAPTER
         } else if provider == AiProvider::Bedrock {
             &BEDROCK_ADAPTER
@@ -694,6 +726,7 @@ pub(crate) mod test_helpers {
         EffectiveAiConfiguration {
             enabled: true,
             profile_id: "test".to_string(),
+            chat_gpt_account_id: None,
             provider,
             endpoint: provider.default_endpoint().to_string(),
             model: "test-model".to_string(),

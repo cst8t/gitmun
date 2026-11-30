@@ -1,4 +1,5 @@
 mod api;
+pub(crate) mod chatgpt;
 pub mod commands;
 mod configuration;
 mod conflicts;
@@ -39,6 +40,7 @@ pub(crate) struct AiExtensionState {
     pub credentials: Arc<dyn AiCredentialStore>,
     pub conflict_sessions: ConflictSessionStore,
     pub operations: AiOperationRegistry,
+    pub chatgpt_connection_lock: tokio::sync::Mutex<()>,
     pub openrouter_oauth_active: AtomicBool,
 }
 
@@ -54,6 +56,16 @@ pub(crate) struct AiProviderResponseMetadata {
 }
 
 impl AiExtensionState {
+    pub fn initialise_chatgpt(&self, directory: std::path::PathBuf) {
+        if let Some(runtime) = &self.runtime {
+            drop(
+                runtime
+                    .chatgpt
+                    .set(Arc::new(chatgpt::ChatGptAccounts::new(directory))),
+            );
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             environment: AiLaunchOverrides::from_process(),
@@ -61,6 +73,7 @@ impl AiExtensionState {
             credentials: Arc::new(KeyringAiCredentialStore),
             conflict_sessions: ConflictSessionStore::default(),
             operations: AiOperationRegistry::default(),
+            chatgpt_connection_lock: tokio::sync::Mutex::new(()),
             openrouter_oauth_active: AtomicBool::new(false),
         }
     }

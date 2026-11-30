@@ -1,3 +1,6 @@
+import {AiPlanStatus} from "./AiPlanStatus";
+import {confirmAiPlan} from "./aiPlan";
+import {AiExcludedFilesNotice} from "./AiExcludedFilesNotice";
 import {useEffect, useRef, useState} from "react";
 import {listen} from "@tauri-apps/api/event";
 import {useTranslation} from "react-i18next";
@@ -143,6 +146,7 @@ export function AiWritingDialog({repoPath, initialTask = "StagedReview", onClose
         setError(null);
         clearCopiedFeedback();
         try {
+            if (!await confirmAiPlan(await getAiConfiguration(), t)) return;
             setResult(await generateAiWriting({
                 repoPath,
                 task,
@@ -216,6 +220,7 @@ export function AiWritingDialog({repoPath, initialTask = "StagedReview", onClose
                 </header>
 
                 <div className="ai-dialog__content ai-commit-composer">
+                    <AiPlanStatus/>
                     <div className="ai-commit-controls">
                         <label>{t("writing.task")}
                             <select value={task} onChange={event => {
@@ -301,6 +306,7 @@ export function AiWritingDialog({repoPath, initialTask = "StagedReview", onClose
                                 <summary>{t("context.files", {count: preview.files.length})}</summary>
                                 <ul>{preview.files.map(file => <li key={file}>{file}</li>)}</ul>
                             </details>
+                            <AiExcludedFilesNotice files={preview.excludedFiles}/>
                         </section>
                     )}
 

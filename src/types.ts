@@ -363,6 +363,7 @@ export type SubmoduleOperationState = {
 export type CloneRequest = {
     repoUrl: string;
     destination: string;
+    branch?: string | null;
 };
 
 export type LocalCopyMode = "completeRepository" | "filesOnly";
@@ -373,6 +374,7 @@ export type LocalCopyRequest = {
     destination: string;
     copyMode: LocalCopyMode;
     destinationMode: LocalCopyDestinationMode;
+    branch?: string | null;
 };
 
 export type LocalCopyWarning = {
@@ -426,11 +428,28 @@ export type FetchRequest = {
 
 export type PushRequest = {
     repoPath: string;
+    branchName?: string;
     remote?: string | null;
     remoteBranch?: string | null;
     setUpstream?: boolean;
     forceWithLease?: boolean;
     pushFollowTags: boolean;
+};
+
+export type PullBranchRequest = RepoRequest & {
+    branchName: string;
+};
+
+export type BranchPullResult = {
+    state: "updated" | "up-to-date" | "ahead-only";
+    backendUsed: "git-cli";
+};
+
+export type BranchRemoteOperation = {
+    repoPath: string;
+    branchName: string;
+    kind: "push" | "pull" | "upstream";
+    startedAt: number;
 };
 
 export type SetBranchUpstreamRequest = RepoRequest & {
@@ -900,6 +919,7 @@ export type ShellStartupAction = {
 export type CloneStartupOptions = {
     repoUrl?: string;
     destination?: string;
+    branch?: string;
     startClone?: boolean;
 };
 
@@ -908,6 +928,7 @@ export type LocalCopyStartupOptions = {
     destination?: string;
     copyMode?: LocalCopyMode;
     destinationMode: LocalCopyDestinationMode;
+    branch?: string;
     startCopy?: boolean;
 };
 

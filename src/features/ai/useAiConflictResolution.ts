@@ -1,3 +1,6 @@
+import i18n from "../../i18n";
+import {confirmAiPlan} from "./aiPlan";
+import {isAiUsageLimitError} from "./errors";
 import {useCallback, useEffect, useRef, useState} from "react";
 import {listen} from "@tauri-apps/api/event";
 import {ask} from "@tauri-apps/plugin-dialog";
@@ -44,7 +47,11 @@ type UseAiConflictResolutionOptions = {
     refreshStatus: () => Promise<void>;
 };
 
-export function localiseAiError(error: unknown, translate: TFunction<"projectView">): string {
+export function localiseAiError(
+    error: unknown,
+    translate: TFunction<"projectView">,
+    translateAi: TFunction<"ai"> = i18n.getFixedT(null, "ai"),
+): string {
     const aiError = typeof error === "object" && error !== null && "code" in error
         ? error as AiError
         : null;
@@ -57,6 +64,9 @@ export function localiseAiError(error: unknown, translate: TFunction<"projectVie
             actual: aiError.contextSizeKib,
             limit: aiError.contextLimitKib,
         });
+    }
+    if (aiError?.code?.startsWith("chatGpt")) {
+        return translateAi(`errors.${aiError.code}`, {defaultValue: translateAi("errors.unknown")});
     }
     return translate(`aiErrors.${aiError?.code ?? "unknown"}`);
 }
@@ -140,6 +150,7 @@ export function useAiConflictResolution({
         setResolvingPath(path);
         try {
             const configuration = await getAiConfiguration();
+            if (!await confirmAiPlan(configuration, tAi)) return;
             if (configuration.consentRequired) {
                 const preview = await getAiConflictContextPreview(repoPath, path);
                 const confirmed = await ask([
@@ -157,7 +168,7 @@ export function useAiConflictResolution({
             setReviewItems([{status: "ready", filePath: result.filePath, proposal: result}]);
         } catch (error) {
             if (isAiOperationCancelled(error)) return;
-            showToast(localiseAiError(error, t), "error");
+            showToast(localiseAiError(error, t, tAi), "error");
         } finally {
             operationIdRef.current = "";
             setResolvingPath(null);
@@ -203,6 +214,7 @@ export function useAiConflictResolution({
         setResolvingPath(paths[0]);
         try {
             const configuration = await getAiConfiguration();
+            if (!await confirmAiPlan(configuration, tAi)) return;
             const previews = new Map<string, AiContextPreview>();
             const failures = new Map<string, string>();
             for (const path of paths) {
@@ -210,7 +222,7 @@ export function useAiConflictResolution({
                 try {
                     previews.set(path, await getAiConflictContextPreview(repoPath, path));
                 } catch (error) {
-                    const message = localiseAiError(error, t);
+                    const message = localiseAiError(error, t, tAi);
                     failures.set(path, message);
                     setBatchFailure({filePath: path, message});
                     const continueBatch = await new Promise<boolean>(resolve => { batchDecisionRef.current = resolve; });
@@ -252,8 +264,12 @@ export function useAiConflictResolution({
                         batchCancelledRef.current = true;
                         break;
                     }
-                    const message = localiseAiError(error, t);
+                    const message = localiseAiError(error, t, tAi);
                     failures.set(path, message);
+                    if (isAiUsageLimitError(error)) {
+                        for (const remaining of preparedPaths.slice(index + 1)) failures.set(remaining, message);
+                        break;
+                    }
                     setBatchFailure({filePath: path, message});
                     const continueBatch = await new Promise<boolean>(resolve => { batchDecisionRef.current = resolve; });
                     if (!continueBatch) break;
@@ -273,7 +289,7 @@ export function useAiConflictResolution({
                 showToast(tAi("conflict.batchFailed", {count: failures.size, completed: proposals.size, failed: failures.size, total: paths.length, file: firstFailedFile, message: firstFailure}), "error");
             }
         } catch (error) {
-            if (!isAiOperationCancelled(error) && !batchCancelledRef.current) showToast(localiseAiError(error, t), "error");
+            if (!isAiOperationCancelled(error) && !batchCancelledRef.current) showToast(localiseAiError(error, t, tAi), "error");
         } finally {
             batchDecisionRef.current = null;
             setBatchFailure(null);
@@ -292,10 +308,10 @@ export function useAiConflictResolution({
             await refreshStatus();
             return result;
         } catch (error) {
-            showToast(localiseAiError(error, t), "error");
+            showToast(localiseAiError(error, t, tAi), "error");
             throw error;
         } finally { setOperation(null); }
-    }, [operation, refreshStatus, showToast, t]);
+    }, [operation, refreshStatus, showToast, t, tAi]);
 
     const regenerateProposal = useCallback(async (proposalId: string, regionIds?: string[]) => {
         if (!repoPath || operation) return;
@@ -313,10 +329,10 @@ export function useAiConflictResolution({
             const replacements = new Map(refreshed.regions.map(region => [region.id, region]));
             setReviewItems(current => current.map(item => item.status === "ready" && item.proposal.proposalId === refreshed.proposalId ? {...item, proposal: {...item.proposal, usage: refreshed.usage, requestId: refreshed.requestId, generationId: refreshed.generationId, routedProvider: refreshed.routedProvider, routedModel: refreshed.routedModel, regions: item.proposal.regions.map(region => replacements.get(region.id) ?? region)}} : item));
         } catch (error) {
-            showToast(localiseAiError(error, t), "error");
+            showToast(localiseAiError(error, t, tAi), "error");
             throw error;
         } finally { setOperation(null); }
-    }, [operation, repoPath, reviewItems, showToast, t]);
+    }, [operation, repoPath, reviewItems, showToast, t, tAi]);
 
     const retryFile = useCallback(async (filePath: string) => {
         if (!repoPath || operation) return;
@@ -325,12 +341,12 @@ export function useAiConflictResolution({
             const proposal = await resolveConflictWithAi(repoPath, filePath);
             setReviewItems(current => current.map(item => item.filePath === filePath ? {status: "ready", filePath: proposal.filePath, proposal} : item));
         } catch (error) {
-            const message = localiseAiError(error, t);
+            const message = localiseAiError(error, t, tAi);
             setReviewItems(current => current.map(item => item.filePath === filePath ? {status: "failed", filePath, message} : item));
             showToast(message, "error");
             throw error;
         } finally { setOperation(null); }
-    }, [operation, repoPath, showToast, t]);
+    }, [operation, repoPath, showToast, t, tAi]);
 
     const undoProposal = useCallback(async (proposalId: string) => {
         if (operation) return;
@@ -340,10 +356,10 @@ export function useAiConflictResolution({
             await refreshStatus();
             setReviewItems(current => current.filter(item => item.status !== "ready" || item.proposal.proposalId !== proposalId));
         } catch (error) {
-            showToast(localiseAiError(error, t), "error");
+            showToast(localiseAiError(error, t, tAi), "error");
             throw error;
         } finally { setOperation(null); }
-    }, [operation, refreshStatus, showToast, t]);
+    }, [operation, refreshStatus, showToast, t, tAi]);
 
     const undoBatch = useCallback(async (proposalIds: string[]) => {
         if (operation) return;
@@ -356,7 +372,7 @@ export function useAiConflictResolution({
             setReviewItems(current => current.filter(item => item.status !== "ready" || !undoneIds.has(item.proposal.proposalId)));
             if (result.failed.length > 0) showToast(tAi("conflict.batchUndoFailed", {count: result.failed.length}) as string, "error");
         } catch (error) {
-            showToast(localiseAiError(error, t), "error");
+            showToast(localiseAiError(error, t, tAi), "error");
         } finally { setOperation(null); }
     }, [operation, refreshStatus, showToast, t, tAi]);
 

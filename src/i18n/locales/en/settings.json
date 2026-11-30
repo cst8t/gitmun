@@ -24,7 +24,12 @@
     "saving": "Saving...",
     "storeAiKey": "Store key",
     "testAi": "Test connection",
-    "testingAi": "Testing..."
+    "testingAi": "Testing...",
+    "aiChatGptContinue": "Continue with ChatGPT",
+    "aiChatGptEnable": "Enable plan usage",
+    "aiChatGptReconnect": "Reconnect",
+    "aiChatGptCancel": "Cancel sign-in",
+    "aiChatGptDisconnect": "Disconnect"
   },
   "labels": {
     "ai": "AI",
@@ -136,6 +141,7 @@
     "errorMessages": "Error messages",
     "errorToastClearDelayMs": "Error message auto-close delay (ms)",
     "pullAutostash": "Pull autostash",
+    "submoduleRecurse": "Submodule recursion",
     "pullFastForward": "Pull fast-forward",
     "pullRebase": "Pull strategy",
     "pushBehaviour": "Push behaviour",
@@ -149,7 +155,8 @@
     "textScale": "Text size",
     "theme": "Theme",
     "updateFeedUrl": "Update feed URL",
-    "updates": "Updates"
+    "updates": "Updates",
+    "aiChatGptAccount": "ChatGPT account"
   },
   "notes": {
     "aiInsecureEndpoint": "This endpoint uses unencrypted HTTP. Only use it for a trusted local service.",
@@ -221,7 +228,15 @@
     "updateEndpoint": "Advanced setting. Gitmun checks this latest.json URL for updates. Do not change this unless you know what you're doing.",
     "updatesManaged": "Updates are managed by this platform package channel.",
     "updatesMicrosoftStore": "Updates are checked and installed through Microsoft Store for this installation.",
-    "vscodeMergeEditor": "{{tool}}'s merge editor writes the result file when closed, so conflicts will be marked as resolved even if you close without explicitly accepting a side. Use the Accept buttons inside the editor to choose which version to keep."
+    "vscodeMergeEditor": "{{tool}}'s merge editor writes the result file when closed, so conflicts will be marked as resolved even if you close without explicitly accepting a side. Use the Accept buttons inside the editor to choose which version to keep.",
+    "aiChatGptConnecting": "Complete ChatGPT sign-in in your browser. You can cancel this attempt.",
+    "aiChatGptCallback": "You can return to Gitmun and close this window.",
+    "aiChatGptConnected": "Using ChatGPT plan",
+    "aiChatGptPlanDisabled": "Signed in. Enable plan usage to use this account.",
+    "aiChatGptSignedOut": "Disconnected. Continue with ChatGPT to reconnect this profile.",
+    "aiChatGptSignIn": "Sign in to use an eligible ChatGPT plan.",
+    "aiChatGptOutputLimit": "ChatGPT controls the maximum response length for this provider.",
+    "aiChatGptProfile": "This profile uses one ChatGPT connection. Create another AI profile to use a different account or workspace."
   },
   "options": {
     "autoFetchOff": "Off",
@@ -322,7 +337,8 @@
       "1_3": "Largest"
     },
     "vsCode": "VS Code",
-    "vsCodium": "VS Codium"
+    "vsCodium": "VS Codium",
+    "aiProviderChatGpt": "ChatGPT"
   },
   "placeholders": {
     "aiKeyConfigured": "Stored securely",
@@ -384,7 +400,10 @@
     "resetLayoutFailed": "Failed to reset layout: {{message}}",
     "resetLayout": "Reset panel layout to defaults.",
     "saveFailed": "Save failed: {{message}}",
-    "saved": "Saved settings. {{message}}"
+    "saved": "Saved settings. {{message}}",
+    "aiChatGptConnected": "ChatGPT account connected.",
+    "aiChatGptRevocationUnconfirmed": "Disconnected this profile locally. Remote sign-out could not be confirmed; disconnect Gitmun in ChatGPT settings if needed.",
+    "aiChatGptDisconnected": "ChatGPT disconnected from this profile."
   },
   "aiErrors": {
     "apiKeyInvalid": "The API key contains characters that cannot be sent safely.",

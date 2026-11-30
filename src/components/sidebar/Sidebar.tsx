@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { BranchList } from "./BranchList";
 import { RemoteSection } from "./RemoteSection";
 import { ContextMenu } from "../shared/ContextMenu";
-import type { BranchInfo, TagInfo, RemoteInfo, CreateBranchRequest, StashEntry } from "../../types";
+import type { BranchInfo, BranchRemoteOperation, TagInfo, RemoteInfo, CreateBranchRequest, StashEntry } from "../../types";
 import "./Sidebar.css";
 
 type SidebarTab = "branches" | "tags" | "remotes" | "stashes";
@@ -19,9 +19,13 @@ type SidebarProps = {
   onRenameBranch: (branchName: string) => void;
   onDeleteBranch: (branchName: string) => void;
   onForceDeleteBranch: (branchName: string) => void;
-  onPublishBranch: () => void;
-  onRepairUpstream: () => void;
-  onChangeUpstream: () => void;
+  onPushBranch: (branch: BranchInfo) => void;
+  onPullBranch: (branch: BranchInfo) => void;
+  onPublishBranch: (branch: BranchInfo) => void;
+  onRepairUpstream: (branch: BranchInfo) => void;
+  onChangeUpstream: (branch: BranchInfo) => void;
+  branchRemoteOperation?: BranchRemoteOperation | null;
+  remoteBusy?: boolean;
   onDeleteTag: (tagName: string) => void;
   onCreateTag: () => void;
   onPushTag: (tagName: string) => void;
@@ -53,6 +57,10 @@ export function Sidebar({
   onRenameBranch,
   onDeleteBranch,
   onForceDeleteBranch,
+  onPushBranch,
+  onPullBranch,
+  branchRemoteOperation,
+  remoteBusy,
   onPublishBranch,
   onRepairUpstream,
   onChangeUpstream,
@@ -105,6 +113,10 @@ export function Sidebar({
             onForceDeleteBranch={onForceDeleteBranch}
             onMergeBranch={onMergeBranch}
             onRebaseBranch={onRebaseBranch}
+            onPushBranch={onPushBranch}
+            onPullBranch={onPullBranch}
+            branchRemoteOperation={branchRemoteOperation}
+            remoteBusy={remoteBusy}
             onPublishBranch={onPublishBranch}
             onRepairUpstream={onRepairUpstream}
             onChangeUpstream={onChangeUpstream}

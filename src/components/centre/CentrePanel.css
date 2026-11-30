@@ -674,7 +674,7 @@
   display: flex;
   flex-direction: column;
   height: var(--commit-box-height, auto);
-  min-height: 214px;
+  min-height: min-content;
 }
 
 .commit-box__resize-handle {
@@ -716,8 +716,10 @@
 
 .commit-box__meta-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
+  min-width: 0;
 }
 
 .commit-box__checkbox {
@@ -781,9 +783,15 @@
 
 .commit-box__subject--warn { border-color: var(--diff-del-border); }
 
+.commit-box__plan {
+  flex-shrink: 0;
+  margin-top: 8px;
+}
+
 .commit-box__meta {
   flex: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 10px;
@@ -796,6 +804,7 @@
   justify-content: flex-end;
   gap: 8px;
   min-width: 0;
+  margin-left: auto;
 }
 
 .commit-box__hint {

@@ -8,6 +8,7 @@ import {useAiConflictResolution} from "./useAiConflictResolution";
 const mocks = vi.hoisted(() => ({
   getAiConfiguration: vi.fn(),
   getAiConflictEligibility: vi.fn(),
+  getAiConflictContextPreview: vi.fn(),
   resolveConflictWithAi: vi.fn(),
   cancelAiOperation: vi.fn(),
   applyAiConflictProposal: vi.fn(),
@@ -20,7 +21,7 @@ vi.mock("./commands", () => ({
   applyAiConflictProposal: mocks.applyAiConflictProposal,
   cancelAiOperation: mocks.cancelAiOperation,
   getAiConfiguration: mocks.getAiConfiguration,
-  getAiConflictContextPreview: vi.fn(),
+  getAiConflictContextPreview: mocks.getAiConflictContextPreview,
   getAiConflictEligibility: mocks.getAiConflictEligibility,
   grantAiConsent: vi.fn(),
   regenerateAiConflictRegions: vi.fn(),
@@ -140,5 +141,24 @@ describe("useAiConflictResolution", () => {
     );
     expect(mocks.applyAiConflictProposal.mock.invocationCallOrder[0])
       .toBeLessThan(refreshStatus.mock.invocationCallOrder[0]);
+  });
+
+  it("stops a conflict queue at the ChatGPT limit and preserves every file in order", async () => {
+    const paths = ["src/payments.ts", "src/receipts.ts", "docs/reports/monthly.txt"];
+    mocks.getAiConfiguration.mockResolvedValue({enabled: true, configured: true, provider: "ChatGpt", consentRequired: false, chatGptAccount: {signedIn: true, planEnabled: true, planNoticeAcknowledged: true}});
+    mocks.getAiConflictContextPreview.mockImplementation(async (repoPath, path) => {
+      expect(repoPath).toBe("/repo");
+      return {provider: "ChatGpt", destinationAuthority: "https://api.openai.com", files: [path], excludedFiles: [], contextSizeKib: 1, contextLimitKib: 48};
+    });
+    mocks.resolveConflictWithAi.mockReset();
+    mocks.resolveConflictWithAi.mockResolvedValueOnce({proposalId: "proposal-one", filePath: paths[0], regions: []});
+    mocks.resolveConflictWithAi.mockRejectedValue({code: "chatGptUsageLimit"});
+    const {result} = renderHook(() => useAiConflictResolution({repoPath: "/repo", settingsRevision: 0, showToast: vi.fn(), refreshStatus: vi.fn(async () => {})}));
+    await waitFor(() => expect(result.current.configured).toBe(true));
+    await act(async () => { await result.current.resolveAllWithAi(paths); });
+    expect(mocks.resolveConflictWithAi).toHaveBeenCalledTimes(2);
+    expect(result.current.reviewItems.map(item => item.filePath)).toEqual(paths);
+    expect(result.current.reviewItems.map(item => item.status)).toEqual(["ready", "failed", "failed"]);
+    expect(result.current.reviewItems[1]).toMatchObject({message: expect.stringContaining("Manage usage")});
   });
 });

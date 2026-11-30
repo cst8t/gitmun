@@ -7,6 +7,14 @@
     "urlPlaceholder": "https://example.com/user/repo.git"
   },
   "branchList": {
+    "push": "Push \"{{branch}}\"",
+    "pull": "Pull \"{{branch}}\"",
+    "pullInactive": "Pull \"{{branch}}\" (fast-forward only)",
+    "running": {
+      "push": "Pushing {{branch}}... {{seconds}}s",
+      "pull": "Fetching and fast-forwarding {{branch}}... {{seconds}}s",
+      "upstream": "Updating upstream for {{branch}}... {{seconds}}s"
+    },
     "changeUpstream": "Change Upstream...",
     "create": "Create Branch",
     "createBranch": "Create new branch",

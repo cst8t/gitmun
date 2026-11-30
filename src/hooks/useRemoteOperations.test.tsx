@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   analyzePull: vi.fn(),
   pullWithStrategy: vi.fn(),
   pushChanges: vi.fn(),
+  pullBranch: vi.fn(),
+  setBranchUpstream: vi.fn(),
   appendResultLog: vi.fn(),
 }));
 
@@ -18,7 +20,8 @@ vi.mock("../api/commands", () => ({
   fetchRemote: mocks.fetchRemote,
   pullWithStrategy: mocks.pullWithStrategy,
   pushChanges: mocks.pushChanges,
-  setBranchUpstream: vi.fn(),
+  setBranchUpstream: mocks.setBranchUpstream,
+  pullBranch: mocks.pullBranch,
 }));
 vi.mock("../utils/resultLog", () => ({appendResultLog: mocks.appendResultLog}));
 
@@ -191,5 +194,148 @@ describe("useRemoteOperations", () => {
       await result.current.push();
     });
     expect(onFetchAttemptComplete).not.toHaveBeenCalled();
+  });
+});
+
+
+const mainBranch = {name: "main", isCurrent: true, isRemote: false, upstream: "origin/main", upstreamStatus: "tracked" as const, ahead: 0, behind: 0};
+const featureBranch = {...mainBranch, name: "feature", isCurrent: false, upstream: "upstream/review"};
+
+function branchOptions() {
+  return {
+    repoPath: "/repo",
+    currentBranchInfo: mainBranch,
+    remoteActionKind: "push" as const,
+    forceWithLeaseAfterRebase: true,
+    pushFollowTags: true,
+    refreshAll: vi.fn(async () => {}),
+    showToast: vi.fn(),
+    onForcePushComplete: vi.fn(),
+    onFetchAttemptComplete: vi.fn(),
+    pushChanges: mocks.pushChanges,
+    pullWithStrategy: mocks.pullWithStrategy,
+  };
+}
+
+describe("branch remote operations", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("pushes the selected inactive source without inheriting force-with-lease", async () => {
+    mocks.pushChanges.mockResolvedValue({success: true, backendUsed: "git-cli"});
+    const options = branchOptions();
+    const {result} = renderHook(() => useRemoteOperations(options));
+    await act(async () => { await result.current.pushBranch(featureBranch); });
+    expect(mocks.pushChanges).toHaveBeenCalledWith({repoPath: "/repo", branchName: "feature", pushFollowTags: true});
+    expect(options.showToast).toHaveBeenCalledWith('Pushed "feature"');
+    expect(options.onForcePushComplete).not.toHaveBeenCalled();
+    expect(options.refreshAll).toHaveBeenCalledOnce();
+  });
+
+  it("keeps an inactive push rejection out of the current-branch integration flow", async () => {
+    mocks.pushChanges.mockResolvedValue({success: false, message: "Rejected", backendUsed: "git-cli", rejection: {kind: "non-fast-forward"}});
+    const options = branchOptions();
+    const {result} = renderHook(() => useRemoteOperations(options));
+    await act(async () => { await result.current.pushBranch(featureBranch); });
+    expect(result.current.pushRejectionAnalysis).toBeNull();
+    expect(options.showToast).toHaveBeenCalledWith(expect.stringContaining('Push of "feature" was rejected'), "error");
+    expect(mocks.analyzePull).not.toHaveBeenCalled();
+    expect(options.refreshAll).toHaveBeenCalledOnce();
+  });
+
+  it("localises named-push validation failures after the branch disappears", async () => {
+    mocks.pushChanges.mockRejectedValue("Invalid input: GITMUN_BRANCH_INVALID");
+    const options = branchOptions();
+    const {result} = renderHook(() => useRemoteOperations(options));
+    await act(async () => { await result.current.pushBranch(featureBranch); });
+    expect(options.showToast).toHaveBeenCalledWith('"feature" is no longer an available local branch. Refresh and try again.', "error");
+    expect(options.refreshAll).toHaveBeenCalledOnce();
+  });
+
+  it.each(["updated", "up-to-date", "ahead-only"])("reports a branch-specific %s pull result", async state => {
+    mocks.pullBranch.mockResolvedValue({state, backendUsed: "git-cli"});
+    const options = branchOptions();
+    const {result} = renderHook(() => useRemoteOperations(options));
+    await act(async () => { await result.current.pullBranch(featureBranch); });
+    expect(mocks.pullBranch).toHaveBeenCalledWith({repoPath: "/repo", branchName: "feature"});
+    expect(options.showToast).toHaveBeenCalledWith(expect.stringContaining('"feature"'), state === "updated" ? "success" : "info");
+    expect(options.refreshAll).toHaveBeenCalledOnce();
+    expect(options.onFetchAttemptComplete).toHaveBeenCalledWith("/repo");
+  });
+
+  it("localises divergence and refreshes after fetching without starting integration", async () => {
+    mocks.pullBranch.mockRejectedValue("Invalid input: GITMUN_BRANCH_DIVERGENT");
+    const options = branchOptions();
+    const {result} = renderHook(() => useRemoteOperations(options));
+    await act(async () => { await result.current.pullBranch(featureBranch); });
+    expect(options.showToast).toHaveBeenCalledWith('"feature" has diverged from its upstream. Switch to that branch to merge or rebase.', "error");
+    expect(options.refreshAll).toHaveBeenCalledOnce();
+    expect(result.current.divergentPullAnalysis).toBeNull();
+  });
+
+  it("retains the captured branch when confirming publication after the current branch changes", async () => {
+    mocks.pushChanges.mockResolvedValue({success: true, backendUsed: "git-cli"});
+    const options = branchOptions();
+    const {result, rerender} = renderHook(({currentBranchInfo}) => useRemoteOperations({...options, currentBranchInfo}), {initialProps: {currentBranchInfo: mainBranch}});
+    act(() => result.current.openBranchUpstream("publish", {...featureBranch, upstreamStatus: "none", upstream: null}));
+    rerender({currentBranchInfo: {...mainBranch, name: "another"}});
+    expect(result.current.upstreamDialog?.branch.name).toBe("feature");
+    await act(async () => { await result.current.confirmUpstream({remote: "origin", remoteBranch: "published-feature"}); });
+    expect(mocks.pushChanges).toHaveBeenCalledWith({repoPath: "/repo", branchName: "feature", remote: "origin", remoteBranch: "published-feature", setUpstream: true, pushFollowTags: true});
+  });
+
+  it.each(["repair", "change"] as const)("targets the selected branch when confirming upstream %s", async mode => {
+    mocks.setBranchUpstream.mockResolvedValue({backendUsed: "git-cli"});
+    const options = branchOptions();
+    const {result} = renderHook(() => useRemoteOperations(options));
+    act(() => result.current.openBranchUpstream(mode, featureBranch));
+    await act(async () => { await result.current.confirmUpstream({remote: "upstream", remoteBranch: "review"}); });
+    expect(mocks.setBranchUpstream).toHaveBeenCalledWith({repoPath: "/repo", branchName: "feature", remote: "upstream", remoteBranch: "review"});
+  });
+
+  it("does not submit a captured upstream dialogue in a different repository", async () => {
+    const options = branchOptions();
+    const {result, rerender} = renderHook(({repoPath}) => useRemoteOperations({...options, repoPath}), {initialProps: {repoPath: "/repo"}});
+    act(() => result.current.openBranchUpstream("publish", featureBranch));
+    rerender({repoPath: "/another-repo"});
+    await act(async () => { await result.current.confirmUpstream({remote: "origin", remoteBranch: "feature"}); });
+    expect(mocks.pushChanges).not.toHaveBeenCalled();
+  });
+
+  it("keeps progress visible and blocks overlapping actions before a render", async () => {
+    let finishPull!: (value: {state: "updated"; backendUsed: "git-cli"}) => void;
+    mocks.pullBranch.mockReturnValue(new Promise(resolve => { finishPull = resolve; }));
+    const options = branchOptions();
+    const {result} = renderHook(() => useRemoteOperations(options));
+    let pending!: Promise<void>;
+    act(() => {
+      pending = result.current.pullBranch(featureBranch);
+      void result.current.pushBranch(featureBranch);
+      void result.current.fetch();
+    });
+    expect(result.current.branchRemoteOperation).toMatchObject({branchName: "feature", kind: "pull"});
+    expect(result.current.isBranchRemoteOperationRunning()).toBe(true);
+    expect(mocks.pushChanges).not.toHaveBeenCalled();
+    expect(mocks.fetchRemote).not.toHaveBeenCalled();
+    await act(async () => { finishPull({state: "updated", backendUsed: "git-cli"}); await pending; });
+    expect(result.current.branchRemoteOperation).toBeNull();
+    expect(result.current.isBranchRemoteOperationRunning()).toBe(false);
+  });
+
+  it("blocks branch operations while another mutation is running", async () => {
+    const {result} = renderHook(() => useRemoteOperations({...branchOptions(), isBranchMutationBlocked: () => true}));
+    await act(async () => {
+      await result.current.pullBranch(featureBranch);
+      await result.current.pushBranch(featureBranch);
+    });
+    expect(mocks.pullBranch).not.toHaveBeenCalled();
+    expect(mocks.pushChanges).not.toHaveBeenCalled();
+  });
+
+  it("uses the existing integration flow for a current-branch pull", async () => {
+    mocks.analyzePull.mockResolvedValue({state: "divergent"});
+    const {result} = renderHook(() => useRemoteOperations(branchOptions()));
+    await act(async () => { await result.current.pullBranch(mainBranch); });
+    expect(result.current.divergentPullAnalysis).toMatchObject({state: "divergent"});
+    expect(mocks.pullBranch).not.toHaveBeenCalled();
   });
 });

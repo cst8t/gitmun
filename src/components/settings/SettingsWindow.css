@@ -564,7 +564,8 @@
   }
 }
 
-.settings-window__model-results {
+.settings-window__model-results,
+.settings-window__usage-history {
   display: grid;
   max-height: 300px;
   overflow: auto;
@@ -672,12 +673,14 @@
   border-bottom: 0;
 }
 
-.settings-window__model-results strong {
+.settings-window__model-results strong,
+.settings-window__usage-record strong {
   font-size: var(--font-size-sm);
 }
 
 .settings-window__model-results code,
-.settings-window__model-results span {
+.settings-window__model-results span,
+.settings-window__usage-record > span:not([role="alert"]) {
   color: var(--text-secondary);
   font-size: var(--font-size-xs);
 }
@@ -691,4 +694,16 @@
 
 .settings-window__usage-record:last-child {
   border-bottom: 0;
+}
+
+.settings-window__usage-record .settings-window__btn {
+  justify-self: start;
+}
+
+.settings-window__chatgpt-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--text-primary);
+  color: var(--bg);
 }

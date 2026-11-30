@@ -127,6 +127,7 @@ describe("CommitBox", () => {
       provider: "OpenAi",
       destinationAuthority: "api.openai.com",
       files: [],
+      excludedFiles: [],
       contextSizeKib: 1,
       contextLimitKib: 24,
       includesCommitHistory: false,
@@ -143,6 +144,26 @@ describe("CommitBox", () => {
 
     expect(screen.queryByText("Generate")).not.toBeInTheDocument();
     expect(screen.queryByText("Configure AI")).not.toBeInTheDocument();
+    expect(getAiConfiguration).not.toHaveBeenCalled();
+  });
+
+  it("keeps ChatGPT plan feedback outside the commit action row", async () => {
+    getAiConfiguration.mockResolvedValue({
+      enabled: true,
+      provider: "ChatGpt",
+      chatGptAccount: {signedIn: true, planEnabled: true},
+    });
+    const view = renderCommitBox({aiEnabled: true, aiConfigured: true});
+
+    const status = await screen.findByText("Using ChatGPT plan");
+    expect(status.closest(".commit-box__plan")).toHaveClass("ai-plan-status");
+    expect(status.closest(".commit-box__meta")).toBeNull();
+    expect(screen.getByRole("button", {name: "Manage usage"})).toBeInTheDocument();
+
+    view.unmount();
+    renderCommitBox();
+    expect(screen.queryByText("Using ChatGPT plan")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", {name: "Manage usage"})).not.toBeInTheDocument();
   });
 
   it("shows the appropriate AI action when the AI extension is enabled", () => {

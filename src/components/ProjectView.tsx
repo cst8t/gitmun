@@ -840,7 +840,12 @@ export function ProjectView({
     remoteOp,
     divergentPullAnalysis,
     pushRejectionAnalysis,
-    upstreamDialogMode,
+    upstreamDialog,
+    branchRemoteOperation,
+    isBranchRemoteOperationRunning,
+    pushBranch: handlePushBranch,
+    pullBranch: handlePullBranch,
+    openBranchUpstream,
     fetch: handleFetch,
     autoFetch: handleAutoFetch,
     fetchSingleRemote: handleFetchSingleRemote,
@@ -850,9 +855,6 @@ export function ProjectView({
     cancelDivergentPull: handleDivergentPullCancel,
     confirmUpstream: handleUpstreamDialogConfirm,
     cancelUpstream: handleUpstreamDialogCancel,
-    openPublish: handleOpenPublishDialog,
-    openRepairUpstream: handleOpenRepairUpstreamDialog,
-    openChangeUpstream: handleOpenChangeUpstreamDialog,
     pushRejectedFetch: handlePushRejectedFetch,
     pushRejectedIntegrate: handlePushRejectedIntegrate,
     pushRejectedPublish: handlePushRejectedPublish,
@@ -861,6 +863,7 @@ export function ProjectView({
   } = useRemoteOperations({
     repoPath,
     isMutationBlocked: () => operationLockRef.current?.kind === "submodule",
+    isBranchMutationBlocked: () => Boolean(operationLockRef.current || hunkActionBusy || hookProgress?.phase === "running" || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning),
     currentBranchInfo,
     remoteActionKind: remoteActionState.kind,
     remoteActionTitle,
@@ -985,7 +988,7 @@ export function ProjectView({
   }, [repoPath]);
 
   const startOperation = useCallback((kind: LongRunningOperationKind, count?: number) => {
-    if (operationLockRef.current || remoteOp || hookProgress || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning) {
+    if (operationLockRef.current || remoteOp || isBranchRemoteOperationRunning() || hookProgress || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning) {
       return null;
     }
 
@@ -1216,7 +1219,7 @@ export function ProjectView({
   }, [finishOperation, handlePush, runCommitRequest, startOperation]);
 
   const handleStash = useCallback(() => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     if (!hasWorkingTreeChanges) {
       showToast(t("toast.noLocalChangesToStash"), "info");
@@ -1230,7 +1233,7 @@ export function ProjectView({
     includeUntracked: boolean;
     paths: string[];
   }) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     try {
       const result = await api.stash(repoPath, opts.message, opts.includeUntracked, opts.paths);
@@ -1258,7 +1261,7 @@ export function ProjectView({
   }, [repoPath, refreshStatus, refreshStashes, showToast, t]);
 
   const handleStashApply = useCallback(async (stashIndex: number) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || stashBusy) return;
     setStashBusy(true);
     try {
@@ -1271,7 +1274,7 @@ export function ProjectView({
   }, [repoPath, stashBusy, refreshStatus, showToast, t]);
 
   const handleStashPop = useCallback(async (stashIndex: number) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || stashBusy) return;
     setStashBusy(true);
     try {
@@ -1284,7 +1287,7 @@ export function ProjectView({
   }, [repoPath, stashBusy, refreshStatus, refreshStashes, showToast, t]);
 
   const handleStashDrop = useCallback(async (stash: StashEntry) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || stashBusy) return;
     const confirmed = await ask(buildStashDropPrompt(stash, t), {
       title: t("ask.dropStash.title"), kind: "warning", okLabel: t("actions.drop"), cancelLabel: t("actions.cancel"),
@@ -1301,7 +1304,7 @@ export function ProjectView({
   }, [repoPath, stashBusy, refreshStashes, showToast, t]);
 
   const handleHunkAction = useCallback(async (hunkIndex: number) => {
-    if (!repoPath || !selectedFile || hunkActionBusy || selectedSubmodule || operationLockRef.current) return;
+    if (!repoPath || !selectedFile || hunkActionBusy || selectedSubmodule || operationLockRef.current || isBranchRemoteOperationRunning()) return;
     setHunkActionBusy(true);
     try {
       if (selectedFileStaged) {
@@ -1373,7 +1376,7 @@ export function ProjectView({
   }, [repoPath, hasWorkingTreeChanges, showToast, t]);
 
   const handleSwitchBranch = useCallback(async (branchName: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     if (cherryPickInProgress) {
       showToast(t("toast.cannotSwitchDuringCherryPick"), "error");
@@ -1424,7 +1427,7 @@ export function ProjectView({
   }, [repoPath, cherryPickInProgress, rebaseInProgress, mergeInProgress, currentBranch, hasWorkingTreeChanges, refreshAll, refreshStatus, runCheckoutHookOperation, showToast, stashBeforeBranchSwitch, t]);
 
   const handleCreateBranch = useCallback(async (request: CreateBranchRequest) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     try {
       const result = await runCheckoutHookOperation(progress => api.createBranch(request, progress));
@@ -1438,7 +1441,7 @@ export function ProjectView({
   }, [repoPath, refreshAll, runCheckoutHookOperation, showToast, t]);
 
   const handleDeleteBranch = useCallback(async (branchName: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     const confirmed = await ask(t("ask.deleteBranch.message", { branch: branchName }), {
       title: t("ask.deleteBranch.title"), kind: "warning", okLabel: t("actions.delete"), cancelLabel: t("actions.cancel"),
@@ -1468,7 +1471,7 @@ export function ProjectView({
   }, []);
 
   const handleRenameBranchConfirm = useCallback(async (newName: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || !renamePendingBranch) return;
     const oldName = renamePendingBranch;
     setRenamePendingBranch(null);
@@ -1485,7 +1488,7 @@ export function ProjectView({
   }, [repoPath, renamePendingBranch, refreshAll, showToast, t]);
 
   const handleForceDeleteBranch = useCallback(async (branchName: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     const confirmed = await ask(
       t("ask.forceDeleteBranch.message", { branch: branchName }),
@@ -1504,7 +1507,7 @@ export function ProjectView({
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleDeleteTag = useCallback(async (tagName: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     const confirmed = await ask(t("ask.deleteTag.message", { tag: tagName }), {
       title: t("ask.deleteTag.title"), kind: "warning", okLabel: t("actions.delete"), cancelLabel: t("actions.cancel"),
@@ -1522,7 +1525,7 @@ export function ProjectView({
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleCreateTag = useCallback(async (tagName: string, message: string | null) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     setShowCreateTagDialog(false);
     setCreateTagTarget(null);
@@ -1538,7 +1541,7 @@ export function ProjectView({
   }, [repoPath, createTagTarget, refreshAll, showToast, t]);
 
   const handlePushTag = useCallback(async (tagName: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     const remote = remotes[0]?.name;
     if (!remote) { showToast(t("toast.noRemotesConfigured"), "error"); return; }
@@ -1554,7 +1557,7 @@ export function ProjectView({
   }, [repoPath, remotes, runPushHookOperation, showToast, t]);
 
   const handleDeleteRemoteTag = useCallback(async (tagName: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     const remote = remotes[0]?.name;
     if (!remote) { showToast(t("toast.noRemotesConfigured"), "error"); return; }
@@ -1584,7 +1587,7 @@ export function ProjectView({
   }, []);
 
   const handleCherryPickAtCommit = useCallback(async (commitHash: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     if (mergeInProgress) {
       showToast(t("toast.cannotCherryPickDuringMerge"), "error");
@@ -1630,7 +1633,7 @@ export function ProjectView({
   }, [repoPath, mergeInProgress, rebaseInProgress, cherryPickInProgress, hasWorkingTreeChanges, currentBranch, refreshAll, showToast, t]);
 
   const handleDeleteRemoteBranch = useCallback(async (remote: string, branch: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     const confirmed = await ask(t("ask.deleteRemoteBranch.message", { remote, branch }), {
       title: t("ask.deleteRemoteBranch.title"), kind: "warning", okLabel: t("actions.delete"), cancelLabel: t("actions.cancel"),
@@ -1649,7 +1652,7 @@ export function ProjectView({
   }, [repoPath, refreshAll, runPushHookOperation, showToast, t]);
 
   const handleCheckoutRemoteBranch = useCallback(async (remoteBranchName: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     if (cherryPickInProgress) {
       showToast(t("toast.cannotSwitchDuringCherryPick"), "error");
@@ -1711,7 +1714,7 @@ export function ProjectView({
   }, [repoPath, cherryPickInProgress, rebaseInProgress, mergeInProgress, branches, handleSwitchBranch, refreshAll, refreshStatus, runCheckoutHookOperation, showToast, stashBeforeBranchSwitch, t]);
 
   const handleAddRemote = useCallback(async (name: string, url: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     setShowAddRemoteDialog(false);
     try {
@@ -1726,7 +1729,7 @@ export function ProjectView({
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleRemoveRemote = useCallback(async (remoteName: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     const confirmed = await ask(
       t("ask.removeRemote.message", { remote: remoteName }),
@@ -1745,7 +1748,7 @@ export function ProjectView({
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleEditRemoteConfirm = useCallback(async (newName: string, newUrl: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || !editingRemote) return;
     const remote = editingRemote;
     setEditingRemote(null);
@@ -1774,7 +1777,7 @@ export function ProjectView({
   }, [repoPath, editingRemote, refreshAll, showToast, t]);
 
   const handlePruneRemote = useCallback(async (remoteName: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     try {
       const result = await api.pruneRemote({ repoPath, name: remoteName });
@@ -1797,7 +1800,7 @@ export function ProjectView({
   }, [repoPath, showToast, t]);
 
   const handleImportPatch = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     const selected = await open({
       multiple: false,
@@ -1915,7 +1918,7 @@ export function ProjectView({
   const handleSubmoduleOpen = (path: string) => { void submoduleOperations.open(path); };
 
   const handleMergeBranch = useCallback((branchName: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     if (cherryPickInProgress) {
       showToast(t("toast.cannotMergeDuringCherryPick"), "error");
@@ -1933,7 +1936,7 @@ export function ProjectView({
   }, [repoPath, cherryPickInProgress, rebaseInProgress, stagedFiles, unstagedFiles, unversionedFiles, showToast, t]);
 
   const handleRebaseBranch = useCallback(async (ontoBranch: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     if (cherryPickInProgress) {
       showToast(t("toast.cannotRebaseDuringCherryPick"), "error");
@@ -1986,7 +1989,7 @@ export function ProjectView({
   }, [repoPath, cherryPickInProgress, mergeInProgress, rebaseInProgress, currentBranch, hasWorkingTreeChanges, refreshAll, runBlockingHookOperation, showToast, t]);
 
   const handleRebaseContinue = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || !rebaseInProgress) return;
     setIsRebaseActionRunning(true);
     try {
@@ -2014,7 +2017,7 @@ export function ProjectView({
   }, [repoPath, rebaseInProgress, currentBranch, refreshAll, runBlockingHookOperation, showToast, t]);
 
   const handleRebaseAbort = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || !rebaseInProgress) return;
     const confirmed = await ask(
       t("ask.abortRebase.message"),
@@ -2037,7 +2040,7 @@ export function ProjectView({
   }, [repoPath, rebaseInProgress, refreshAll, showToast, t]);
 
   const handleCherryPickContinue = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || !cherryPickInProgress) return;
     setIsCherryPickActionRunning(true);
     try {
@@ -2060,7 +2063,7 @@ export function ProjectView({
   }, [repoPath, cherryPickInProgress, refreshAll, showToast, t]);
 
   const handleCherryPickAbort = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || !cherryPickInProgress) return;
     const confirmed = await ask(
       t("ask.abortCherryPick.message"),
@@ -2083,7 +2086,7 @@ export function ProjectView({
   }, [repoPath, cherryPickInProgress, refreshAll, showToast, t]);
 
   const handleRevertAtCommit = useCallback(async (commitHash: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     if (mergeInProgress) {
       showToast(t("toast.cannotRevertDuringMerge"), "error");
@@ -2133,7 +2136,7 @@ export function ProjectView({
   }, [repoPath, mergeInProgress, rebaseInProgress, cherryPickInProgress, revertInProgress, hasWorkingTreeChanges, currentBranch, refreshAll, showToast, t]);
 
   const handleRevertContinue = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || !revertInProgress) return;
     setIsRevertActionRunning(true);
     try {
@@ -2156,7 +2159,7 @@ export function ProjectView({
   }, [repoPath, revertInProgress, refreshAll, showToast, t]);
 
   const handleRevertAbort = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || !revertInProgress) return;
     const confirmed = await ask(
       t("ask.abortRevert.message"),
@@ -2179,7 +2182,7 @@ export function ProjectView({
   }, [repoPath, revertInProgress, refreshAll, showToast, t]);
 
   const handleResetToCommit = useCallback(async (commitHash: string, mode: "soft" | "mixed") => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     const modeLabel = mode === "soft" ? t("ask.resetToCommit.softMode") : t("ask.resetToCommit.mixedMode");
     const modeDesc = mode === "soft"
@@ -2202,7 +2205,7 @@ export function ProjectView({
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleResetHead = useCallback(async (mode: Extract<ResetMode, "mixed" | "hard">) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     const confirmed = await ask(
       mode === "hard" ? t("ask.resetHead.hardMessage") : t("ask.resetHead.mixedMessage"),
@@ -2226,7 +2229,7 @@ export function ProjectView({
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleMergeConfirm = useCallback(async (strategy: MergeStrategy) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath || !mergePendingBranch) return;
     setMergePendingBranch(null);
     try {
@@ -2253,7 +2256,7 @@ export function ProjectView({
   }, [repoPath, mergePendingBranch, refreshAll, runBlockingHookOperation, showToast, t]);
 
   const handleMergeAbort = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     const confirmed = await ask(
       t("ask.abortMerge.message"),
@@ -2272,7 +2275,7 @@ export function ProjectView({
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleConflictAcceptTheirs = useCallback(async (path: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     try {
       const result = await api.conflictAcceptTheirs(repoPath, path);
@@ -2286,7 +2289,7 @@ export function ProjectView({
   }, [repoPath, refreshStatus, showToast, t]);
 
   const handleConflictAcceptOurs = useCallback(async (path: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     try {
       const result = await api.conflictAcceptOurs(repoPath, path);
@@ -2300,7 +2303,7 @@ export function ProjectView({
   }, [repoPath, refreshStatus, showToast, t]);
 
   const handleOpenMergeTool = useCallback(async (path: string) => {
-    if (operationLockRef.current?.kind === "submodule") return;
+    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
     if (!repoPath) return;
     try {
       await api.openMergeTool(repoPath, path);
@@ -2391,13 +2394,14 @@ export function ProjectView({
         />
       )}
 
-      {upstreamDialogMode && currentBranchInfo && (
+      {upstreamDialog && upstreamDialog.repoPath === repoPath && (
         <UpstreamDialog
-          mode={upstreamDialogMode}
-          branchName={currentBranchInfo.name}
+          key={`${upstreamDialog.repoPath}:${upstreamDialog.branch.name}:${upstreamDialog.mode}`}
+          mode={upstreamDialog.mode}
+          branchName={upstreamDialog.branch.name}
           remotes={remotes}
           remoteBranches={remoteBranches}
-          initialUpstream={currentBranchInfo.upstream}
+          initialUpstream={upstreamDialog.branch.upstream}
           onConfirm={handleUpstreamDialogConfirm}
           onCancel={handleUpstreamDialogCancel}
         />
@@ -2533,9 +2537,13 @@ export function ProjectView({
                         onRenameBranch={handleBeginRenameBranch}
                         onDeleteBranch={handleDeleteBranch}
                         onForceDeleteBranch={handleForceDeleteBranch}
-                        onPublishBranch={handleOpenPublishDialog}
-                        onRepairUpstream={handleOpenRepairUpstreamDialog}
-                        onChangeUpstream={handleOpenChangeUpstreamDialog}
+                        onPushBranch={handlePushBranch}
+                        onPullBranch={handlePullBranch}
+                        branchRemoteOperation={branchRemoteOperation}
+                        remoteBusy={Boolean(remoteOp || operationLock || hunkActionBusy || hookProgress?.phase === "running")}
+                        onPublishBranch={branch => openBranchUpstream("publish", branch)}
+                        onRepairUpstream={branch => openBranchUpstream("repair", branch)}
+                        onChangeUpstream={branch => openBranchUpstream("change", branch)}
                         onDeleteTag={handleDeleteTag}
                         onCreateTag={() => { setCreateTagTarget(null); setShowCreateTagDialog(true); }}
                         onPushTag={handlePushTag}
@@ -2745,7 +2753,7 @@ export function ProjectView({
                   onOpenCommitFileDiff={handleOpenCommitFileDiff}
                   onSelectCommit={setSelectedCommitHash}
                   hunkAction={selectedFile && !selectedSubmodule ? (selectedFileStaged ? "unstage" : "stage") : null}
-                  hunkActionBusy={hunkActionBusy}
+                  hunkActionBusy={hunkActionBusy || Boolean(branchRemoteOperation)}
                   wrapLines={wrapDiffLines}
                   rowStriping={rowStriping}
                   onHunkAction={handleHunkAction}
