@@ -1418,7 +1418,7 @@ async fn open_clone_window(
         "Clone Repository".to_string(),
         "clone.html".to_string(),
         520.0,
-        560.0,
+        640.0,
         false,
         false,
         state,

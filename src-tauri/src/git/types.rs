@@ -548,6 +548,8 @@ impl Settings {
 pub struct CloneRequest {
     pub repo_url: String,
     pub destination: String,
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -571,6 +573,8 @@ pub struct LocalCopyRequest {
     pub destination: String,
     pub copy_mode: LocalCopyMode,
     pub destination_mode: LocalCopyDestinationMode,
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

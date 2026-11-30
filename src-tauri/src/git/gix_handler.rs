@@ -987,6 +987,15 @@ impl GitOperationHandler for GixGitHandler {
     }
 
     fn clone_repo(&self, request: &CloneRequest) -> GitResult<OperationResult> {
+        if request
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|branch| !branch.is_empty())
+        {
+            return self.cli_fallback.clone_repo(request);
+        }
+
         let repo_url = request.repo_url.trim();
         let destination = request.destination.trim();
         let final_destination = CliGitHandler::resolve_clone_destination(repo_url, destination)?;
