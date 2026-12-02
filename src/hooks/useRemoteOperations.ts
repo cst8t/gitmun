@@ -269,7 +269,7 @@ export function useRemoteOperations({
       }
       showToast(successToast);
       appendResultLog("success", request.branchName ? successToast : result.message, result.backendUsed);
-      if (request.forceWithLease) onForcePushComplete();
+      if (request.forceWithLease && forceWithLeaseAfterRebase) onForcePushComplete();
       if (!request.branchName) await refreshAll();
     } catch (error) {
       const message = request.branchName
@@ -281,9 +281,9 @@ export function useRemoteOperations({
       if (request.branchName) await refreshAll().catch(() => undefined);
       setRemoteOp(null);
     }
-  }, [tGitAdvice, isMutationBlocked, handlePushFailure, onForcePushComplete, pushChanges, refreshAll, remoteOp, repoPath, showToast, t]);
+  }, [tGitAdvice, forceWithLeaseAfterRebase, isMutationBlocked, handlePushFailure, onForcePushComplete, pushChanges, refreshAll, remoteOp, repoPath, showToast, t]);
 
-  const push = useCallback(async () => {
+  const push = useCallback(async (mode?: "force-with-lease") => {
     if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
     if (remoteActionKind === "publish") {
       setPushRejectionAnalysis(null);
@@ -300,7 +300,7 @@ export function useRemoteOperations({
       return;
     }
     await runPushRequest(
-      buildPushRequestForCurrentBranch(repoPath, currentBranchInfo, forceWithLeaseAfterRebase, pushFollowTags),
+      buildPushRequestForCurrentBranch(repoPath, currentBranchInfo, mode === "force-with-lease" || forceWithLeaseAfterRebase, pushFollowTags),
       t("toast.pushComplete"),
       t("toast.pushFailed"),
     );

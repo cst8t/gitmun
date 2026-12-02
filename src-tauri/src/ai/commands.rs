@@ -1946,7 +1946,7 @@ fn git_output(
     arguments: &[&str],
     maximum_bytes: usize,
 ) -> Result<Vec<u8>, AiError> {
-    let mut command = crate::git_command();
+    let mut command = crate::configured_git_command();
     command
         .arg("-C")
         .arg(repo_path)
@@ -2191,7 +2191,7 @@ fn context_diff(
             MAX_COMMIT_TOTAL_CONTEXT_BYTES - output.len(),
         )?);
     }
-    String::from_utf8(output).map_err(|_| AiError::new("gitFailed"))
+    Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
 fn recent_commit_messages(repo_path: &str) -> String {
@@ -5196,6 +5196,26 @@ mod tests {
             .unwrap();
             assert!(commit_system_prompt(&configuration, &request).is_ok());
         }
+    }
+
+    #[test]
+    fn commit_context_accepts_non_utf8_staged_text() {
+        let repository = tempfile::tempdir().unwrap();
+        run_git(repository.path(), &["init", "-q"]);
+        std::fs::write(repository.path().join("notes.txt"), b"caf\xe9 menu\n").unwrap();
+        run_git(repository.path(), &["add", "notes.txt"]);
+
+        let context = build_commit_context(
+            repository.path().to_str().unwrap(),
+            72,
+            false,
+            &[],
+            AiCommitWorkflow::Normal,
+            "",
+        )
+        .unwrap();
+
+        assert!(context.diff.contains("+caf\u{fffd} menu"));
     }
 
     #[test]

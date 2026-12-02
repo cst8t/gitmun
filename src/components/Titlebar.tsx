@@ -43,6 +43,7 @@ type TitlebarProps = {
   onFetch: () => void;
   onPull: () => void;
   onPush: () => void;
+  onPushWithLease?: () => void;
   pushLabel?: string;
   pushDisabled?: boolean;
   pushTitle?: string;
@@ -61,7 +62,7 @@ export function Titlebar({
   repoDisplayName,
   identityName, identityAvatarUrl, recentRepos, searchQuery, searchInputRef,
   onSearchChange, onAboutClick, onSettingsClick, onIdentityClick, onCloneClick, onInitRepoClick, onOpenExistingClick,
-  onRepoSelect, onRemoveRecentRepo, onOpenRepoLocation, onFetch, onPull, onPush, pushLabel, pushDisabled = false, pushTitle, onStash,
+  onRepoSelect, onRemoveRecentRepo, onOpenRepoLocation, onFetch, onPull, onPush, onPushWithLease, pushLabel, pushDisabled = false, pushTitle, onStash,
   onReset, onImportPatch, onExportPatch, selectedPatchExportEnabled,
   identityOpen, remoteOp, mutationBusy = false, aiEnabled = false, aiConfigured = false, onAiWriting,
 }: TitlebarProps) {
@@ -76,6 +77,7 @@ export function Titlebar({
   const repoDisclosureId = useId();
   const branchDisclosureId = useId();
   const pushActionLabel = pushLabel ?? t("actions.push");
+  const pushUnavailable = !repoPath || pushDisabled || !!remoteOp || mutationBusy;
   const currentBranchInfo = branches.find(b => b.isCurrent);
   const ahead = currentBranchInfo?.ahead ?? 0;
   const behind = currentBranchInfo?.behind ?? 0;
@@ -202,15 +204,21 @@ export function Titlebar({
       <div className="titlebar__actions">
         <ActionBtn icon={<FetchIcon size={18} className="titlebar__toolbar-icon" />} label={t("actions.fetch")} onClick={onFetch} disabled={!repoPath || !!remoteOp || mutationBusy} loading={remoteOp === "fetch"} />
         <ActionBtn icon={<PullIcon size={18} className="titlebar__toolbar-icon" />} label={t("actions.pull")} badge={behind > 0 ? String(behind) : undefined} onClick={onPull} disabled={!repoPath || !!remoteOp || mutationBusy} loading={remoteOp === "pull"} />
-        <ActionBtn
-          icon={<PushIcon size={18} className="titlebar__toolbar-icon" />}
-          label={pushActionLabel}
-          badge={pushActionLabel === t("actions.push") && ahead > 0 ? String(ahead) : undefined}
-          onClick={onPush}
-          disabled={!repoPath || pushDisabled || !!remoteOp || mutationBusy}
-          loading={remoteOp === "push"}
-          title={pushTitle}
-        />
+        <div className="titlebar__push-actions">
+          <ActionBtn
+            icon={<PushIcon size={18} className="titlebar__toolbar-icon" />}
+            label={pushActionLabel}
+            badge={pushActionLabel === t("actions.push") && ahead > 0 ? String(ahead) : undefined}
+            onClick={onPush}
+            disabled={pushUnavailable}
+            loading={remoteOp === "push"}
+            title={pushTitle}
+          />
+          {onPushWithLease && (
+            <PushOptions key={JSON.stringify([repoPath, currentBranch, currentBranchInfo?.upstream, pushUnavailable])}
+              disabled={pushUnavailable} onPushWithLease={onPushWithLease} />
+          )}
+        </div>
         <ActionBtn icon={<StashIcon size={18} className="titlebar__toolbar-icon" />} label={t("actions.stash")} onClick={onStash} disabled={!repoPath || mutationBusy} />
         <MoreDropdown
           repoPath={repoPath}
@@ -317,6 +325,42 @@ function DisclosureRow({ label, value }: { label: string; value: string }) {
     <div className="titlebar__disclosure-row">
       <span className="titlebar__disclosure-label">{label}</span>
       <span className="titlebar__disclosure-value">{value}</span>
+    </div>
+  );
+}
+
+function PushOptions({ disabled, onPushWithLease }: { disabled: boolean; onPushWithLease: () => void }) {
+  const { t } = useTranslation("titlebar");
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+
+  return (
+    <div className="titlebar__open-dropdown titlebar__push-options"
+      onBlur={event => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={event => {
+        if (open && event.key === "Escape") {
+          setOpen(false);
+          trigger.current?.focus();
+        }
+      }}
+    >
+      <button type="button" ref={trigger} className="titlebar__icon-btn" disabled={disabled}
+        aria-label={t("actions.pushOptions")} title={t("actions.pushOptions")} aria-expanded={open}
+        onClick={event => { event.currentTarget.focus(); setOpen(!open); }}
+      >
+        <ChevDownIcon />
+      </button>
+      {open && (
+        <div className="titlebar__open-menu">
+          <button type="button" className="titlebar__open-menu-item"
+            onClick={() => { setOpen(false); trigger.current?.focus(); onPushWithLease(); }}
+          >
+            {t("actions.forcePushWithLease")}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
