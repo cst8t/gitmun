@@ -17,6 +17,7 @@ import {buildMainWindowTitle, repoNameFromPath} from "../utils/repoDisplayName";
 import {applyThemeMode} from "../utils/theme";
 import {applyUiTextScale} from "../utils/uiTextScale";
 import {
+    RECENT_REPOSITORIES_STORAGE_KEY,
     addRecentRepository,
     loadRecentRepositories,
     removeRecentRepository,
@@ -81,7 +82,6 @@ export function App() {
     const [repoDisplayName, setRepoDisplayName] = useState<{repoPath: string; name: string | null} | null>(null);
     const [ready, setReady] = useState(false);
     const [recentRepos, setRecentRepos] = useState<string[]>(() => loadRecentRepositories(localStorage));
-    const recentReposRef = useRef(recentRepos);
     const recentSyncQueueRef = useRef<Promise<void>>(Promise.resolve());
     const initialRecentSyncStartedRef = useRef(false);
     const [recentRepoDisplayNames, setRecentRepoDisplayNames] = useState<Record<string, string>>({});
@@ -120,7 +120,6 @@ export function App() {
 
     const storeRecentRepositories = useCallback((paths: readonly string[]) => {
         const next = saveRecentRepositories(localStorage, paths);
-        recentReposRef.current = next;
         setRecentRepos(next);
         return next;
     }, []);
@@ -133,7 +132,7 @@ export function App() {
             .catch(() => undefined)
             .then(async () => {
                 const removedPaths = await api.syncRecentRepositories({
-                    paths: recentReposRef.current,
+                    paths: loadRecentRepositories(localStorage),
                     categoryLabel: t("recentRepositories.category"),
                     accessedPath,
                     linuxSeedPaths,
@@ -141,31 +140,40 @@ export function App() {
                 if (removedPaths.length === 0) return;
 
                 const removedPathSet = new Set(removedPaths);
-                const next = recentReposRef.current.filter(path => !removedPathSet.has(path));
-                if (next.length === recentReposRef.current.length) return;
+                const current = loadRecentRepositories(localStorage);
+                const next = current.filter(path => !removedPathSet.has(path));
+                if (next.length === current.length) return;
                 storeRecentRepositories(next);
             });
         recentSyncQueueRef.current = synchronisation.catch(() => undefined);
         return synchronisation;
     }, [storeRecentRepositories, t]);
 
-    const persistRecentRepositories = useCallback((paths: readonly string[], accessedPath: string | null = null) => {
-        storeRecentRepositories(paths);
-        void synchroniseRecentRepositories(accessedPath);
+    const pushRecentRepo = useCallback((path: string) => {
+        storeRecentRepositories(addRecentRepository(loadRecentRepositories(localStorage), path));
+        void synchroniseRecentRepositories(path);
     }, [storeRecentRepositories, synchroniseRecentRepositories]);
 
-    const pushRecentRepo = useCallback((path: string) => {
-        persistRecentRepositories(addRecentRepository(recentReposRef.current, path), path);
-    }, [persistRecentRepositories]);
-
     const removeRecentRepo = useCallback((path: string) => {
-        persistRecentRepositories(removeRecentRepository(recentReposRef.current, path));
-    }, [persistRecentRepositories]);
+        storeRecentRepositories(removeRecentRepository(loadRecentRepositories(localStorage), path));
+        void synchroniseRecentRepositories();
+    }, [storeRecentRepositories, synchroniseRecentRepositories]);
+
+    useEffect(() => {
+        const onStorage = (event: StorageEvent) => {
+            if (event.storageArea !== localStorage || (event.key !== RECENT_REPOSITORIES_STORAGE_KEY && event.key !== null)) return;
+            const current = loadRecentRepositories(localStorage);
+            setRecentRepos(current);
+        };
+        window.addEventListener("storage", onStorage);
+        return () => window.removeEventListener("storage", onStorage);
+    }, []);
 
     useEffect(() => {
         if (initialRecentSyncStartedRef.current) return;
         initialRecentSyncStartedRef.current = true;
-        storeRecentRepositories(recentReposRef.current);
+        const current = loadRecentRepositories(localStorage);
+        setRecentRepos(current);
 
         const isLinux = (() => {
             try {
@@ -177,7 +185,7 @@ export function App() {
         const shouldSeedLinuxHistory = isLinux
             && localStorage.getItem(LINUX_RECENT_REPOSITORIES_MIGRATION_KEY) !== "true";
         const linuxSeedPaths = shouldSeedLinuxHistory
-            ? [...recentReposRef.current].reverse()
+            ? [...current].reverse()
             : [];
 
         synchroniseRecentRepositories(null, linuxSeedPaths).then(() => {
