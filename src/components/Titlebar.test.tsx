@@ -37,6 +37,7 @@ function renderTitlebar(
   repoPath: string | null = "/repo",
   onOpenRepoLocation = vi.fn(),
   patchHandlers: {
+    onPushWithLease?: () => void;
     onImportPatch?: () => void;
     onExportPatch?: (scope: "staged" | "unstaged" | "all" | "selected") => void;
     selectedPatchExportEnabled?: boolean;
@@ -80,6 +81,7 @@ function renderTitlebar(
       onFetch={vi.fn()}
       onPull={vi.fn()}
       onPush={vi.fn()}
+      onPushWithLease={patchHandlers.onPushWithLease}
       pushLabel={pushLabel}
       onStash={vi.fn()}
       onReset={patchHandlers.onReset ?? vi.fn()}
@@ -123,6 +125,21 @@ describe("Titlebar", () => {
   it("shows Publish when the current branch has no upstream", () => {
     renderTitlebar([makeBranch()], "Publish");
     expect(screen.getByText("Publish")).toBeInTheDocument();
+  });
+
+  it("requires an explicit choice to push with lease and lets Escape dismiss it", () => {
+    const onPushWithLease = vi.fn();
+    renderTitlebar([makeBranch({upstream: "origin/demo", upstreamStatus: "tracked"})], "Push", "/repo", vi.fn(), {onPushWithLease});
+    const options = screen.getByRole("button", {name: "Push options"});
+    fireEvent.click(options);
+    fireEvent.keyDown(screen.getByRole("button", {name: "Force push with lease"}), {key: "Escape"});
+    expect(options).toHaveFocus();
+    expect(options).toHaveAttribute("aria-expanded", "false");
+    expect(onPushWithLease).not.toHaveBeenCalled();
+    fireEvent.click(options);
+    fireEvent.click(screen.getByRole("button", {name: "Force push with lease"}));
+    expect(onPushWithLease).toHaveBeenCalledOnce();
+    expect(options).toHaveAttribute("aria-expanded", "false");
   });
 
   it("shows Push for tracked branches", () => {
