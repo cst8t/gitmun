@@ -15,6 +15,8 @@
     "openRepositoryMenu": "Open repository...",
     "pull": "Pull",
     "push": "Push",
+    "pushOptions": "Push options",
+    "forcePushWithLease": "Force push with lease",
     "stash": "Stash",
     "terminal": "Terminal"
   },

@@ -2502,7 +2502,10 @@ export function ProjectView({
           onOpenRepoLocation={onOpenRepoLocation}
           onFetch={handleFetch}
           onPull={handlePull}
-          onPush={handlePush}
+          onPush={() => handlePush()}
+          onPushWithLease={remoteActionState.kind === "push" && currentBranchInfo?.upstreamStatus === "tracked"
+            ? () => handlePush("force-with-lease")
+            : undefined}
           pushLabel={remoteActionLabel}
           pushDisabled={remoteActionState.disabled}
           pushTitle={remoteActionTitle}

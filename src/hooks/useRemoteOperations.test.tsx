@@ -220,6 +220,19 @@ function branchOptions() {
 describe("branch remote operations", () => {
   beforeEach(() => vi.clearAllMocks());
 
+  it("uses a manual lease only for the selected push to the tracked upstream", async () => {
+    mocks.pushChanges.mockResolvedValue({success: true, backendUsed: "git-cli"});
+    const options = {...branchOptions(), forceWithLeaseAfterRebase: false,
+      currentBranchInfo: {...mainBranch, upstream: "upstream/review"}};
+    const {result} = renderHook(() => useRemoteOperations(options));
+    await act(async () => { await result.current.push("force-with-lease"); });
+    await act(async () => { await result.current.push(); });
+    const target = {repoPath: "/repo", remote: "upstream", remoteBranch: "review", pushFollowTags: true};
+    expect(mocks.pushChanges).toHaveBeenNthCalledWith(1, {...target, forceWithLease: true});
+    expect(mocks.pushChanges).toHaveBeenNthCalledWith(2, {...target, forceWithLease: false});
+    expect(options.onForcePushComplete).not.toHaveBeenCalled();
+  });
+
   it("pushes the selected inactive source without inheriting force-with-lease", async () => {
     mocks.pushChanges.mockResolvedValue({success: true, backendUsed: "git-cli"});
     const options = branchOptions();
