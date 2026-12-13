@@ -374,6 +374,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Check out Gitmun Shell
+        id: shell
+        uses: ./.github/actions/checkout-shell
+        with:
+          token: ${{ secrets.GITMUN_SHELL_READ_TOKEN }}
+
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
@@ -431,6 +437,14 @@ jobs:
           npm run tauri build -- --no-bundle
           --config "{\"version\":\"${{ env.BUNDLE_VERSION }}\",\"bundle\":{\"active\":true}}"
 
+      - name: Prepare Explorer installer options
+        if: steps.shell.outputs.revision != ''
+        shell: pwsh
+        run: |
+          python gitmun-shell/windows/prepare.py src-tauri/target/shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "SHELL_CONFIG=--config src-tauri/target/shell/shell.json" >> $env:GITHUB_ENV
+
       - name: Bundle Windows NSIS installer
         shell: bash
         env:
@@ -438,7 +452,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: >-
-          npm run tauri bundle -- --config
+          npm run tauri bundle -- ${SHELL_CONFIG:-} --config
           "{\"version\":\"${{ env.BUNDLE_VERSION }}\",\"bundle\":{\"active\":true,\"targets\":\"nsis\"}}"
 
       - name: Bundle Windows MSI installer
@@ -448,7 +462,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: >-
-          npm run tauri bundle -- --config
+          npm run tauri bundle -- ${SHELL_CONFIG:-} --config
           "{\"version\":\"${{ env.BUNDLE_VERSION }}\",\"bundle\":{\"active\":true,\"targets\":\"msi\"}}"
 
       - name: Normalise Windows MSI artefact names
@@ -737,6 +751,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Check out Gitmun Shell
+        id: shell
+        uses: ./.github/actions/checkout-shell
+        with:
+          token: ${{ secrets.GITMUN_SHELL_READ_TOKEN }}
+
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
@@ -852,10 +872,16 @@ jobs:
             throw "Expanded MinGit archive does not contain cmd/git.exe."
           }
 
+      - name: Build Explorer extension
+        if: steps.shell.outputs.revision != ''
+        working-directory: gitmun-shell
+        run: cargo build --release --locked -p gitmun-explorer
+
       - name: Stage MSIX layout
         shell: pwsh
         env:
           MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          SHELL_REVISION: ${{ steps.shell.outputs.revision }}
         run: |
           $publisher = $env:MSIX_PUBLISHER
           if ([string]::IsNullOrWhiteSpace($publisher)) {
@@ -877,6 +903,9 @@ jobs:
           $manifest = $manifest.Replace("__APP_VERSION__", $env:MSIX_VERSION)
           $manifest = $manifest.Replace("__MSIX_PUBLISHER__", $publisher)
           Set-Content "$layout/Package.appxmanifest" $manifest -Encoding utf8
+          if ($env:SHELL_REVISION) {
+            ./packaging/msix/add-shell.ps1 -Layout $layout -Dll gitmun-shell/target/release/gitmun_explorer.dll
+          }
 
       - name: Generate development certificate
         run: winapp cert generate --if-exists skip --manifest packaging/msix/layout/Package.appxmanifest

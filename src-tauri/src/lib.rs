@@ -154,7 +154,12 @@ fn forward_reuse_window_action(action: &ShellStartupAction) -> bool {
             let Some(options) = action.window_options.clone() else {
                 return false;
             };
-            instance_coordinator::CoordinatorCommand::OpenCloneWindow { options }
+            match options {
+                CloneWindowStartupOptions::Clone(options) if options.parent_directory.is_some() => {
+                    instance_coordinator::CoordinatorCommand::CloneHere { options }
+                }
+                options => instance_coordinator::CoordinatorCommand::OpenCloneWindow { options },
+            }
         }
         ContextAction::InitialiseRepo => instance_coordinator::CoordinatorCommand::InitialiseRepo {
             path: action.path.clone(),
@@ -1514,6 +1519,7 @@ pub fn run() {
 
             if let Some(action) = startup_action_for_setup.as_ref() {
                 if forward_reuse_window_action(action) {
+                    instance_coordinator::deregister();
                     std::process::exit(0);
                 }
             }

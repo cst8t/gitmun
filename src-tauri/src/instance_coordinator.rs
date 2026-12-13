@@ -58,6 +58,9 @@ pub enum CoordinatorCommand {
     InitialiseRepo {
         path: String,
     },
+    CloneHere {
+        options: crate::shell::cli::CloneStartupOptions,
+    },
     OpenCloneWindow {
         options: crate::shell::cli::CloneWindowStartupOptions,
     },
@@ -290,6 +293,23 @@ fn process_command(cmd: CoordinatorCommand, app: &tauri::AppHandle) -> (bool, St
         CoordinatorCommand::InitialiseRepo { path } => {
             drop(app.emit("instance-initialise-repo", path.clone()));
             (true, path)
+        }
+        CoordinatorCommand::CloneHere { options } => {
+            if options.start_clone
+                || options.destination.is_some()
+                || options.parent_directory.is_none()
+            {
+                return (false, "invalid clone parent".into());
+            }
+            match tauri::async_runtime::block_on(crate::open_clone_window(
+                crate::shell::cli::CloneWindowStartupOptions::Clone(options),
+                app.clone(),
+                app.state(),
+                app.state(),
+            )) {
+                Ok(()) => (true, "ok".into()),
+                Err(error) => (false, error),
+            }
         }
         CoordinatorCommand::OpenCloneWindow { options } => {
             if matches!(

@@ -25,6 +25,8 @@ pub struct CloneStartupOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub start_clone: bool,
@@ -95,6 +97,9 @@ enum Command {
         destination: Option<PathBuf>,
         #[arg(long, value_name = "DESTINATION", conflicts_with = "destination")]
         to: Option<PathBuf>,
+        /// Suggest a repository-named subdirectory within DIRECTORY.
+        #[arg(long, value_name = "DIRECTORY", conflicts_with_all = ["destination", "to", "start"])]
+        parent: Option<PathBuf>,
         #[arg(long, value_name = "BRANCH")]
         branch: Option<String>,
         #[arg(long)]
@@ -186,9 +191,10 @@ pub fn parse_cli(args: impl IntoIterator<Item = OsString>) -> CliOutcome {
             repo,
             destination,
             to,
+            parent,
             branch,
             start,
-        }) => clone_action(repo, destination.or(to), branch, start, routing),
+        }) => clone_action(repo, destination.or(to), parent, branch, start, routing),
         Some(Command::Copy {
             source,
             destination,
@@ -265,18 +271,26 @@ fn launch_action(
 fn clone_action(
     repo_url: Option<String>,
     destination: Option<PathBuf>,
+    parent: Option<PathBuf>,
     branch: Option<String>,
     start_clone: bool,
     routing: Option<WindowRouting>,
 ) -> CliOutcome {
     let destination = destination.map(|path| normalise_cli_path(&path));
+    let parent_directory = parent.map(|path| normalise_cli_path(&path));
     let path = destination
         .clone()
+        .or_else(|| parent_directory.clone())
         .unwrap_or_else(|| current_dir_path().to_string_lossy().into_owned());
 
     let options = CloneStartupOptions {
         repo_url,
-        destination: Some(path.clone()),
+        destination: if parent_directory.is_some() {
+            None
+        } else {
+            Some(path.clone())
+        },
+        parent_directory,
         branch,
         start_clone,
     };
@@ -419,6 +433,7 @@ mod tests {
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: None,
                     destination: Some(current_dir_path().to_string_lossy().into_owned()),
+                    parent_directory: None,
                     branch: None,
                     start_clone: false,
                 })),
@@ -444,6 +459,7 @@ mod tests {
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: Some("git@github.com:owner/repo.git".to_string()),
                     destination: Some(destination),
+                    parent_directory: None,
                     branch: None,
                     start_clone: false,
                 })),
@@ -464,11 +480,46 @@ mod tests {
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: None,
                     destination: Some(destination),
+                    parent_directory: None,
                     branch: None,
                     start_clone: false,
                 })),
             }))
         );
+    }
+
+    #[test]
+    fn parses_clone_parent_and_rejects_conflicting_options() {
+        let parent = cwd_path("projects with spaces");
+        let CliOutcome::Launch(Some(action)) =
+            parse(&["gitmun", "--reuse-window", "clone", "--parent", &parent])
+        else {
+            panic!("expected clone action");
+        };
+        assert_eq!(action.path, parent);
+        assert_eq!(action.routing, Some(WindowRouting::ReuseWindow));
+        assert_eq!(
+            action.window_options,
+            Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
+                parent_directory: Some(parent.clone()),
+                ..Default::default()
+            }))
+        );
+        assert_eq!(
+            serde_json::to_value(action.window_options).expect("serialise clone options"),
+            serde_json::json!({
+                "operationMode": "clone",
+                "options": { "parentDirectory": parent }
+            })
+        );
+
+        for args in [
+            vec!["gitmun", "clone", "--parent", "projects", "--to", "dest"],
+            vec!["gitmun", "clone", "url", "dest", "--parent", "projects"],
+            vec!["gitmun", "clone", "--parent", "projects", "--start"],
+        ] {
+            assert!(matches!(parse(&args), CliOutcome::Error(_)), "{args:?}");
+        }
     }
 
     #[test]
@@ -487,6 +538,7 @@ mod tests {
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: Some("https://example.test/repo.git".to_string()),
                     destination: Some(current_dir_path().to_string_lossy().into_owned()),
+                    parent_directory: None,
                     branch: None,
                     start_clone: true,
                 })),
@@ -511,6 +563,7 @@ mod tests {
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: Some("https://example.test/repo.git".to_string()),
                     destination: Some(current_dir_path().to_string_lossy().into_owned()),
+                    parent_directory: None,
                     branch: Some("feature/name".to_string()),
                     start_clone: false,
                 })),

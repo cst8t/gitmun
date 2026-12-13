@@ -335,11 +335,12 @@ export function App() {
 
     const handleShellAction = useCallback((action: ShellStartupAction) => {
         if (action.action === "openRepo") {
-            api.validateRepoPath(action.path).then(() => {
-                setRepoPath(action.path);
-                pushRecentRepo(action.path);
-                showToast(t("toast.opened", {name: repoNameFromPath(action.path)}));
-                appendResultLog("info", t("log.openedRepositoryFromShell", {path: action.path}), "unknown", action.path);
+            api.validateRepoPath(action.path).then((result) => {
+                const repoPath = result.repoPath ?? action.path;
+                setRepoPath(repoPath);
+                pushRecentRepo(repoPath);
+                showToast(t("toast.opened", {name: repoNameFromPath(repoPath)}));
+                appendResultLog("info", t("log.openedRepositoryFromShell", {path: repoPath}), result.backendUsed, repoPath);
             }).catch(async (e: unknown) => {
                 if (isLikelyNotRepoError(e)) {
                     const confirmed = await ask(
@@ -348,11 +349,12 @@ export function App() {
                     );
                     if (confirmed) {
                         const result = await api.initRepo(action.path);
-                        await api.validateRepoPath(action.path);
-                        setRepoPath(action.path);
-                        pushRecentRepo(action.path);
+                        const validated = await api.validateRepoPath(action.path);
+                        const repoPath = validated.repoPath ?? action.path;
+                        setRepoPath(repoPath);
+                        pushRecentRepo(repoPath);
                         showToast(t("toast.repositoryInitialised"), "success");
-                        appendResultLog("success", result.message, result.backendUsed, action.path);
+                        appendResultLog("success", result.message, result.backendUsed, repoPath);
                     }
                 } else {
                     showToast(String(e), "error");
@@ -387,11 +389,12 @@ export function App() {
             });
         } else if (action.action === "initialiseRepo") {
             api.initRepo(action.path).then(async (result) => {
-                await api.validateRepoPath(action.path);
-                setRepoPath(action.path);
-                pushRecentRepo(action.path);
+                const validated = await api.validateRepoPath(action.path);
+                const repoPath = validated.repoPath ?? action.path;
+                setRepoPath(repoPath);
+                pushRecentRepo(repoPath);
                 showToast(t("toast.repositoryInitialised"), "success");
-                appendResultLog("success", result.message, result.backendUsed, action.path);
+                appendResultLog("success", result.message, result.backendUsed, repoPath);
             }).catch(e => {
                 showToast(String(e), "error");
                 appendResultLog("error", String(e), "unknown", action.path);

@@ -7,6 +7,8 @@ import {RECENT_REPOSITORIES_STORAGE_KEY} from "../utils/recentRepositories";
 const mocks = vi.hoisted(() => ({
     sync: vi.fn(),
     validate: vi.fn(async () => {}),
+    startup: vi.fn(async () => null as {action: "openRepo"; path: string} | null),
+    appendResultLog: vi.fn(),
 }));
 
 vi.mock("react-i18next", () => ({useTranslation: () => ({t: (key: string) => key})}));
@@ -24,7 +26,7 @@ vi.mock("../hooks/useUpdateFlow", () => ({
         installUpdate: vi.fn(), closeDialog: vi.fn(), remindLater: vi.fn(), setDontShowAgain: vi.fn(),
     }),
 }));
-vi.mock("../utils/resultLog", () => ({appendResultLog: vi.fn(), setResultLogRepoPath: vi.fn()}));
+vi.mock("../utils/resultLog", () => ({appendResultLog: mocks.appendResultLog, setResultLogRepoPath: vi.fn()}));
 vi.mock("../utils/theme", () => ({applyThemeMode: vi.fn(async () => {})}));
 vi.mock("../utils/uiTextScale", () => ({applyUiTextScale: vi.fn()}));
 vi.mock("./Toast", () => ({Toast: () => null}));
@@ -44,7 +46,7 @@ vi.mock("../api/commands", () => ({
     syncRecentRepositories: mocks.sync,
     validateRepoPath: mocks.validate,
     getRepoDisplayName: vi.fn(async () => null),
-    getStartupAction: vi.fn(async () => null),
+    getStartupAction: mocks.startup,
     getSettings: vi.fn(async () => ({themeMode: "System", uiTextScale: 1, leftPaneWidth: 300, rightPaneWidth: 420})),
     setMainWindowTitle: vi.fn(async () => {}),
 }));
@@ -60,6 +62,8 @@ describe("recent repositories across windows", () => {
         localStorage.clear();
         mocks.sync.mockReset().mockResolvedValue([]);
         mocks.validate.mockClear();
+        mocks.startup.mockReset().mockResolvedValue(null);
+        mocks.appendResultLog.mockClear();
     });
 
     afterEach(() => {
@@ -82,6 +86,16 @@ describe("recent repositories across windows", () => {
         await waitFor(() => expect(screen.getByTestId("recent").textContent).toBe("/other,/old"));
         expect(JSON.parse(localStorage.getItem(RECENT_REPOSITORIES_STORAGE_KEY)!))
             .toEqual(["/other", "/old"]);
+    });
+
+    it("opens and records the resolved repository root for a shell action", async () => {
+        mocks.startup.mockResolvedValueOnce({action: "openRepo", path: "/repo/src"});
+        mocks.validate.mockResolvedValueOnce({repoPath: "/repo", backendUsed: "git-cli"} as never);
+        render(<App/>);
+        await waitFor(() => expect(mocks.appendResultLog).toHaveBeenCalledWith(
+            "info", "log.openedRepositoryFromShell", "git-cli", "/repo",
+        ));
+        expect(JSON.parse(localStorage.getItem(RECENT_REPOSITORIES_STORAGE_KEY)!)).toEqual(["/repo"]);
     });
 
     it("adds and removes paths using the latest stored history", async () => {

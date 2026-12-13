@@ -919,6 +919,7 @@ export type ShellStartupAction = {
 export type CloneStartupOptions = {
     repoUrl?: string;
     destination?: string;
+    parentDirectory?: string;
     branch?: string;
     startClone?: boolean;
 };
