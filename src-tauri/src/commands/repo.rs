@@ -2954,6 +2954,131 @@ pub async fn get_numstat(
 }
 
 #[tauri::command]
+pub async fn stage_shell_paths(repo_path: String, paths: Vec<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || stage_shell_paths_blocking(repo_path, paths))
+        .await
+        .map_err(|_| "shell.stageFailed".to_string())?
+        .map_err(|_| "shell.stageFailed".to_string())
+}
+
+fn stage_shell_paths_blocking(repo_path: String, paths: Vec<String>) -> Result<(), String> {
+    let root = crate::shell::cli::repository_root(std::path::Path::new(&repo_path))?;
+    if paths.is_empty() {
+        return Err("No paths selected".into());
+    }
+    let mut relative_paths = Vec::new();
+    for path in paths {
+        let path = std::path::PathBuf::from(path);
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        let selected = if metadata.file_type().is_symlink() {
+            let parent = path
+                .parent()
+                .ok_or("Invalid path")?
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            parent.join(path.file_name().ok_or("Invalid path")?)
+        } else {
+            path.canonicalize().map_err(|error| error.to_string())?
+        };
+        if crate::shell::cli::repository_root(&selected)? != root {
+            return Err("Paths belong to different repositories".into());
+        }
+        let relative = selected
+            .strip_prefix(&root)
+            .map_err(|error| error.to_string())?;
+        relative_paths.push(if relative.as_os_str().is_empty() {
+            std::path::PathBuf::from(".")
+        } else {
+            relative.to_path_buf()
+        });
+    }
+    let output = crate::configured_git_command()
+        .arg("--literal-pathspecs")
+        .args(["add", "-A", "--"])
+        .args(relative_paths)
+        .current_dir(root)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod shell_stage_tests {
+    use super::stage_shell_paths_blocking;
+
+    #[test]
+    fn stages_literal_selections_and_rejects_other_repositories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let other = temp.path().join("other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let git = |directory: &std::path::Path, args: &[&str]| {
+            let output = crate::configured_git_command()
+                .current_dir(directory)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        };
+        git(&root, &["init"]);
+        git(&other, &["init"]);
+        std::fs::write(root.join("deleted"), "old").unwrap();
+        git(&root, &["add", "deleted"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "initial",
+            ],
+        );
+        std::fs::remove_file(root.join("deleted")).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored\n").unwrap();
+        std::fs::write(root.join("ignored"), "ignored").unwrap();
+        std::fs::write(root.join("[literal]"), "content").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("outside", root.join("link")).unwrap();
+        let root_text = root.to_str().unwrap().to_string();
+        assert!(
+            stage_shell_paths_blocking(
+                root_text.clone(),
+                vec![root_text.clone(), other.to_str().unwrap().into()]
+            )
+            .is_err()
+        );
+        assert!(
+            git(&root, &["diff", "--cached", "--name-only"])
+                .stdout
+                .is_empty()
+        );
+        stage_shell_paths_blocking(root_text.clone(), vec![root_text]).unwrap();
+        let output = git(&root, &["diff", "--cached", "--name-only"]);
+        let names = String::from_utf8(output.stdout).unwrap();
+        assert!(names.contains("[literal]"));
+        assert!(names.contains("deleted"));
+        assert!(!names.contains("ignored"));
+        #[cfg(unix)]
+        assert!(names.contains("link"));
+    }
+}
+
+#[tauri::command]
 pub async fn stage_files(
     request: StageFilesRequest,
     app: tauri::AppHandle,

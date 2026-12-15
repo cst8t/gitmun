@@ -43,7 +43,7 @@ function destinationForRepo(base: string, repoUrl: string): string {
   if (!name) return base;
   if (!base) return name;
   const sep = base.includes("\\") ? "\\" : "/";
-  return base + sep + name;
+  return base + (base.endsWith("/") || base.endsWith("\\") ? "" : sep) + name;
 }
 
 export function CloneWindow() {
@@ -269,19 +269,22 @@ export function CloneWindow() {
   const applyCloneOptions = useCallback((options: CloneStartupOptions, fallbackDestination: string) => {
     setOperationMode("clone");
     const nextRepoUrl = options.repoUrl ?? "";
+    const baseDirectory = options.parentDirectory ?? fallbackDestination;
     const nextDestination = options.destination
-      ?? (nextRepoUrl ? destinationForRepo(fallbackDestination, nextRepoUrl) : fallbackDestination);
+      ?? (nextRepoUrl ? destinationForRepo(baseDirectory, nextRepoUrl) : baseDirectory);
 
-    if (options.repoUrl != null) {
-      setRepoUrl(options.repoUrl);
+    if (options.repoUrl != null || options.parentDirectory != null) {
+      setRepoUrl(nextRepoUrl);
     }
     if (nextDestination) {
-      baseDirRef.current = options.destination ?? fallbackDestination;
+      baseDirRef.current = options.destination ?? baseDirectory;
       setDestination(nextDestination);
       isAutoRef.current = options.destination == null;
     }
     if (options.branch != null) {
       setBranch(options.branch);
+    } else if (options.parentDirectory != null) {
+      setBranch("");
     }
 
     if (options.startClone) {

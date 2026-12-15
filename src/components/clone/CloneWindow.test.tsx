@@ -93,6 +93,51 @@ describe("CloneWindow Local Copy startup", () => {
     });
   });
 
+  it("uses the requested parent for a suggested destination and permits manual edits", async () => {
+    mocks.takePending.mockResolvedValueOnce({
+      operationMode: "clone",
+      options: {parentDirectory: "/projects with spaces"},
+    });
+    render(<CloneWindow />);
+
+    const destination = await screen.findByDisplayValue("/projects with spaces");
+    const url = screen.getByPlaceholderText("https://example.com/user/repo.git or git@example.com:user/repo.git");
+    fireEvent.change(url, {target: {value: "https://example.test/team/example.git"}});
+    await waitFor(() => expect(destination).toHaveValue("/projects with spaces/example"));
+    fireEvent.change(destination, {target: {value: "/another/location"}});
+    fireEvent.change(url, {target: {value: "https://example.test/team/other.git"}});
+    expect(destination).toHaveValue("/another/location");
+    expect(mocks.invoke).not.toHaveBeenCalledWith("clone_repo", expect.anything());
+  });
+
+  it("replaces an existing clone window's parent and clears the previous URL", async () => {
+    render(<CloneWindow />);
+    await screen.findByDisplayValue("/default");
+    await waitFor(() => expect(mocks.listeners.get("clone-window-options-updated")?.length).toBe(1));
+    const url = screen.getByPlaceholderText("https://example.com/user/repo.git or git@example.com:user/repo.git");
+    fireEvent.change(url, {target: {value: "https://example.test/old.git"}});
+    mocks.takePending.mockResolvedValueOnce({
+      operationMode: "clone",
+      options: {parentDirectory: "/new/parent"},
+    });
+    await act(async () => { emitWindowOptionsUpdate(); });
+    expect(url).toHaveValue("");
+    expect(screen.getByDisplayValue("/new/parent")).toBeInTheDocument();
+    fireEvent.change(url, {target: {value: "https://example.test/new.git"}});
+    expect(await screen.findByDisplayValue("/new/parent/new")).toBeInTheDocument();
+    expect(mocks.invoke).not.toHaveBeenCalledWith("clone_repo", expect.anything());
+  });
+
+  it("derives a destination from a supplied URL at a filesystem root", async () => {
+    mocks.takePending.mockResolvedValueOnce({
+      operationMode: "clone",
+      options: {parentDirectory: "/", repoUrl: "https://example.test/example.git"},
+    });
+    render(<CloneWindow />);
+    expect(await screen.findByDisplayValue("/example")).toBeInTheDocument();
+    expect(mocks.invoke).not.toHaveBeenCalledWith("clone_repo", expect.anything());
+  });
+
   it("applies pending Local Copy options without starting", async () => {
     mocks.takePending.mockResolvedValue({
       operationMode: "copy",

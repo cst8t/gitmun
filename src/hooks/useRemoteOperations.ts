@@ -109,16 +109,18 @@ export function useRemoteOperations({
   } | null>(null);
 
   const fetchRemote = useCallback(async () => {
-    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
+    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return false;
     setRemoteOp("fetch");
     try {
       const result = await api.fetchRemote(repoPath);
       showToast(t("toast.fetchComplete"));
       appendResultLog("success", t("toast.fetchComplete"), result.backendUsed);
       await refreshAll();
+      return true;
     } catch (error) {
       showToast(String(error), "error");
       appendResultLog("error", t("log.fetchFailed", {message: String(error)}), "unknown");
+      return false;
     } finally {
       onFetchAttemptComplete(repoPath);
       setRemoteOp(null);
@@ -283,7 +285,7 @@ export function useRemoteOperations({
     }
   }, [tGitAdvice, forceWithLeaseAfterRebase, isMutationBlocked, handlePushFailure, onForcePushComplete, pushChanges, refreshAll, remoteOp, repoPath, showToast, t]);
 
-  const push = useCallback(async (mode?: "force-with-lease") => {
+  const push = useCallback(async (mode?: "force-with-lease" | "normal") => {
     if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
     if (remoteActionKind === "publish") {
       setPushRejectionAnalysis(null);
@@ -300,7 +302,7 @@ export function useRemoteOperations({
       return;
     }
     await runPushRequest(
-      buildPushRequestForCurrentBranch(repoPath, currentBranchInfo, mode === "force-with-lease" || forceWithLeaseAfterRebase, pushFollowTags),
+      buildPushRequestForCurrentBranch(repoPath, currentBranchInfo, mode === "force-with-lease" || (mode !== "normal" && forceWithLeaseAfterRebase), pushFollowTags),
       t("toast.pushComplete"),
       t("toast.pushFailed"),
     );

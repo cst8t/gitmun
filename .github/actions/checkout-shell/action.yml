@@ -1,0 +1,32 @@
+name: Check out Gitmun Shell
+description: Fetch the companion revision pinned by this Gitmun checkout.
+inputs:
+  token:
+    description: Read-only access to cst8t/gitmun-shell
+    required: false
+outputs:
+  revision:
+    description: Full commit ID, empty for Gitmun versions without shell integration
+    value: ${{ steps.pin.outputs.revision }}
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: pwsh
+      run: |
+        $pin = 'packaging/gitmun-shell.rev'
+        if (Test-Path $pin) {
+          $revision = (Get-Content $pin -Raw).Trim()
+          if ($revision -notmatch '^[0-9a-f]{40}$') { throw "Invalid Gitmun Shell revision" }
+          "revision=$revision" >> $env:GITHUB_OUTPUT
+        } else {
+          Write-Host "::notice::No Gitmun Shell revision pinned. Building without Explorer integration."
+        }
+    - uses: actions/checkout@v6
+      if: steps.pin.outputs.revision != ''
+      with:
+        repository: cst8t/gitmun-shell
+        ref: ${{ steps.pin.outputs.revision }}
+        token: ${{ inputs.token }}
+        persist-credentials: false
+        path: gitmun-shell

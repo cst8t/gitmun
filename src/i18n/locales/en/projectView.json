@@ -1,4 +1,14 @@
 {
+  "shellActions": {
+    "updateTitle": "Update",
+    "pushTitle": "Push",
+    "updateMessage": "Fetch and pull changes for {{branch}} in {{repo}}?",
+    "pushMessage": "Push {{branch}} in {{repo}} to {{upstream}}?",
+    "detached": "detached HEAD",
+    "noUpstream": "an upstream to be selected",
+    "addComplete": "Selected changes staged",
+    "addFailed": "Could not stage the selected changes"
+  },
   "branchRemote": {
     "pushed": "Pushed \"{{branch}}\"",
     "published": "Published \"{{branch}}\"",

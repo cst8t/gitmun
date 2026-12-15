@@ -906,12 +906,13 @@ export type RemoteInfo = {
     url: string;
 };
 
-export type ContextAction = "openRepo" | "cloneRepo" | "localCopyRepo" | "initialiseRepo";
+export type ContextAction = "openRepo" | "cloneRepo" | "localCopyRepo" | "initialiseRepo" | "update" | "commit" | "push" | "add" | "log";
 export type WindowRouting = "newWindow" | "reuseWindow";
 
 export type ShellStartupAction = {
     action: ContextAction;
     path: string;
+    paths?: string[];
     routing?: WindowRouting;
     windowOptions?: CloneWindowStartupOptions;
 };
@@ -919,6 +920,7 @@ export type ShellStartupAction = {
 export type CloneStartupOptions = {
     repoUrl?: string;
     destination?: string;
+    parentDirectory?: string;
     branch?: string;
     startClone?: boolean;
 };
