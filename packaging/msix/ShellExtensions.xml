@@ -11,6 +11,9 @@
   </com:Extension>
   <desktop4:Extension Category="windows.fileExplorerContextMenus">
     <desktop4:FileExplorerContextMenus>
+      <desktop5:ItemType Type="*">
+        <desktop5:Verb Id="GitmunFile" Clsid="47055FE4-2703-4523-ACB6-E12425571B22" />
+      </desktop5:ItemType>
       <desktop5:ItemType Type="Directory">
         <desktop5:Verb Id="GitmunDirectory" Clsid="47055FE4-2703-4523-ACB6-E12425571B22" />
       </desktop5:ItemType>

@@ -79,6 +79,8 @@ export function App() {
     } = useUpdateFlow();
 
     const [repoPath, setRepoPath] = useState<string | null>(null);
+    const [shellReady, setShellReady] = useState(false);
+    const [shellActions, setShellActions] = useState<ShellStartupAction[]>([]);
     const [repoDisplayName, setRepoDisplayName] = useState<{repoPath: string; name: string | null} | null>(null);
     const [ready, setReady] = useState(false);
     const [recentRepos, setRecentRepos] = useState<string[]>(() => loadRecentRepositories(localStorage));
@@ -334,7 +336,9 @@ export function App() {
     }, [pushRecentRepo, showToast, t]);
 
     const handleShellAction = useCallback((action: ShellStartupAction) => {
-        if (action.action === "openRepo") {
+        if (["update", "commit", "push", "add", "log"].includes(action.action)) {
+            setShellActions(current => [...current, action]);
+        } else if (action.action === "openRepo") {
             api.validateRepoPath(action.path).then((result) => {
                 const repoPath = result.repoPath ?? action.path;
                 setRepoPath(repoPath);
@@ -401,6 +405,31 @@ export function App() {
             });
         }
     }, [pushRecentRepo, showToast, t]);
+
+    useEffect(() => {
+        const action = shellActions[0];
+        if (action && repoPath !== action.path) {
+            setRepoPath(action.path);
+            pushRecentRepo(action.path);
+        }
+    }, [shellActions, repoPath, pushRecentRepo]);
+
+    useEffect(() => {
+        let unlisten: (() => void) | undefined;
+        let cancelled = false;
+        listen<ShellStartupAction>("instance-shell-action", event => {
+            setShellActions(current => [...current, event.payload]);
+        }).then(fn => {
+            if (cancelled) return fn();
+            unlisten = fn;
+            setShellReady(true);
+        });
+        return () => { cancelled = true; unlisten?.(); };
+    }, []);
+
+    useEffect(() => {
+        if (shellReady) void invoke("register_shell_target", {repoPath});
+    }, [shellReady, repoPath]);
 
     useEffect(() => {
         api.getStartupAction().then((action) => {
@@ -767,6 +796,8 @@ export function App() {
             <ProjectView
                 key={repoPath ?? "__no_repo__"}
                 repoPath={repoPath}
+                shellAction={shellActions[0]?.path === repoPath ? shellActions[0] : undefined}
+                onShellActionComplete={() => setShellActions(current => current.slice(1))}
                 repoDisplayName={activeRepoDisplayName}
                 settingsRevision={settingsRevision}
                 lastFetchAttemptAt={repoPath ? lastFetchAttemptAtByRepo.get(repoPath) ?? null : null}

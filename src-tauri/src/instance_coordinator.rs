@@ -32,6 +32,10 @@ pub struct InstanceInfo {
     pub last_focused: u64,
     pub started_at: u64,
     pub sub_windows: Vec<String>,
+    #[serde(default)]
+    shell_ready: bool,
+    #[serde(default)]
+    repository: Option<std::path::PathBuf>,
 }
 
 impl InstanceInfo {
@@ -52,6 +56,9 @@ struct InstanceRegistry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum CoordinatorCommand {
+    ShellAction {
+        action: crate::shell::cli::ShellStartupAction,
+    },
     OpenRepo {
         path: String,
     },
@@ -227,6 +234,8 @@ fn register_self(handle: &CoordinatorHandle) -> Result<(), String> {
                 last_seen: now,
                 last_focused: if is_new { now } else { last_focused },
                 started_at,
+                shell_ready: previous.is_some_and(|info| info.shell_ready),
+                repository: previous.and_then(|info| info.repository.clone()),
                 sub_windows,
             },
         );
@@ -260,19 +269,55 @@ fn accept_loop(listener: TcpListener, app_handle: tauri::AppHandle) {
 }
 
 fn handle_connection(mut stream: TcpStream, app: tauri::AppHandle) {
-    let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    drop(stream.set_read_timeout(Some(Duration::from_secs(2))));
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let (header_end, content_length) = loop {
+        let count = match stream.read(&mut buffer) {
+            Ok(count) if count > 0 => count,
+            _ => return,
+        };
+        raw.extend_from_slice(&buffer[..count]);
+        if raw.len() > 1024 * 1024 {
+            respond(&mut stream, 413, "Request too large");
+            return;
+        }
+        if let Some(end) = raw.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&raw[..end]);
+            if !headers
+                .lines()
+                .next()
+                .is_some_and(|line| line.starts_with("POST / HTTP/1."))
+                || headers
+                    .lines()
+                    .any(|line| line.to_ascii_lowercase().starts_with("origin:"))
+            {
+                respond(&mut stream, 403, "Forbidden");
+                return;
+            }
+            let length = headers.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            });
+            let Some(length) = length.filter(|length| *length <= 1024 * 1024) else {
+                respond(&mut stream, 400, "Invalid content length");
+                return;
+            };
+            break (end + 4, length);
+        }
     };
+    while raw.len() < header_end + content_length {
+        let count = match stream.read(&mut buffer) {
+            Ok(count) if count > 0 => count,
+            _ => return,
+        };
+        raw.extend_from_slice(&buffer[..count]);
+    }
+    let body = &raw[header_end..header_end + content_length];
 
-    let raw = String::from_utf8_lossy(&buf[..n]);
-    let body = raw
-        .find("\r\n\r\n")
-        .map(|idx| raw[idx + 4..].trim().to_string())
-        .unwrap_or_default();
-
-    let cmd: CoordinatorCommand = match serde_json::from_str(&body) {
+    let cmd: CoordinatorCommand = match serde_json::from_slice(body) {
         Ok(c) => c,
         Err(e) => {
             respond(&mut stream, 400, &format!("Bad JSON: {e}"));
@@ -286,6 +331,44 @@ fn handle_connection(mut stream: TcpStream, app: tauri::AppHandle) {
 
 fn process_command(cmd: CoordinatorCommand, app: &tauri::AppHandle) -> (bool, String) {
     match cmd {
+        CoordinatorCommand::ShellAction { action } => {
+            use crate::shell::ContextAction;
+            let valid_action = matches!(
+                action.action,
+                ContextAction::Update
+                    | ContextAction::Commit
+                    | ContextAction::Push
+                    | ContextAction::Add
+                    | ContextAction::Log
+            );
+            let root = std::path::Path::new(&action.path);
+            let valid_root = root.is_absolute()
+                && crate::shell::cli::repository_root(root).is_ok_and(|resolved| resolved == root);
+            let valid_paths = match (&action.action, &action.paths) {
+                (ContextAction::Add, Some(paths)) if !paths.is_empty() => {
+                    // Staging checks every worktree again before writing the index.
+                    paths
+                        .iter()
+                        .all(|path| std::path::Path::new(path).is_absolute())
+                }
+                (ContextAction::Add, _) => false,
+                (_, None) => true,
+                _ => false,
+            };
+            if !valid_action || !valid_root || !valid_paths {
+                return (false, "invalid shell action".into());
+            }
+            let Some(window) = app.get_webview_window("main") else {
+                return (false, "window not found".into());
+            };
+            if app.emit("instance-shell-action", action).is_err() {
+                return (false, "shell action failed".into());
+            }
+            drop(window.show());
+            drop(window.unminimize());
+            drop(window.set_focus());
+            (true, "ok".into())
+        }
         CoordinatorCommand::OpenRepo { path } => {
             drop(app.emit("instance-open-repo", path.clone()));
             (true, path)
@@ -417,7 +500,19 @@ pub fn find_sub_window_owner(label: &str) -> Option<InstanceInfo> {
     None
 }
 
-pub fn find_recent_instance() -> Option<InstanceInfo> {
+#[tauri::command]
+pub fn register_shell_target(repo_path: Option<String>) {
+    let repository = repo_path.and_then(|path| std::fs::canonicalize(path).ok());
+    mutate_registry(|reg| {
+        let own_id = with_handle(|h| Ok(h.instance_id.clone())).unwrap_or_default();
+        if let Some(info) = reg.instances.get_mut(&own_id) {
+            info.shell_ready = true;
+            info.repository = repository;
+        }
+    });
+}
+
+pub fn find_recent_instance(repository: Option<&std::path::Path>) -> Option<InstanceInfo> {
     let path = with_handle(|h| Ok(h.registry_path.clone())).ok()?;
     let own_id = with_handle(|h| Ok(h.instance_id.clone())).ok()?;
     let reg = read_registry(&path);
@@ -426,7 +521,13 @@ pub fn find_recent_instance() -> Option<InstanceInfo> {
     reg.instances
         .values()
         .filter(|info| info.instance_id != own_id && info.last_seen_at() >= cutoff)
-        .max_by_key(|info| info.last_focused)
+        .filter(|info| repository.is_none() || info.shell_ready)
+        .max_by_key(|info| {
+            (
+                repository.is_some() && info.repository.as_deref() == repository,
+                info.last_focused,
+            )
+        })
         .cloned()
 }
 

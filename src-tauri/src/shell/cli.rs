@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 pub struct ShellStartupAction {
     pub action: ContextAction,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routing: Option<WindowRouting>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,6 +90,22 @@ struct Cli {
 enum Command {
     Open {
         #[arg(value_name = "PATH")]
+        path: PathBuf,
+    },
+    Update {
+        path: PathBuf,
+    },
+    Commit {
+        path: PathBuf,
+    },
+    Push {
+        path: PathBuf,
+    },
+    Add {
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<PathBuf>,
+    },
+    Log {
         path: PathBuf,
     },
     Clone {
@@ -186,6 +204,29 @@ pub fn parse_cli(args: impl IntoIterator<Item = OsString>) -> CliOutcome {
 
     let routing = routing_for(&cli);
     match cli.command {
+        Some(Command::Update { path }) => repository_action(ContextAction::Update, path, routing),
+        Some(Command::Commit { path }) => repository_action(ContextAction::Commit, path, routing),
+        Some(Command::Push { path }) => repository_action(ContextAction::Push, path, routing),
+        Some(Command::Log { path }) => repository_action(ContextAction::Log, path, routing),
+        Some(Command::Add { paths }) => {
+            let mut action = match repository_action(ContextAction::Add, paths[0].clone(), routing)
+            {
+                CliOutcome::Launch(Some(action)) => action,
+                outcome => return outcome,
+            };
+            for path in &paths[1..] {
+                if path.to_str().is_none() {
+                    return cli_error("Path is not valid UTF-8");
+                }
+                match repository_root(path) {
+                    Ok(root) if root == PathBuf::from(&action.path) => {}
+                    Ok(_) => return cli_error("Paths belong to different repositories"),
+                    Err(error) => return cli_error(&error),
+                }
+            }
+            action.paths = Some(paths.iter().map(|path| normalise_cli_path(path)).collect());
+            CliOutcome::Launch(Some(action))
+        }
         Some(Command::Open { path }) => launch_action(ContextAction::OpenRepo, path, routing),
         Some(Command::Clone {
             repo,
@@ -255,6 +296,59 @@ fn completion_script(shell: CompletionShell) -> CliOutcome {
     CliOutcome::Print(String::from_utf8_lossy(&output).into_owned())
 }
 
+pub fn repository_root(path: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
+    let path = absolute.as_path();
+    if path.file_name().is_some_and(|name| name == ".git") {
+        return Err("Git metadata is not a working tree".into());
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    let directory = if metadata.is_dir() {
+        path
+    } else {
+        path.parent().ok_or("Invalid path")?
+    };
+    let directory = directory
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    if directory
+        .components()
+        .any(|component| component.as_os_str() == ".git")
+    {
+        return Err("Git metadata is not a working tree".into());
+    }
+    let output = crate::configured_git_command()
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(&directory)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err("Not a Git working tree".into());
+    }
+    let root = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+    PathBuf::from(root.trim_end_matches(['\r', '\n']))
+        .canonicalize()
+        .map_err(|error| error.to_string())
+}
+
+fn repository_action(
+    action: ContextAction,
+    path: PathBuf,
+    routing: Option<WindowRouting>,
+) -> CliOutcome {
+    if path.to_str().is_none() {
+        return cli_error("Path is not valid UTF-8");
+    }
+    if action != ContextAction::Add && !path.is_dir() {
+        return cli_error("Expected a working directory");
+    }
+    match repository_root(&path) {
+        Ok(root) if root.to_str().is_some() => launch_action(action, root, routing),
+        Ok(_) => cli_error("Repository path is not valid UTF-8"),
+        Err(error) => cli_error(&error),
+    }
+}
+
 fn launch_action(
     action: ContextAction,
     path: PathBuf,
@@ -263,6 +357,7 @@ fn launch_action(
     CliOutcome::Launch(Some(ShellStartupAction {
         action,
         path: normalise_cli_path(&path),
+        paths: None,
         routing,
         window_options: None,
     }))
@@ -298,6 +393,7 @@ fn clone_action(
     CliOutcome::Launch(Some(ShellStartupAction {
         action: ContextAction::CloneRepo,
         path,
+        paths: None,
         routing,
         window_options: Some(CloneWindowStartupOptions::Clone(options)),
     }))
@@ -346,6 +442,7 @@ fn copy_action(
     CliOutcome::Launch(Some(ShellStartupAction {
         action: ContextAction::LocalCopyRepo,
         path,
+        paths: None,
         routing,
         window_options: Some(CloneWindowStartupOptions::Copy(options)),
     }))
@@ -390,6 +487,53 @@ mod tests {
     }
 
     #[test]
+    fn repository_commands_resolve_root_and_keep_selected_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(
+            crate::configured_git_command()
+                .arg("init")
+                .arg(directory.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let file = directory.path().join("file [1].txt");
+        std::fs::write(&file, "content").unwrap();
+        let file_name = file.to_str().unwrap();
+        let CliOutcome::Launch(Some(action)) = parse(&["gitmun", "add", file_name]) else {
+            panic!("expected add action")
+        };
+        assert_eq!(action.action, ContextAction::Add);
+        assert_eq!(
+            PathBuf::from(action.path),
+            directory.path().canonicalize().unwrap()
+        );
+        assert_eq!(action.paths.unwrap(), vec![file_name.to_string()]);
+        for (command, expected) in [
+            ("update", ContextAction::Update),
+            ("commit", ContextAction::Commit),
+            ("push", ContextAction::Push),
+            ("log", ContextAction::Log),
+        ] {
+            let CliOutcome::Launch(Some(action)) = parse(&[
+                "gitmun",
+                "--reuse-window",
+                command,
+                directory.path().to_str().unwrap(),
+            ]) else {
+                panic!("expected repository action");
+            };
+            assert_eq!(action.action, expected);
+            assert_eq!(action.routing, Some(WindowRouting::ReuseWindow));
+            assert!(matches!(
+                parse(&["gitmun", command, file_name]),
+                CliOutcome::Error(_)
+            ));
+        }
+    }
+
+    #[test]
     fn parses_bare_launch() {
         assert_eq!(parse(&["gitmun"]), CliOutcome::Launch(None));
     }
@@ -401,6 +545,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::OpenRepo,
                 path: cwd_path("."),
+                paths: None,
                 routing: None,
                 window_options: None,
             }))
@@ -416,6 +561,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::OpenRepo,
                 path,
+                paths: None,
                 routing: None,
                 window_options: None,
             }))
@@ -429,6 +575,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::CloneRepo,
                 path: current_dir_path().to_string_lossy().into_owned(),
+                paths: None,
                 routing: None,
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: None,
@@ -455,6 +602,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::CloneRepo,
                 path: destination.clone(),
+                paths: None,
                 routing: None,
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: Some("git@github.com:owner/repo.git".to_string()),
@@ -476,6 +624,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::CloneRepo,
                 path: destination.clone(),
+                paths: None,
                 routing: None,
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: None,
@@ -534,6 +683,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::CloneRepo,
                 path: current_dir_path().to_string_lossy().into_owned(),
+                paths: None,
                 routing: None,
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: Some("https://example.test/repo.git".to_string()),
@@ -559,6 +709,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::CloneRepo,
                 path: current_dir_path().to_string_lossy().into_owned(),
+                paths: None,
                 routing: None,
                 window_options: Some(CloneWindowStartupOptions::Clone(CloneStartupOptions {
                     repo_url: Some("https://example.test/repo.git".to_string()),
@@ -589,6 +740,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::LocalCopyRepo,
                 path: destination.clone(),
+                paths: None,
                 routing: None,
                 window_options: Some(CloneWindowStartupOptions::Copy(LocalCopyStartupOptions {
                     source: Some("https://example.test/repo.git".to_string()),
@@ -609,6 +761,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::InitialiseRepo,
                 path: current_dir_path().to_string_lossy().into_owned(),
+                paths: None,
                 routing: None,
                 window_options: None,
             }))
@@ -622,6 +775,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::OpenRepo,
                 path: cwd_path("."),
+                paths: None,
                 routing: Some(WindowRouting::ReuseWindow),
                 window_options: None,
             }))
@@ -635,6 +789,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::LocalCopyRepo,
                 path: current_dir_path().to_string_lossy().into_owned(),
+                paths: None,
                 routing: None,
                 window_options: Some(CloneWindowStartupOptions::Copy(LocalCopyStartupOptions {
                     source: None,
@@ -664,6 +819,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::LocalCopyRepo,
                 path: destination.clone(),
+                paths: None,
                 routing: None,
                 window_options: Some(CloneWindowStartupOptions::Copy(LocalCopyStartupOptions {
                     source: Some("https://example.test/repo.git".to_string()),
@@ -694,6 +850,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::LocalCopyRepo,
                 path: destination.clone(),
+                paths: None,
                 routing: None,
                 window_options: Some(CloneWindowStartupOptions::Copy(LocalCopyStartupOptions {
                     source: Some(cwd_path(".")),
@@ -726,6 +883,7 @@ mod tests {
             CliOutcome::Launch(Some(ShellStartupAction {
                 action: ContextAction::LocalCopyRepo,
                 path: destination.clone(),
+                paths: None,
                 routing: Some(WindowRouting::ReuseWindow),
                 window_options: Some(CloneWindowStartupOptions::Copy(LocalCopyStartupOptions {
                     source: Some("https://example.test/repo.git".to_string()),

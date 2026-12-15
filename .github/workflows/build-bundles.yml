@@ -437,11 +437,16 @@ jobs:
           npm run tauri build -- --no-bundle
           --config "{\"version\":\"${{ env.BUNDLE_VERSION }}\",\"bundle\":{\"active\":true}}"
 
+      - name: Build Explorer extension
+        if: steps.shell.outputs.revision != ''
+        working-directory: gitmun-shell
+        run: cargo build --release --locked -p gitmun-explorer
+
       - name: Prepare Explorer installer options
         if: steps.shell.outputs.revision != ''
         shell: pwsh
         run: |
-          python gitmun-shell/windows/prepare.py src-tauri/target/shell
+          python gitmun-shell/windows/prepare.py src-tauri/target/shell --dll gitmun-shell/target/release/gitmun_explorer.dll
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "SHELL_CONFIG=--config src-tauri/target/shell/shell.json" >> $env:GITHUB_ENV
 

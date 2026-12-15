@@ -142,11 +142,14 @@ fn forward_reuse_window_action(action: &ShellStartupAction) -> bool {
         return false;
     }
 
-    let Some(target) = instance_coordinator::find_recent_instance() else {
-        return false;
-    };
-
     let command = match action.action {
+        ContextAction::Update
+        | ContextAction::Commit
+        | ContextAction::Push
+        | ContextAction::Add
+        | ContextAction::Log => instance_coordinator::CoordinatorCommand::ShellAction {
+            action: action.clone(),
+        },
         ContextAction::OpenRepo => instance_coordinator::CoordinatorCommand::OpenRepo {
             path: action.path.clone(),
         },
@@ -166,6 +169,14 @@ fn forward_reuse_window_action(action: &ShellStartupAction) -> bool {
         },
     };
 
+    let repository = matches!(
+        &command,
+        instance_coordinator::CoordinatorCommand::ShellAction { .. }
+    )
+    .then(|| std::path::Path::new(&action.path));
+    let Some(target) = instance_coordinator::find_recent_instance(repository) else {
+        return false;
+    };
     instance_coordinator::send_command(target.port, &command).is_ok()
 }
 
@@ -1708,6 +1719,7 @@ pub fn run() {
             commands::repo::get_repo_status,
             commands::repo::get_numstat,
             commands::repo::stage_files,
+            commands::repo::stage_shell_paths,
             commands::repo::commit_changes,
             commands::repo::get_commit_message_recovery,
             commands::repo::get_diff,
@@ -1767,6 +1779,7 @@ pub fn run() {
             window_manager::show_window,
             window_manager::get_system_theme_hint,
             get_startup_action,
+            instance_coordinator::register_shell_target,
             open_clone_window,
             open_repo_in_new_window,
             take_pending_clone_window_options,
