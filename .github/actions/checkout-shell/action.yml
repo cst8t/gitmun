@@ -1,9 +1,5 @@
 name: Check out Gitmun Shell
 description: Fetch the companion revision pinned by this Gitmun checkout.
-inputs:
-  token:
-    description: Read-only access to cst8t/gitmun-shell
-    required: false
 outputs:
   revision:
     description: Full commit ID, empty for Gitmun versions without shell integration
@@ -27,6 +23,5 @@ runs:
       with:
         repository: cst8t/gitmun-shell
         ref: ${{ steps.pin.outputs.revision }}
-        token: ${{ inputs.token }}
         persist-credentials: false
         path: gitmun-shell

@@ -377,8 +377,6 @@ jobs:
       - name: Check out Gitmun Shell
         id: shell
         uses: ./.github/actions/checkout-shell
-        with:
-          token: ${{ secrets.GITMUN_SHELL_READ_TOKEN }}
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -759,8 +757,6 @@ jobs:
       - name: Check out Gitmun Shell
         id: shell
         uses: ./.github/actions/checkout-shell
-        with:
-          token: ${{ secrets.GITMUN_SHELL_READ_TOKEN }}
 
       - name: Setup Node
         uses: actions/setup-node@v6
