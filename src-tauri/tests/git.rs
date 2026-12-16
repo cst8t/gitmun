@@ -670,6 +670,7 @@ fn init_remote_with_clone() -> (TempDir, TempDir) {
     git(local.path(), &["config", "user.email", "test@gitmun.test"]);
     git(local.path(), &["config", "user.name", "Gitmun Test"]);
     git(local.path(), &["config", "commit.gpgsign", "false"]);
+    git(local.path(), &["config", "core.autocrlf", "false"]);
     git(
         local.path(),
         &["remote", "add", "origin", remote.path().to_str().unwrap()],
