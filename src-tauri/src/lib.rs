@@ -1713,6 +1713,8 @@ pub fn run() {
             commands::repo::export_commit_patch_file,
             commands::repo::get_repo_diff_tool,
             commands::repo::analyze_pull,
+            commands::repo::inspect_quick_pull,
+            commands::repo::decide_quick_pull,
             commands::repo::pull_changes,
             commands::repo::pull_branch,
             commands::repo::pull_with_strategy,

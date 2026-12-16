@@ -1,4 +1,35 @@
 {
+  "quickPull": {
+    "errors": {
+      "PENDING": "A previous Quick Pull needs attention before another can start.",
+      "CHANGED": "The branch or upstream changed. Start the pull again.",
+      "STASH_FAILED": "Gitmun could not stash your changes. The pull was not started."
+    },
+    "title": "Pull with local changes?",
+    "intro": "You have uncommitted changes in your working directory.",
+    "description": "Quick Pull will temporarily stash your changes, pull the latest commits and restore your changes afterwards. If conflicts occur, your stash will be kept for recovery.",
+    "cancel": "Cancel",
+    "normal": "Pull Normally",
+    "confirm": "Quick Pull",
+    "recoveryTitle": "Restore your local changes?",
+    "recoveryDescription": "Your previous Quick Pull saved local changes for this branch. You can restore them now or keep them in your stash.",
+    "interrupted": "Restoring local changes was interrupted or could not be completed. Some changes may already have been applied. Inspect your working tree and stash before restoring them manually.",
+    "keepStashed": "Keep Stashed",
+    "restore": "Restore Changes",
+    "restoreResults": {
+      "restored": "Local changes restored.",
+      "kept": "Local changes kept in the stash.",
+      "restore_failed": "Some local changes could not be restored. Inspect the working tree before applying the retained stash.",
+      "restored_retained": "Local changes were restored, but the temporary stash could not be deleted.",
+      "retained": "Local changes remain in the Quick Pull stash."
+    },
+    "conflicts": "Resolve the pull conflicts in the Changes tab.",
+    "pullFailed": "The pull failed. Check the operation log for details.",
+    "fetching": "Fetching updates",
+    "stashing": "Stashing local changes",
+    "pulling": "Pulling changes",
+    "restoring": "Restoring local changes"
+  },
   "shellActions": {
     "updateTitle": "Update",
     "pushTitle": "Push",

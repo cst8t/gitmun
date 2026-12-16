@@ -143,6 +143,7 @@ type CentrePanelProps = {
   onOpenMergeTool: (path: string) => void;
   stagingOperation: StagingOperation | null;
   operationLock: LongRunningOperation | null;
+  interactionLocked?: boolean;
   hookProgress?: GitHookProgressState | null;
   hookRejection?: (GitHookFailure & {operation: GitHookProgressState["operation"]}) | null;
   onHookRejectionClose?: () => void;
@@ -325,6 +326,7 @@ export function CentrePanel(props: CentrePanelProps) {
 
   return (
     <div className="centre">
+      <div style={{display: "contents"}} inert={props.interactionLocked}>
       {props.mergeInProgress && (
         <MergeBanner
           currentBranch={props.currentBranch}
@@ -531,6 +533,7 @@ export function CentrePanel(props: CentrePanelProps) {
           onExportCommitPatch={props.onExportCommitPatch}
         />
       </React.Activity>
+      </div>
       {props.hookRejection && <HookFailureDialog failure={props.hookRejection} onClose={props.onHookRejectionClose ?? (() => {})} onBypass={props.onHookRejectionBypass ?? (() => {})} />}
       {popupOperationContent && (
         <>

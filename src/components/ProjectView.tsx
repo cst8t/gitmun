@@ -21,6 +21,7 @@ import { DiffPanel } from "./diff/DiffPanel";
 import { IdentityPanel } from "./identity/IdentityPanel";
 import { ConfirmRevertDialog } from "./centre/ConfirmRevertDialog";
 import { DivergentPullDialog } from "./centre/DivergentPullDialog";
+import { QuickPullDialog, QuickPullRecoveryDialog } from "./centre/QuickPullDialog";
 import { PushRejectedDialog } from "./centre/PushRejectedDialog";
 import { NoDiffToolWarning } from "./NoDiffToolWarning";
 import { MergeDialog, type MergeStrategy } from "./sidebar/MergeDialog";
@@ -70,6 +71,7 @@ import type {
   LongRunningOperation,
   LongRunningOperationKind,
   OperationResult,
+  QuickPullRecovery,
   RemoteInfo,
   RepoOpenLocationKind,
   RowStriping,
@@ -81,7 +83,7 @@ import type { ResultLogEntry, ResultLogLevel } from "../utils/resultLog";
 import { appendResultLog } from "../utils/resultLog";
 import type { PlatformType } from "../hooks/usePlatform";
 import type { ToastType } from "../hooks/useToast";
-import { getRemoteActionState } from "../utils/remoteActionState";
+import { getRemoteActionState, splitUpstreamRef } from "../utils/remoteActionState";
 import { displayNameForRepoPath } from "../utils/repoDisplayName";
 import {AiConflictProposalDialog, AiWritingDialog, useAiConflictResolution} from "../features/ai";
 
@@ -277,8 +279,8 @@ export async function runRepositoryAction(shellAction: ShellStartupAction, {
   setCentreTab: (tab: CentreTab) => void;
   currentBranch: string | null;
   currentBranchInfo?: BranchInfo;
-  handleFetch: () => Promise<boolean>;
-  handlePull: () => Promise<void>;
+  handleFetch: (remote?: string) => Promise<boolean>;
+  handlePull: (alreadyFetched?: boolean) => Promise<void>;
   handlePush: (mode: "normal") => Promise<void>;
   openBranchUpstream: (mode: "change" | "repair") => void;
   refreshAll: () => Promise<unknown>;
@@ -306,12 +308,13 @@ export async function runRepositoryAction(shellAction: ShellStartupAction, {
     });
     if (!confirmed) return;
     if (!isUpdate) return handlePush("normal");
-    if (!await handleFetch()) return;
+    const upstreamRemote = splitUpstreamRef(currentBranchInfo?.upstream)?.remote;
+    if (!await handleFetch(upstreamRemote)) return;
     if (currentBranchInfo && currentBranchInfo.upstreamStatus !== "tracked") {
       openBranchUpstream(currentBranchInfo.upstreamStatus === "none" ? "change" : "repair");
       return;
     }
-    await handlePull();
+    await handlePull(Boolean(upstreamRemote));
   }
 }
 
@@ -886,9 +889,15 @@ export function ProjectView({
     return attempt.result;
   }, [createHookProgressChannel, showToast, t]);
 
+  const [quickPullRecovery, setQuickPullRecovery] = useState<QuickPullRecovery | null>(null);
+  const [quickPullRecoveryBusy, setQuickPullRecoveryBusy] = useState(false);
   const handleForcePushComplete = useCallback(() => setRebasedBranchAwaitingPush(null), []);
   const {
     remoteOp,
+    pullStage,
+    quickPullAnalysis,
+    chooseQuickPull,
+    cancelQuickPull,
     divergentPullAnalysis,
     pushRejectionAnalysis,
     upstreamDialog,
@@ -913,7 +922,7 @@ export function ProjectView({
     cancelPushRejection: handlePushRejectionCancel,
   } = useRemoteOperations({
     repoPath,
-    isMutationBlocked: () => operationLockRef.current?.kind === "submodule",
+    isMutationBlocked: () => Boolean(quickPullRecoveryBusy || quickPullRecovery || operationLockRef.current || hunkActionBusy || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning),
     isBranchMutationBlocked: () => Boolean(operationLockRef.current || hunkActionBusy || hookProgress?.phase === "running" || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning),
     currentBranchInfo,
     remoteActionKind: remoteActionState.kind,
@@ -925,8 +934,49 @@ export function ProjectView({
     onForcePushComplete: handleForcePushComplete,
     onFetchAttemptComplete,
     pushChanges: request => runBlockingHookOperation("push", (progress, skipHooks) => api.pushChanges(request, progress, skipHooks)),
-    pullWithStrategy: strategy => runBlockingHookOperation("pull", (progress, skipHooks) => api.pullWithStrategy(repoPath!, strategy, progress, skipHooks)),
+    pullWithStrategy: async (strategy, quickPull, analysis, onStage) => {
+      const stageProgress = new Channel<string>();
+      stageProgress.onmessage = onStage;
+      const result = await runBlockingHookOperation("pull", (progress, skipHooks) =>
+        api.pullWithStrategy(repoPath!, strategy, quickPull, analysis.currentBranch!, analysis.upstreamBranch!, progress, stageProgress, skipHooks)
+      );
+      if (result?.outcome === "conflicts" || result?.restore === "restore_failed") setCentreTab("changes");
+      return result;
+    },
   });
+
+  const pullLocked = remoteOp === "pull" || quickPullRecoveryBusy
+    || Boolean(quickPullAnalysis || divergentPullAnalysis || quickPullRecovery);
+  useEffect(() => {
+    if (!repoPath || !status || remoteOp || quickPullRecoveryBusy) return;
+    let cancelled = false;
+    api.inspectQuickPull(repoPath).then(recovery => {
+      if (!cancelled) setQuickPullRecovery(recovery && (recovery.canRestore || recovery.interrupted) ? recovery : null);
+    }).catch(error => {
+      if (!cancelled) appendResultLog("error", String(error), "unknown");
+    });
+    return () => { cancelled = true; };
+  }, [repoPath, status, remoteOp, quickPullRecoveryBusy]);
+
+  const handleQuickPullRecovery = useCallback(async (restore: boolean) => {
+    if (!repoPath || !quickPullRecovery || quickPullRecoveryBusy) return;
+    setQuickPullRecoveryBusy(true);
+    try {
+      const result = await api.decideQuickPull(repoPath, quickPullRecovery.id, restore);
+      setQuickPullRecovery(null);
+      if (result === "restore_failed") setCentreTab("changes");
+      const message = t(`quickPull.restoreResults.${result}`);
+      const level = result === "restore_failed" || result === "retained" ? "error"
+        : result === "restored" ? "success" : "info";
+      if (result !== "kept") showToast(message, level);
+      appendResultLog(level, message, "git-cli", undefined, quickPullRecovery.stashOid ?? undefined);
+      await refreshAll();
+    } catch (error) {
+      showToast(String(error), "error");
+    } finally {
+      setQuickPullRecoveryBusy(false);
+    }
+  }, [repoPath, quickPullRecovery, quickPullRecoveryBusy, refreshAll, showToast, t]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2404,12 +2454,12 @@ export function ProjectView({
     isUnstaged,
     searchInputRef,
     onShowLog: handleShowLogSearch,
-    onStageFile: handleStageFile,
-    onUnstageFile: handleUnstageFile,
-    onStageAll: handleStageAll,
-    onPush: handlePush,
-    onFetch: handleFetch,
-    onPull: handlePull,
+    onStageFile: path => { if (!pullLocked) handleStageFile(path); },
+    onUnstageFile: path => { if (!pullLocked) handleUnstageFile(path); },
+    onStageAll: () => { if (!pullLocked) handleStageAll(); },
+    onPush: () => { if (!pullLocked) void handlePush(); },
+    onFetch: () => { if (!pullLocked) void handleFetch(); },
+    onPull: () => { if (!pullLocked) void handlePull(); },
     onOpenSettings: onSettingsClick,
     onRefresh: refreshAll,
   });
@@ -2454,6 +2504,12 @@ export function ProjectView({
           onConfirm={handleMergeConfirm}
           onCancel={() => setMergePendingBranch(null)}
         />
+      )}
+
+      {quickPullAnalysis && <QuickPullDialog onChoose={chooseQuickPull} onCancel={cancelQuickPull} />}
+      {quickPullRecovery && !remoteOp && !quickPullRecoveryBusy && <QuickPullRecoveryDialog canRestore={quickPullRecovery.canRestore} interrupted={quickPullRecovery.interrupted} onChoose={handleQuickPullRecovery} />}
+      {(pullStage || quickPullRecoveryBusy) && !hookRejection && (
+        <div role="status" className="quick-pull-progress">{t(`quickPull.${pullStage ?? "restoring"}`)}</div>
       )}
 
       {divergentPullAnalysis && (
@@ -2581,8 +2637,8 @@ export function ProjectView({
           onRepoSelect={onRepoSelect}
           onRemoveRecentRepo={onRemoveRecentRepo}
           onOpenRepoLocation={onOpenRepoLocation}
-          onFetch={handleFetch}
-          onPull={handlePull}
+          onFetch={() => { void handleFetch(); }}
+          onPull={() => { void handlePull(); }}
           onPush={() => handlePush()}
           onPushWithLease={remoteActionState.kind === "push" && currentBranchInfo?.upstreamStatus === "tracked"
             ? () => handlePush("force-with-lease")
@@ -2596,7 +2652,7 @@ export function ProjectView({
           onExportPatch={handleExportPatch}
           selectedPatchExportEnabled={selectedPatchFiles.length > 0}
           remoteOp={remoteOp}
-          mutationBusy={submoduleOperations.busy}
+          mutationBusy={submoduleOperations.busy || pullLocked}
           identityOpen={identityOpen}
           aiEnabled={aiEnabled}
           aiConfigured={aiConfigured}
@@ -2609,7 +2665,7 @@ export function ProjectView({
               {!leftPaneCollapsed && (
                 <>
                   <div className="app__pane app__pane--left" style={{ width: leftPaneWidth }}>
-                    <div className="app__pane app__pane--left-content" inert={submoduleOperations.busy}>
+                    <div className="app__pane app__pane--left-content" inert={submoduleOperations.busy || pullLocked}>
                       <Sidebar
                         branches={branches}
                         tags={tags}
@@ -2687,6 +2743,7 @@ export function ProjectView({
 
               <div className="app__pane app__pane--centre">
                 <CentrePanel
+                  interactionLocked={pullLocked}
                   repoPath={repoPath}
                   currentBranch={currentBranch}
                   stagedFiles={stagedFiles}
@@ -2820,7 +2877,7 @@ export function ProjectView({
                 aria-label={t("labels.resizeRightPanel")}
               />
 
-              <div className="app__pane app__pane--right" style={{ width: effectiveRightPaneWidth }}>
+              <div className="app__pane app__pane--right" style={{ width: effectiveRightPaneWidth }} inert={pullLocked}>
                 <DiffPanel
                   mode={centreTab}
                   diff={diff}
