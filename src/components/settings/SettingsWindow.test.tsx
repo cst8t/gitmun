@@ -1160,6 +1160,21 @@ describe("SettingsWindow", () => {
         expect(commitModelInput).toHaveAttribute("readonly");
     });
 
+    it("saves an auto-fetch interval changed on its own", async () => {
+        render(<SettingsWindow/>);
+        await screen.findByLabelText("Terminal");
+        fireEvent.click(screen.getByRole("button", {name: "Git"}));
+
+        const interval = screen.getByLabelText("Automatic fetch");
+        expect(interval).toHaveValue("0");
+        fireEvent.change(interval, {target: {value: "10"}});
+        fireEvent.click(screen.getByRole("button", {name: "Save"}));
+
+        await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith(
+            "set_auto_fetch_interval_minutes", {autoFetchIntervalMinutes: 10},
+        ));
+    });
+
     it("loads Local Copy off by default and saves changes", async () => {
         render(<SettingsWindow/>);
 

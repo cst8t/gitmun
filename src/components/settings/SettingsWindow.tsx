@@ -1539,6 +1539,7 @@ export function SettingsWindow() {
         commitDateMode,
         commitMessageRecommendedLength,
         pushFollowTags,
+        autoFetchIntervalMinutes,
         autoCheckForUpdatesOnLaunch,
         autoInstallUpdates,
         updateEndpoint,
@@ -2975,8 +2976,9 @@ export function SettingsWindow() {
                         <div className="settings-window__section-title">{t("labels.gitGroupGitmunBehaviour")}</div>
 
                         <div className="settings-window__row">
-                            <label className="settings-window__label">{t("labels.autoFetch")}</label>
+                            <label className="settings-window__label" htmlFor="settings-auto-fetch">{t("labels.autoFetch")}</label>
                             <select
+                                id="settings-auto-fetch"
                                 className="settings-window__select"
                                 value={autoFetchIntervalMinutes}
                                 onChange={e => setAutoFetchIntervalMinutes(Number(e.target.value))}

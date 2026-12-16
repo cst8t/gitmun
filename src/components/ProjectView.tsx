@@ -9,7 +9,7 @@
  */
 import React, { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
-import { Channel } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -52,6 +52,7 @@ import * as api from "../api/commands";
 import type { ResetMode } from "../api/commands";
 import type {
   BranchInfo,
+  ShellStartupAction,
   CommitLogScope,
   CommitMarkers,
   CommitPrimaryAction,
@@ -268,7 +269,55 @@ export async function importPatchWithRecovery(
   }
 }
 
+export async function runRepositoryAction(shellAction: ShellStartupAction, {
+  t, setCentreTab, currentBranch, currentBranchInfo, handleFetch, handlePull, handlePush,
+  openBranchUpstream, refreshAll, onStaged,
+}: {
+  t: TFunction<"projectView">;
+  setCentreTab: (tab: CentreTab) => void;
+  currentBranch: string | null;
+  currentBranchInfo?: BranchInfo;
+  handleFetch: () => Promise<boolean>;
+  handlePull: () => Promise<void>;
+  handlePush: (mode: "normal") => Promise<void>;
+  openBranchUpstream: (mode: "change" | "repair") => void;
+  refreshAll: () => Promise<unknown>;
+  onStaged: () => void;
+}) {
+  if (shellAction.action === "log") {
+    setCentreTab("log");
+  } else if (shellAction.action === "commit") {
+    setCentreTab("changes");
+  } else if (shellAction.action === "add") {
+    setCentreTab("changes");
+    await invoke("stage_shell_paths", { repoPath: shellAction.path, paths: shellAction.paths ?? [] });
+    await refreshAll();
+    onStaged();
+  } else if (shellAction.action === "update" || shellAction.action === "push") {
+    const isUpdate = shellAction.action === "update";
+    const confirmed = await ask(t(isUpdate ? "shellActions.updateMessage" : "shellActions.pushMessage", {
+      repo: shellAction.path,
+      branch: currentBranch ?? t("shellActions.detached"),
+      upstream: currentBranchInfo?.upstream ?? t("shellActions.noUpstream"),
+    }), {
+      title: t(isUpdate ? "shellActions.updateTitle" : "shellActions.pushTitle"),
+      okLabel: t(isUpdate ? "shellActions.updateTitle" : "shellActions.pushTitle"),
+      cancelLabel: t("actions.cancel"),
+    });
+    if (!confirmed) return;
+    if (!isUpdate) return handlePush("normal");
+    if (!await handleFetch()) return;
+    if (currentBranchInfo && currentBranchInfo.upstreamStatus !== "tracked") {
+      openBranchUpstream(currentBranchInfo.upstreamStatus === "none" ? "change" : "repair");
+      return;
+    }
+    await handlePull();
+  }
+}
+
 export type ProjectViewProps = {
+  shellAction?: ShellStartupAction;
+  onShellActionComplete: () => void;
   /** The active repository path. Changing this key causes a full remount. */
   repoPath: string | null;
   repoDisplayName: string | null;
@@ -360,6 +409,8 @@ export function EmptyRecentRepositories({
 }
 
 export function ProjectView({
+  shellAction,
+  onShellActionComplete,
   repoPath,
   repoDisplayName,
   settingsRevision,
@@ -399,8 +450,8 @@ export function ProjectView({
     : 0;
   const effectiveRightPaneWidth = rightPaneWidth + collapsedRightPaneBonus;
 
-  const { status, refresh: refreshStatus } = useGitStatus(repoPath);
-  const { branches, refresh: refreshBranches } = useGitBranches(repoPath);
+  const { status, error: statusError, refresh: refreshStatus } = useGitStatus(repoPath);
+  const { branches, loading: branchesLoading, error: branchesError, refresh: refreshBranches } = useGitBranches(repoPath);
   const { tags, refresh: refreshTags } = useGitTags(repoPath);
   const { remotes, refresh: refreshRemotes } = useGitRemotes(repoPath);
   const { stashes, refresh: refreshStashes } = useGitStashes(repoPath);
@@ -889,7 +940,7 @@ export function ProjectView({
 
   useAutoFetch(
     autoFetchIntervalMinutes,
-    Boolean(repoPath && windowFocused && !operationLock && !remoteOp),
+    Boolean(repoPath && windowFocused && !operationLock && !remoteOp && !shellAction),
     repoPath,
     lastFetchAttemptAt,
     handleAutoFetch,
@@ -1012,6 +1063,36 @@ export function ProjectView({
     operationLockRef.current = null;
     setOperationLock(null);
   }, []);
+
+  const handledShellAction = useRef<ShellStartupAction | undefined>(undefined);
+  useEffect(() => {
+    if (!shellAction || !repoPath || handledShellAction.current === shellAction) return;
+    if (statusError || ((shellAction.action === "update" || shellAction.action === "push") && branchesError)) {
+      handledShellAction.current = shellAction;
+      showToast(statusError ?? branchesError!, "error");
+      onShellActionComplete();
+      return;
+    }
+    if (!status || operationLock || remoteOp || branchRemoteOperation) return;
+    if ((shellAction.action === "update" || shellAction.action === "push") && branchesLoading) return;
+    const stagingOperation = shellAction.action === "add" ? startOperation("stage", shellAction.paths?.length) : null;
+    if (shellAction.action === "add" && !stagingOperation) return;
+    handledShellAction.current = shellAction;
+    const run = async () => {
+      try {
+        await runRepositoryAction(shellAction, {
+          t, setCentreTab, currentBranch, currentBranchInfo, handleFetch, handlePull, handlePush,
+          openBranchUpstream, refreshAll, onStaged: () => showToast(t("shellActions.addComplete"), "success"),
+        });
+      } catch (error) {
+        showToast(String(error).includes("shell.stageFailed") ? t("shellActions.addFailed") : String(error), "error");
+      } finally {
+        if (stagingOperation) finishOperation(stagingOperation);
+        onShellActionComplete();
+      }
+    };
+    void run();
+  }, [shellAction, repoPath, status, statusError, branchesError, branchesLoading, currentBranch, currentBranchInfo, openBranchUpstream, handleFetch, handlePull, handlePush, refreshAll, showToast, t, onShellActionComplete, startOperation, finishOperation, operationLock, remoteOp, branchRemoteOperation]);
 
   const refreshSubmoduleStatus = useCallback(() => refreshStatus({throwOnError: true}), [refreshStatus]);
   const startSubmoduleOperation = useCallback(() => startOperation("submodule"), [startOperation]);
@@ -2502,7 +2583,10 @@ export function ProjectView({
           onOpenRepoLocation={onOpenRepoLocation}
           onFetch={handleFetch}
           onPull={handlePull}
-          onPush={handlePush}
+          onPush={() => handlePush()}
+          onPushWithLease={remoteActionState.kind === "push" && currentBranchInfo?.upstreamStatus === "tracked"
+            ? () => handlePush("force-with-lease")
+            : undefined}
           pushLabel={remoteActionLabel}
           pushDisabled={remoteActionState.disabled}
           pushTitle={remoteActionTitle}

@@ -1091,13 +1091,20 @@ mod tests {
     }
 
     #[test]
-    fn auto_fetch_interval_setter_disables_unsupported_values() {
+    fn auto_fetch_interval_survives_reload_and_disables_unsupported_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
         let service = GitService::new();
+        service.initialise_config(path.clone());
 
         let settings = service.set_auto_fetch_interval_minutes(5);
         assert_eq!(settings.auto_fetch_interval_minutes, 5);
 
-        let settings = service.set_auto_fetch_interval_minutes(1);
+        let reloaded = GitService::new();
+        reloaded.initialise_config(path);
+        assert_eq!(reloaded.get_settings().auto_fetch_interval_minutes, 5);
+
+        let settings = reloaded.set_auto_fetch_interval_minutes(1);
         assert_eq!(settings.auto_fetch_interval_minutes, 0);
     }
 

@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub enum ContextAction {
     OpenRepo,
+    Update,
+    Commit,
+    Push,
+    Add,
+    Log,
     CloneRepo,
     LocalCopyRepo,
     InitialiseRepo,

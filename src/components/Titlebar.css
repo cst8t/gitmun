@@ -354,6 +354,31 @@
   font-weight: var(--font-weight-medium);
 }
 
+.titlebar__push-actions,
+.titlebar__push-options {
+  display: flex;
+  align-items: stretch;
+}
+
+.titlebar__push-options > button {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-inline-start: 1px solid var(--border-subtle);
+}
+
+.titlebar__push-options > button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.titlebar__push-options .titlebar__open-menu-item {
+  width: 100%;
+  background: transparent;
+  border: 0;
+  color: var(--red);
+}
+
 .titlebar__open-dropdown {
   position: relative;
 }

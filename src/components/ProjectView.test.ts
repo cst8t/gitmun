@@ -2,12 +2,14 @@
 import React, {useState} from "react";
 import {fireEvent, render, screen} from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import {ask} from "@tauri-apps/plugin-dialog";
 import i18n from "../i18n";
 import type { BranchInfo, OperationResult } from "../types";
 import {
   buildPushRequestForCurrentBranch,
   buildStashDropPrompt,
   EmptyRecentRepositories,
+  runRepositoryAction,
   getEffectiveCommitAction,
   importPatchWithRecovery,
   isPatchConflictResult,
@@ -232,5 +234,50 @@ describe("isPatchConflictResult", () => {
   it("detects patch conflict operation results", () => {
     expect(isPatchConflictResult(operationResult("GITMUN_PATCH_IMPORT_CONFLICTS"))).toBe(true);
     expect(isPatchConflictResult(operationResult("Applied patch file"))).toBe(false);
+  });
+});
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ask: vi.fn()}));
+
+describe("repository shell actions", () => {
+  function operations() {
+    return {
+      t, currentBranch: "main", setCentreTab: vi.fn(),
+      handleFetch: vi.fn(async () => true), handlePull: vi.fn(async () => {}),
+      handlePush: vi.fn(async () => {}), openBranchUpstream: vi.fn(),
+      refreshAll: vi.fn(async () => {}), onStaged: vi.fn(),
+    };
+  }
+
+  it.each([["commit", "changes"], ["log", "log"]] as const)("opens the %s view", async (action, tab) => {
+    const handlers = operations();
+    await runRepositoryAction({action, path: "/repo"}, handlers);
+    expect(handlers.setCentreTab).toHaveBeenCalledWith(tab);
+  });
+
+  it.each(["update", "push"] as const)("cancels %s before network access", async action => {
+    const handlers = operations();
+    vi.mocked(ask).mockResolvedValueOnce(false);
+    await runRepositoryAction({action, path: "/repo"}, handlers);
+    expect(ask).toHaveBeenCalledWith(expect.stringContaining("main"), expect.objectContaining({cancelLabel: "Cancel"}));
+    expect(handlers.handleFetch).not.toHaveBeenCalled();
+    expect(handlers.handlePull).not.toHaveBeenCalled();
+    expect(handlers.handlePush).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("only pulls after a successful fetch (success=%s)", async success => {
+    const handlers = operations();
+    vi.mocked(ask).mockResolvedValueOnce(true);
+    handlers.handleFetch.mockResolvedValueOnce(success);
+    await runRepositoryAction({action: "update", path: "/repo"}, handlers);
+    expect(handlers.handleFetch).toHaveBeenCalledOnce();
+    expect(handlers.handlePull).toHaveBeenCalledTimes(success ? 1 : 0);
+  });
+
+  it("requests a normal push after confirmation", async () => {
+    const handlers = operations();
+    vi.mocked(ask).mockResolvedValueOnce(true);
+    await runRepositoryAction({action: "push", path: "/repo"}, handlers);
+    expect(handlers.handlePush).toHaveBeenCalledWith("normal");
   });
 });
