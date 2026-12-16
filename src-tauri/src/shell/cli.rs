@@ -219,7 +219,7 @@ pub fn parse_cli(args: impl IntoIterator<Item = OsString>) -> CliOutcome {
                     return cli_error("Path is not valid UTF-8");
                 }
                 match repository_root(path) {
-                    Ok(root) if root == PathBuf::from(&action.path) => {}
+                    Ok(root) if dunce::simplified(&root) == Path::new(&action.path) => {}
                     Ok(_) => return cli_error("Paths belong to different repositories"),
                     Err(error) => return cli_error(&error),
                 }
@@ -471,7 +471,7 @@ fn normalise_cli_path(path: &Path) -> String {
     } else {
         current_dir_path().join(path)
     };
-    resolved.to_string_lossy().into_owned()
+    dunce::simplified(&resolved).to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -501,15 +501,19 @@ mod tests {
         let file = directory.path().join("file [1].txt");
         std::fs::write(&file, "content").unwrap();
         let file_name = file.to_str().unwrap();
-        let CliOutcome::Launch(Some(action)) = parse(&["gitmun", "add", file_name]) else {
+        let second = directory.path().join("second.txt");
+        std::fs::write(&second, "content").unwrap();
+        let second_name = second.to_str().unwrap();
+        let CliOutcome::Launch(Some(action)) = parse(&["gitmun", "add", file_name, second_name])
+        else {
             panic!("expected add action")
         };
         assert_eq!(action.action, ContextAction::Add);
         assert_eq!(
             PathBuf::from(action.path),
-            directory.path().canonicalize().unwrap()
+            dunce::canonicalize(directory.path()).unwrap()
         );
-        assert_eq!(action.paths.unwrap(), vec![file_name.to_string()]);
+        assert_eq!(action.paths.unwrap(), vec![file_name, second_name]);
         for (command, expected) in [
             ("update", ContextAction::Update),
             ("commit", ContextAction::Commit),
@@ -531,6 +535,17 @@ mod tests {
                 CliOutcome::Error(_)
             ));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalises_shell_drive_paths_only_when_safe() {
+        assert_eq!(
+            normalise_cli_path(Path::new(r"\\?\C:\Users\conor\Downloads")),
+            r"C:\Users\conor\Downloads"
+        );
+        let verbatim = r"\\?\C:\folder.";
+        assert_eq!(normalise_cli_path(Path::new(verbatim)), verbatim);
     }
 
     #[test]
