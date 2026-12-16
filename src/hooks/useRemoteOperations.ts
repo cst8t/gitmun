@@ -5,9 +5,9 @@ import * as api from "../api/commands";
 import type {
   BranchInfo,
   BranchRemoteOperation,
-  OperationResult,
   PullAnalysis,
   PullStrategy,
+  PullResult,
   PushRejectionAnalysis,
   PushRequest,
   PushResult,
@@ -51,7 +51,7 @@ type UseRemoteOperationsOptions = {
   onForcePushComplete: () => void;
   onFetchAttemptComplete: (repoPath: string) => void;
   pushChanges: (request: PushRequest) => Promise<PushResult | null>;
-  pullWithStrategy: (strategy: PullStrategy) => Promise<Pick<OperationResult, "message" | "backendUsed"> | null>;
+  pullWithStrategy: (strategy: PullStrategy, quickPull: boolean, analysis: PullAnalysis, onStage: (stage: string) => void) => Promise<PullResult | null>;
 };
 
 export function buildPushRequestForCurrentBranch(
@@ -101,6 +101,9 @@ export function useRemoteOperations({
   const branchBusyRef = useRef(false);
   const isBranchRemoteOperationRunning = useCallback(() => branchBusyRef.current, []);
   const [divergentPullAnalysis, setDivergentPullAnalysis] = useState<PullAnalysis | null>(null);
+  const [quickPullAnalysis, setQuickPullAnalysis] = useState<PullAnalysis | null>(null);
+  const [quickPullChoice, setQuickPullChoice] = useState(false);
+  const [pullStage, setPullStage] = useState<string | null>(null);
   const [pushRejectionAnalysis, setPushRejectionAnalysis] = useState<PushRejectionAnalysis | null>(null);
   const [upstreamDialog, setUpstreamDialog] = useState<{
     mode: UpstreamDialogMode;
@@ -108,17 +111,19 @@ export function useRemoteOperations({
     branch: BranchInfo;
   } | null>(null);
 
-  const fetchRemote = useCallback(async () => {
-    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
+  const fetchRemote = useCallback(async (remote?: string) => {
+    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return false;
     setRemoteOp("fetch");
     try {
-      const result = await api.fetchRemote(repoPath);
+      const result = remote ? await api.fetchRemote(repoPath, remote) : await api.fetchRemote(repoPath);
       showToast(t("toast.fetchComplete"));
       appendResultLog("success", t("toast.fetchComplete"), result.backendUsed);
       await refreshAll();
+      return true;
     } catch (error) {
       showToast(String(error), "error");
       appendResultLog("error", t("log.fetchFailed", {message: String(error)}), "unknown");
+      return false;
     } finally {
       onFetchAttemptComplete(repoPath);
       setRemoteOp(null);
@@ -167,41 +172,52 @@ export function useRemoteOperations({
     }
   }, [isMutationBlocked, onFetchAttemptComplete, repoPath, remoteOp, refreshAll, showToast, t]);
 
-  const runPullWithStrategy = useCallback(async (strategy: PullStrategy) => {
+  const runPullWithStrategy = useCallback(async (strategy: PullStrategy, analysis: PullAnalysis, quickPull: boolean) => {
     if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
     setRemoteOp("pull");
+    setPullStage(quickPull ? "stashing" : "pulling");
     try {
-      const result = await pullWithStrategy(strategy);
+      const result = await pullWithStrategy(strategy, quickPull, analysis, stage => {
+        setPullStage(stage);
+        if (["stashing", "pulling", "restoring"].includes(stage)) appendResultLog("info", t(`quickPull.${stage}`), "git-cli");
+      });
       if (!result) return;
-      const conflictStarted = /conflict resolution flow|needs conflict resolution/i.test(result.message);
-      if (conflictStarted) {
-        showToast(result.message, "info");
-        appendResultLog("info", result.message, result.backendUsed);
-      } else if (strategy === "ff-only") {
-        showToast(t("toast.pullComplete"));
-        appendResultLog("success", result.message, result.backendUsed);
-      } else {
-        showToast(t("toast.integrationComplete"));
-        appendResultLog("success", result.message, result.backendUsed);
-      }
+      const failed = result.outcome === "pull_failed" || result.restore === "restore_failed";
+      const retained = result.restore === "retained" || result.restore === "restored_retained";
+      const level = failed ? "error" : retained || result.outcome === "conflicts" ? "info" : "success";
+      const integration = result.outcome === "pull_failed" ? t("quickPull.pullFailed")
+        : result.outcome === "conflicts" ? t("quickPull.conflicts")
+        : strategy === "ff-only" ? t("toast.pullComplete") : t("toast.integrationComplete");
+      const message = result.restore && (result.restore !== "restored" || failed)
+        ? [integration, t(`quickPull.restoreResults.${result.restore}`)].join(" ")
+        : integration;
+      showToast(message, level);
+      const details = [result.message, result.output, result.stashOid].filter(Boolean).join("\n");
+      appendResultLog(level, message, result.backendUsed, undefined, details);
       await refreshAll();
     } catch (error) {
       const message = String(error);
       await refreshAll().catch(() => undefined);
-      showToast(localiseMergeHookRollbackError(error, t), "error");
+      const code = message.match(/GITMUN_QUICK_PULL_(PENDING|CHANGED|STASH_FAILED)/)?.[1];
+      showToast(code ? t(`quickPull.errors.${code}`) : localiseMergeHookRollbackError(error, t), "error");
       appendResultLog("error", t("log.pullFailed", {message}), "unknown");
     } finally {
       onFetchAttemptComplete(repoPath);
+      setPullStage(null);
       setRemoteOp(null);
     }
-  }, [isMutationBlocked, onFetchAttemptComplete, pullWithStrategy, repoPath, remoteOp, refreshAll, showToast, t]);
+  }, [isMutationBlocked, onFetchAttemptComplete, pullWithStrategy, repoPath, refreshAll, showToast, t, setRemoteOp]);
 
-  const startPullFlow = useCallback(async () => {
+  const startPullFlow = useCallback(async (alreadyFetched = false) => {
     if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
     setRemoteOp("pull");
+    setPullStage(alreadyFetched ? null : "fetching");
     try {
-      const analysis = await api.analyzePull(repoPath);
+      if (!alreadyFetched) appendResultLog("info", t("quickPull.fetching"), "git-cli");
+      const analysis = await api.analyzePull(repoPath, !alreadyFetched);
+      if (!alreadyFetched) await refreshAll();
       setRemoteOp(null);
+      setPullStage(null);
       setPushRejectionAnalysis(null);
       switch (analysis.state) {
         case "up_to_date":
@@ -209,18 +225,17 @@ export function useRemoteOperations({
           appendResultLog("info", analysis.message, "unknown");
           return;
         case "behind_only":
-          await runPullWithStrategy("ff-only");
+        case "divergent":
+          if (analysis.hasWorkingTreeChanges) setQuickPullAnalysis(analysis);
+          else if (analysis.state === "divergent") { setQuickPullChoice(false); setDivergentPullAnalysis(analysis); }
+          else await runPullWithStrategy("ff-only", analysis, false);
           return;
         case "ahead_only":
           showToast(analysis.message, "info");
           appendResultLog("info", analysis.message, "unknown");
           return;
-        case "divergent":
-          setDivergentPullAnalysis(analysis);
-          return;
         case "no_upstream":
         case "detached_head":
-        case "blocked_dirty_worktree":
         case "operation_in_progress":
           showToast(analysis.message, "error");
           appendResultLog("error", analysis.message, "unknown");
@@ -229,9 +244,21 @@ export function useRemoteOperations({
       showToast(String(error), "error");
       appendResultLog("error", t("log.pullAnalysisFailed", {message: String(error)}), "unknown");
     } finally {
+      setPullStage(null);
       setRemoteOp(null);
+      onFetchAttemptComplete(repoPath);
     }
-  }, [isMutationBlocked, repoPath, remoteOp, runPullWithStrategy, showToast, t]);
+  }, [isMutationBlocked, repoPath, runPullWithStrategy, showToast, t, setRemoteOp, onFetchAttemptComplete, refreshAll]);
+
+  const chooseQuickPull = useCallback(async (quickPull: boolean) => {
+    const analysis = quickPullAnalysis;
+    setQuickPullAnalysis(null);
+    if (!analysis) return;
+    if (analysis.state === "divergent") {
+      setQuickPullChoice(quickPull);
+      setDivergentPullAnalysis(analysis);
+    } else await runPullWithStrategy("ff-only", analysis, quickPull);
+  }, [quickPullAnalysis, runPullWithStrategy]);
 
   const handlePushFailure = useCallback((result: PushResult) => {
     const display = buildPushFailureDisplay(result, tGitAdvice);
@@ -283,7 +310,7 @@ export function useRemoteOperations({
     }
   }, [tGitAdvice, forceWithLeaseAfterRebase, isMutationBlocked, handlePushFailure, onForcePushComplete, pushChanges, refreshAll, remoteOp, repoPath, showToast, t]);
 
-  const push = useCallback(async (mode?: "force-with-lease") => {
+  const push = useCallback(async (mode?: "force-with-lease" | "normal") => {
     if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
     if (remoteActionKind === "publish") {
       setPushRejectionAnalysis(null);
@@ -300,7 +327,7 @@ export function useRemoteOperations({
       return;
     }
     await runPushRequest(
-      buildPushRequestForCurrentBranch(repoPath, currentBranchInfo, mode === "force-with-lease" || forceWithLeaseAfterRebase, pushFollowTags),
+      buildPushRequestForCurrentBranch(repoPath, currentBranchInfo, mode === "force-with-lease" || (mode !== "normal" && forceWithLeaseAfterRebase), pushFollowTags),
       t("toast.pushComplete"),
       t("toast.pushFailed"),
     );
@@ -399,9 +426,10 @@ export function useRemoteOperations({
   }, [beginBranchOperation, finishBranchOperation, onFetchAttemptComplete, refreshAll, repoPath, setRemoteOp, showToast, startPullFlow, t]);
 
   const confirmDivergentPull = useCallback(async (strategy: PullStrategy) => {
+    const analysis = divergentPullAnalysis;
     setDivergentPullAnalysis(null);
-    await runPullWithStrategy(strategy);
-  }, [runPullWithStrategy]);
+    if (analysis) await runPullWithStrategy(strategy, analysis, quickPullChoice);
+  }, [divergentPullAnalysis, quickPullChoice, runPullWithStrategy]);
 
   const cancelDivergentPull = useCallback(() => setDivergentPullAnalysis(null), []);
   const cancelUpstream = useCallback(() => setUpstreamDialog(null), []);
@@ -414,13 +442,17 @@ export function useRemoteOperations({
   }, [fetchRemote]);
   const pushRejectedIntegrate = useCallback(async () => {
     setPushRejectionAnalysis(null);
-    await fetchRemote();
-    await startPullFlow();
-  }, [fetchRemote, startPullFlow]);
+    const remote = splitUpstreamRef(currentBranchInfo?.upstream)?.remote;
+    if (await fetchRemote(remote)) await startPullFlow(Boolean(remote));
+  }, [currentBranchInfo, fetchRemote, startPullFlow]);
   const cancelPushRejection = useCallback(() => setPushRejectionAnalysis(null), []);
 
   return {
     remoteOp,
+    pullStage,
+    quickPullAnalysis,
+    chooseQuickPull,
+    cancelQuickPull: () => setQuickPullAnalysis(null),
     divergentPullAnalysis,
     pushRejectionAnalysis,
     upstreamDialog,

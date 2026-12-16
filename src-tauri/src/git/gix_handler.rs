@@ -917,13 +917,6 @@ impl GixGitHandler {
             None
         };
 
-        let conflicted_files = if merge_in_progress || rebase_in_progress || cherry_pick_in_progress
-        {
-            gix_conflicted_files
-        } else {
-            vec![]
-        };
-
         let revert_in_progress = git_dir.join("REVERT_HEAD").exists();
         let revert_head = if revert_in_progress {
             std::fs::read_to_string(git_dir.join("REVERT_HEAD"))
@@ -950,7 +943,7 @@ impl GixGitHandler {
                 .map_err(|error| Self::gix_error(None, error))?,
             merge_in_progress,
             merge_head_branch,
-            conflicted_files,
+            conflicted_files: gix_conflicted_files,
             merge_message,
             rebase_in_progress,
             rebase_onto,

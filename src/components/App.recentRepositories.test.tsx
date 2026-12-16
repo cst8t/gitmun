@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import React from "react";
+import {listen} from "@tauri-apps/api/event";
 import {act, fireEvent, render, screen, waitFor} from "@testing-library/react";
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
 import {RECENT_REPOSITORIES_STORAGE_KEY} from "../utils/recentRepositories";
@@ -7,6 +8,8 @@ import {RECENT_REPOSITORIES_STORAGE_KEY} from "../utils/recentRepositories";
 const mocks = vi.hoisted(() => ({
     sync: vi.fn(),
     validate: vi.fn(async () => {}),
+    startup: vi.fn(async () => null as import("../types").ShellStartupAction | null),
+    appendResultLog: vi.fn(),
 }));
 
 vi.mock("react-i18next", () => ({useTranslation: () => ({t: (key: string) => key})}));
@@ -24,17 +27,21 @@ vi.mock("../hooks/useUpdateFlow", () => ({
         installUpdate: vi.fn(), closeDialog: vi.fn(), remindLater: vi.fn(), setDontShowAgain: vi.fn(),
     }),
 }));
-vi.mock("../utils/resultLog", () => ({appendResultLog: vi.fn(), setResultLogRepoPath: vi.fn()}));
+vi.mock("../utils/resultLog", () => ({appendResultLog: mocks.appendResultLog, setResultLogRepoPath: vi.fn()}));
 vi.mock("../utils/theme", () => ({applyThemeMode: vi.fn(async () => {})}));
 vi.mock("../utils/uiTextScale", () => ({applyUiTextScale: vi.fn()}));
 vi.mock("./Toast", () => ({Toast: () => null}));
 vi.mock("./update/UpdateDialog", () => ({UpdateDialog: () => null}));
 vi.mock("./ProjectView", () => ({
-    ProjectView: ({recentRepos, onRepoSelect, onRemoveRecentRepo}: {
+    ProjectView: ({recentRepos, onRepoSelect, onRemoveRecentRepo, shellAction, onShellActionComplete}: {
+        shellAction?: import("../types").ShellStartupAction;
+        onShellActionComplete: () => void;
         recentRepos: string[];
         onRepoSelect: (path: string) => void;
         onRemoveRecentRepo: (path: string) => void;
     }) => <div>
+        <div data-testid="shell-action">{shellAction?.action ?? "none"}</div>
+        <button onClick={onShellActionComplete}>Complete shell action</button>
         <div data-testid="recent">{recentRepos.join(",")}</div>
         <button onClick={() => onRepoSelect("/new")}>Open</button>
         <button onClick={() => onRemoveRecentRepo("/old")}>Remove</button>
@@ -44,7 +51,7 @@ vi.mock("../api/commands", () => ({
     syncRecentRepositories: mocks.sync,
     validateRepoPath: mocks.validate,
     getRepoDisplayName: vi.fn(async () => null),
-    getStartupAction: vi.fn(async () => null),
+    getStartupAction: mocks.startup,
     getSettings: vi.fn(async () => ({themeMode: "System", uiTextScale: 1, leftPaneWidth: 300, rightPaneWidth: 420})),
     setMainWindowTitle: vi.fn(async () => {}),
 }));
@@ -60,6 +67,8 @@ describe("recent repositories across windows", () => {
         localStorage.clear();
         mocks.sync.mockReset().mockResolvedValue([]);
         mocks.validate.mockClear();
+        mocks.startup.mockReset().mockResolvedValue(null);
+        mocks.appendResultLog.mockClear();
     });
 
     afterEach(() => {
@@ -82,6 +91,40 @@ describe("recent repositories across windows", () => {
         await waitFor(() => expect(screen.getByTestId("recent").textContent).toBe("/other,/old"));
         expect(JSON.parse(localStorage.getItem(RECENT_REPOSITORIES_STORAGE_KEY)!))
             .toEqual(["/other", "/old"]);
+    });
+
+    it("queues forwarded requests in order when the repository is already open", async () => {
+        mocks.startup.mockResolvedValueOnce({action: "log", path: "/repo"});
+        render(<App/>);
+        await waitFor(() => expect(screen.getByTestId("shell-action").textContent).toBe("log"));
+        const listener = vi.mocked(listen).mock.calls.slice().reverse().find(([name]) => name === "instance-shell-action")![1];
+        act(() => {
+            listener({event: "instance-shell-action", id: 1, payload: {action: "commit", path: "/repo"}});
+            listener({event: "instance-shell-action", id: 2, payload: {action: "push", path: "/repo"}});
+        });
+        for (const expected of ["commit", "push", "none"]) {
+            fireEvent.click(screen.getByText("Complete shell action"));
+            expect(screen.getByTestId("shell-action").textContent).toBe(expected);
+        }
+    });
+
+    it.each(["commit", "log"] as const)("routes a %s shell action to the repository view", async (action) => {
+        mocks.startup.mockResolvedValueOnce({action, path: "/repo"});
+        render(<App/>);
+        await waitFor(() => expect(screen.getByTestId("shell-action").textContent).toBe(action));
+        fireEvent.click(screen.getByText("Complete shell action"));
+        expect(screen.getByTestId("shell-action").textContent).toBe("none");
+        expect(JSON.parse(localStorage.getItem(RECENT_REPOSITORIES_STORAGE_KEY)!)).toContain("/repo");
+    });
+
+    it("opens and records the resolved repository root for a shell action", async () => {
+        mocks.startup.mockResolvedValueOnce({action: "openRepo", path: "/repo/src"});
+        mocks.validate.mockResolvedValueOnce({repoPath: "/repo", backendUsed: "git-cli"} as never);
+        render(<App/>);
+        await waitFor(() => expect(mocks.appendResultLog).toHaveBeenCalledWith(
+            "info", "log.openedRepositoryFromShell", "git-cli", "/repo",
+        ));
+        expect(JSON.parse(localStorage.getItem(RECENT_REPOSITORIES_STORAGE_KEY)!)).toEqual(["/repo"]);
     });
 
     it("adds and removes paths using the latest stored history", async () => {

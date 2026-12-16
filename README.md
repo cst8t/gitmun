@@ -17,6 +17,30 @@ Gitmun is a crossplatform desktop Git client built with Tauri (Rust + React/Type
 | Winget | Windows | ```winget install -e --id cst8t.gitmun``` |
 | Microsoft Store | Windows | https://apps.microsoft.com/detail/9nbvnckh5j9v |
 
+## File manager integration
+
+Gitmun Shell adds commands for opening a repository, opening a new window,
+cloning into a suggested subfolder and immediately initialising a directory.
+Within a working tree, Update and Push ask for confirmation. Commit opens Changes
+and Show Commit Log opens history. Add immediately stages the selected paths,
+including deletions below selected directories. Multiple selections must share
+one working tree.
+
+For Linux, extract the matching Gitmun Shell archive and run
+`./linux/install.sh --kde` for Dolphin or `./linux/install.sh --gnome` for
+Nautilus. Use `--all` for both. Only Nautilus requires the Nautilus 4 Python
+bindings. Restart Nautilus after active transfers finish. Dolphin requires
+CMake, a C++17 compiler and development files for Qt 6 Widgets, KF6 KIO and
+KF6 CoreAddons. Sign out and back in after installing the Dolphin plugin.
+For an AppImage, append `--gitmun "/path/to/Gitmun.AppImage"`.
+Remove the integrations with `./linux/uninstall.sh --all`.
+
+Windows builds with the companion enabled include the Explorer extension in MSIX.
+NSIS and MSI offer a preselected classic menu under **Show more options** on
+Windows 11. To opt out silently, use `/NoShellIntegration` for NSIS or
+`GITMUN_SHELL=0` for MSI. WinGet uses the switch for its selected installer.
+See [packaging instructions](packaging/gitmun-shell.md) for release setup.
+
 ## What it does
 
 - Open local repositories and inspect status, branches, tags, remotes, and history.
@@ -60,13 +84,19 @@ gitmun .
 gitmun open /path/to/repo
 gitmun clone git@github.com:owner/repo.git /path/to/destination
 gitmun clone --to /path/to/destination
+gitmun clone --parent /path/to/containing/directory
 gitmun clone https://github.com/owner/repo.git --start
 gitmun init /path/to/folder
 gitmun --reuse-window open .
+gitmun --reuse-window update .
+gitmun --reuse-window commit .
+gitmun --reuse-window push .
+gitmun --reuse-window add README.md src
+gitmun --reuse-window log .
 gitmun completions bash
 ```
 
-`gitmun <path>` is the shorthand for opening a repository. `clone` accepts an optional repository URL or SSH path, an optional destination, and `--start` to begin cloning after the window opens. Use `--to` to set only the destination. `init` defaults to the current directory when no path is supplied. Use `--help` for the full command reference.
+`gitmun <path>` is the shorthand for opening a repository. `clone` accepts an optional repository URL or SSH path, an optional destination, and `--start` to begin cloning after the window opens. Use `--to` to set only the destination, or `--parent` to suggest a repository-named subdirectory as the URL is entered. `--parent` cannot be combined with an exact destination or `--start`. `init` defaults to the current directory when no path is supplied. Use `--help` for the full command reference.
 
 ### Experimental Local Copy
 

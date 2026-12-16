@@ -465,7 +465,6 @@ export type PullState =
     | "divergent"
     | "no_upstream"
     | "detached_head"
-    | "blocked_dirty_worktree"
     | "operation_in_progress";
 
 export type PullRecommendedAction =
@@ -493,6 +492,20 @@ export type PullAnalysis = {
 };
 
 export type PullStrategy = "ff-only" | "rebase" | "merge";
+export type QuickPullRestore = "restored" | "restored_retained" | "retained" | "restore_failed" | "kept";
+export type PullResult = OperationResult & {
+    outcome: "integrated" | "conflicts" | "pull_failed";
+    restore: QuickPullRestore | null;
+    stashOid: string | null;
+};
+export type QuickPullRecovery = {
+    id: string;
+    branch: string;
+    head: string;
+    stashOid: string | null;
+    canRestore: boolean;
+    interrupted: boolean;
+};
 
 export type PushFailureKind =
     | "non-fast-forward"
@@ -906,12 +919,13 @@ export type RemoteInfo = {
     url: string;
 };
 
-export type ContextAction = "openRepo" | "cloneRepo" | "localCopyRepo" | "initialiseRepo";
+export type ContextAction = "openRepo" | "cloneRepo" | "localCopyRepo" | "initialiseRepo" | "update" | "commit" | "push" | "add" | "log";
 export type WindowRouting = "newWindow" | "reuseWindow";
 
 export type ShellStartupAction = {
     action: ContextAction;
     path: string;
+    paths?: string[];
     routing?: WindowRouting;
     windowOptions?: CloneWindowStartupOptions;
 };
@@ -919,6 +933,7 @@ export type ShellStartupAction = {
 export type CloneStartupOptions = {
     repoUrl?: string;
     destination?: string;
+    parentDirectory?: string;
     branch?: string;
     startClone?: boolean;
 };

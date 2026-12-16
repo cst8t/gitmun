@@ -34,7 +34,33 @@ use super::types::{
     TagInfo, UnversionedItem, UnversionedItemKind, UpstreamStatus,
 };
 
+mod current_pull;
+pub mod quick_pull;
+
 pub struct CliGitHandler;
+
+pub(crate) fn resolve_git_dir(repo_path: &Path) -> Option<PathBuf> {
+    let dot_git = repo_path.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if !dot_git.is_file() {
+        return None;
+    }
+
+    let gitdir = std::fs::read_to_string(&dot_git).ok()?;
+    let path = gitdir.trim().strip_prefix("gitdir:")?.trim();
+    if path.is_empty() {
+        return None;
+    }
+
+    let path = PathBuf::from(path);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(repo_path.join(path))
+    }
+}
 
 struct HookCommandOutput {
     status: std::process::ExitStatus,
@@ -2137,7 +2163,7 @@ impl CliGitHandler {
             );
         }
 
-        if Self::has_active_operation(status) {
+        if Self::has_active_operation(status) || !status.conflicted_files.is_empty() {
             return (
                 PullState::OperationInProgress,
                 PullRecommendedAction::None,
@@ -2151,18 +2177,6 @@ impl CliGitHandler {
                 PullState::NoUpstream,
                 PullRecommendedAction::None,
                 "This branch does not have an upstream configured.".to_string(),
-            );
-        }
-
-        let has_working_tree_changes =
-            !status.changed_files.is_empty() || !status.unversioned_files.is_empty();
-        let has_staged_changes = !status.staged_files.is_empty();
-        if has_working_tree_changes || has_staged_changes {
-            return (
-                PullState::BlockedDirtyWorktree,
-                PullRecommendedAction::None,
-                "Commit, stash, or discard local changes before integrating remote changes."
-                    .to_string(),
             );
         }
 
@@ -2205,10 +2219,12 @@ impl CliGitHandler {
             }
             _ => (0, 0),
         };
-        let has_staged_changes = !status.staged_files.is_empty();
+        let has_staged_changes = !status.staged_files.is_empty()
+            || status.submodules.iter().any(|module| module.staged_gitlink);
         let has_working_tree_changes = has_staged_changes
             || !status.changed_files.is_empty()
-            || !status.unversioned_files.is_empty();
+            || !status.unversioned_files.is_empty()
+            || status.submodules.iter().any(|module| module.dirty || module.unstaged_gitlink);
         let (state, recommended_action, message) = Self::classify_pull_state(
             current_branch.as_deref(),
             upstream_branch.as_deref(),
@@ -4845,40 +4861,27 @@ impl GitOperationHandler for CliGitHandler {
             .unwrap_or(false);
         status.shallow = Self::repo_is_shallow(&repo_path);
 
-        // Detect merge state
-        let merge_head_path = repo_path.join(".git/MERGE_HEAD");
-        status.merge_in_progress = merge_head_path.exists();
+        status.conflicted_files = Self::parse_conflicted_files(&output);
+        status.merge_in_progress = Self::is_merge_in_progress(&repo_path);
         if status.merge_in_progress {
             status.merge_head_branch = Self::detect_merge_branch(&repo_path);
-            status.conflicted_files = Self::parse_conflicted_files(&output);
-            status.merge_message = std::fs::read_to_string(repo_path.join(".git/MERGE_MSG")).ok();
+            status.merge_message = resolve_git_dir(&repo_path)
+                .and_then(|dir| fs::read_to_string(dir.join("MERGE_MSG")).ok());
         }
 
         status.rebase_in_progress = Self::is_rebase_in_progress(&repo_path);
         if status.rebase_in_progress {
             status.rebase_onto = Self::detect_rebase_onto(&repo_path);
-            if !status.merge_in_progress {
-                status.conflicted_files = Self::parse_conflicted_files(&output);
-            }
         }
 
         status.cherry_pick_in_progress = Self::is_cherry_pick_in_progress(&repo_path);
         if status.cherry_pick_in_progress {
             status.cherry_pick_head = Self::detect_cherry_pick_head(&repo_path);
-            if !status.merge_in_progress && !status.rebase_in_progress {
-                status.conflicted_files = Self::parse_conflicted_files(&output);
-            }
         }
 
         status.revert_in_progress = Self::is_revert_in_progress(&repo_path);
         if status.revert_in_progress {
             status.revert_head = Self::detect_revert_head(&repo_path);
-            if !status.merge_in_progress
-                && !status.rebase_in_progress
-                && !status.cherry_pick_in_progress
-            {
-                status.conflicted_files = Self::parse_conflicted_files(&output);
-            }
         }
 
         // Gather numstat for unstaged changes
@@ -5893,6 +5896,7 @@ impl GitOperationHandler for CliGitHandler {
 
     fn stash(&self, request: &StashPushRequest) -> GitResult<OperationResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
+        let _lock = Self::lock_stashes(&repo_path)?;
         let selected_paths = if request.paths.is_empty() {
             Vec::new()
         } else {
@@ -6158,6 +6162,7 @@ impl GitOperationHandler for CliGitHandler {
 
     fn stash_apply(&self, request: &StashRequest) -> GitResult<OperationResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
+        let _lock = Self::lock_stashes(&repo_path)?;
         let stash_ref = format!("stash@{{{}}}", request.stash_index);
         let output = Self::run_git(&["stash", "apply", &stash_ref], Some(&repo_path))?;
         Ok(OperationResult {
@@ -6171,6 +6176,7 @@ impl GitOperationHandler for CliGitHandler {
 
     fn stash_pop(&self, request: &StashRequest) -> GitResult<OperationResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
+        let _lock = Self::lock_stashes(&repo_path)?;
         let stash_ref = format!("stash@{{{}}}", request.stash_index);
         let output = Self::run_git(&["stash", "pop", &stash_ref], Some(&repo_path))?;
         Ok(OperationResult {
@@ -6184,6 +6190,7 @@ impl GitOperationHandler for CliGitHandler {
 
     fn stash_drop(&self, request: &StashRequest) -> GitResult<OperationResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
+        let _lock = Self::lock_stashes(&repo_path)?;
         let stash_ref = format!("stash@{{{}}}", request.stash_index);
         let output = Self::run_git(&["stash", "drop", &stash_ref], Some(&repo_path))?;
         Ok(OperationResult {
@@ -7221,8 +7228,7 @@ impl GitOperationHandler for CliGitHandler {
     fn merge_abort(&self, request: &RepoRequest) -> GitResult<OperationResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
 
-        let merge_head = repo_path.join(".git/MERGE_HEAD");
-        if !merge_head.exists() {
+        if !Self::is_merge_in_progress(&repo_path) {
             return Err(GitError::InvalidInput(
                 "No merge in progress to abort".to_string(),
             ));
@@ -8105,11 +8111,13 @@ impl CliGitHandler {
     }
 
     fn is_merge_in_progress(repo_path: &Path) -> bool {
-        repo_path.join(".git/MERGE_HEAD").exists()
+        resolve_git_dir(repo_path).is_some_and(|dir| dir.join("MERGE_HEAD").exists())
     }
 
     fn is_rebase_in_progress(repo_path: &Path) -> bool {
-        repo_path.join(".git/rebase-merge").exists() || repo_path.join(".git/rebase-apply").exists()
+        resolve_git_dir(repo_path).is_some_and(|dir| {
+            dir.join("rebase-merge").exists() || dir.join("rebase-apply").exists()
+        })
     }
 
     fn detect_rebase_onto(repo_path: &Path) -> Option<String> {
@@ -8130,7 +8138,7 @@ impl CliGitHandler {
     }
 
     fn is_cherry_pick_in_progress(repo_path: &Path) -> bool {
-        repo_path.join(".git/CHERRY_PICK_HEAD").exists()
+        resolve_git_dir(repo_path).is_some_and(|dir| dir.join("CHERRY_PICK_HEAD").exists())
     }
 
     fn detect_cherry_pick_head(repo_path: &Path) -> Option<String> {
@@ -8147,7 +8155,7 @@ impl CliGitHandler {
     }
 
     fn is_revert_in_progress(repo_path: &Path) -> bool {
-        repo_path.join(".git/REVERT_HEAD").exists()
+        resolve_git_dir(repo_path).is_some_and(|dir| dir.join("REVERT_HEAD").exists())
     }
 
     fn detect_revert_head(repo_path: &Path) -> Option<String> {

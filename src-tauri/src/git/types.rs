@@ -1462,7 +1462,6 @@ pub enum PullState {
     Divergent,
     NoUpstream,
     DetachedHead,
-    BlockedDirtyWorktree,
     OperationInProgress,
 }
 
@@ -1500,6 +1499,24 @@ pub struct PullAnalysis {
 pub struct PullStrategyRequest {
     pub repo_path: String,
     pub strategy: PullStrategy,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PullOutcome {
+    Integrated,
+    Conflicts,
+    PullFailed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullResult {
+    #[serde(flatten)]
+    pub operation: OperationResult,
+    pub outcome: PullOutcome,
+    pub restore: Option<super::cli::quick_pull::RestoreOutcome>,
+    pub stash_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

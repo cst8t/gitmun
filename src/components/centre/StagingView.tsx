@@ -940,7 +940,7 @@ export function StagingView({
       })));
     }
 
-    if ((mergeInProgress || rebaseInProgress || cherryPickInProgress || revertInProgress) && conflictedFiles.length > 0) {
+    if (conflictedFiles.length > 0) {
       rows.push({ type: "section", key: "section:conflicts", section: "conflicts" });
       rows.push(...conflictedFiles.map((file, index) => ({
         type: "conflict" as const,
