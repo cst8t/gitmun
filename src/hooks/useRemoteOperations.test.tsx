@@ -201,7 +201,7 @@ describe("useRemoteOperations", () => {
     await act(async () => {
       await result.current.pull();
     });
-    expect(mocks.pullWithStrategy).toHaveBeenCalledWith("ff-only");
+    expect(mocks.pullWithStrategy).toHaveBeenCalledWith("ff-only", false, {state: "behind_only"}, expect.any(Function));
     expect(onFetchAttemptComplete).toHaveBeenCalledWith("/repo");
 
     onFetchAttemptComplete.mockClear();
@@ -372,5 +372,88 @@ describe("branch remote operations", () => {
     await act(async () => { await result.current.pullBranch(mainBranch); });
     expect(result.current.divergentPullAnalysis).toMatchObject({state: "divergent"});
     expect(mocks.pullBranch).not.toHaveBeenCalled();
+  });
+  it("asks before stashing dirty changes and waits for strategy selection", async () => {
+    const analysis = {state: "divergent", hasWorkingTreeChanges: true, currentBranch: "main", upstreamBranch: "origin/main"};
+    mocks.analyzePull.mockResolvedValue(analysis);
+    mocks.pullWithStrategy.mockResolvedValue({outcome: "integrated", restore: "restored", message: "Pulled", backendUsed: "git-cli"});
+    const {result} = renderHook(() => useRemoteOperations(branchOptions()));
+    await act(async () => { await result.current.pull(); });
+    expect(mocks.analyzePull).toHaveBeenCalledWith("/repo", true);
+    expect(result.current.quickPullAnalysis).toEqual(analysis);
+    expect(mocks.pullWithStrategy).not.toHaveBeenCalled();
+    await act(async () => { await result.current.chooseQuickPull(true); });
+    expect(result.current.divergentPullAnalysis).toEqual(analysis);
+    expect(mocks.pullWithStrategy).not.toHaveBeenCalled();
+    await act(async () => { await result.current.confirmDivergentPull("rebase"); });
+    expect(mocks.pullWithStrategy).toHaveBeenCalledWith("rebase", true, analysis, expect.any(Function));
+  });
+
+  it("allows a normal pull with local changes", async () => {
+    const analysis = {state: "behind_only", hasWorkingTreeChanges: true, currentBranch: "main", upstreamBranch: "origin/main"};
+    mocks.analyzePull.mockResolvedValue(analysis);
+    mocks.pullWithStrategy.mockResolvedValue({outcome: "integrated", restore: null, message: "Pulled", backendUsed: "git-cli"});
+    const {result} = renderHook(() => useRemoteOperations(branchOptions()));
+    await act(async () => { await result.current.pull(); });
+    await act(async () => { await result.current.chooseQuickPull(false); });
+    expect(mocks.pullWithStrategy).toHaveBeenCalledWith("ff-only", false, analysis, expect.any(Function));
+  });
+
+  it.each(["up_to_date", "ahead_only", "no_upstream", "operation_in_progress", "detached_head"])(
+    "does not offer Quick Pull for a dirty %s branch", async state => {
+      mocks.analyzePull.mockResolvedValue({state, hasWorkingTreeChanges: true});
+      const {result} = renderHook(() => useRemoteOperations(branchOptions()));
+      await act(async () => { await result.current.pull(); });
+      expect(result.current.quickPullAnalysis).toBeNull();
+      expect(mocks.pullWithStrategy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("cancels either prompt without starting a pull", async () => {
+    mocks.analyzePull.mockResolvedValue({state: "divergent", hasWorkingTreeChanges: true});
+    const {result} = renderHook(() => useRemoteOperations(branchOptions()));
+    await act(async () => { await result.current.pull(); });
+    act(() => result.current.cancelQuickPull());
+    expect(result.current.quickPullAnalysis).toBeNull();
+    await act(async () => { await result.current.pull(); });
+    await act(async () => { await result.current.chooseQuickPull(true); });
+    act(() => result.current.cancelDivergentPull());
+    expect(result.current.divergentPullAnalysis).toBeNull();
+    expect(mocks.pullWithStrategy).not.toHaveBeenCalled();
+  });
+
+  it("reuses the successful upstream fetch after a rejected push", async () => {
+    mocks.fetchRemote.mockResolvedValue({backendUsed: "git-cli"});
+    mocks.analyzePull.mockResolvedValue({state: "behind_only", hasWorkingTreeChanges: true});
+    const {result} = renderHook(() => useRemoteOperations(branchOptions()));
+    await act(async () => { await result.current.pushRejectedIntegrate(); });
+    expect(mocks.fetchRemote).toHaveBeenCalledWith("/repo", "origin");
+    expect(mocks.analyzePull).toHaveBeenCalledWith("/repo", false);
+    expect(result.current.quickPullAnalysis).not.toBeNull();
+  });
+
+  it("locks the pull while restoring and distinguishes restoration failure from integration failure", async () => {
+    const options = branchOptions();
+    let complete!: (result: unknown) => void;
+    const pending = new Promise(resolve => { complete = resolve; });
+    mocks.analyzePull.mockResolvedValue({state: "behind_only", hasWorkingTreeChanges: true});
+    mocks.pullWithStrategy.mockImplementationOnce((strategy, quick, analysis, onStage) => {
+      onStage("restoring");
+      return pending;
+    });
+    const {result} = renderHook(() => useRemoteOperations(options));
+    await act(async () => { await result.current.pull(); });
+    let pull: Promise<void>;
+    act(() => { pull = result.current.chooseQuickPull(true); });
+    expect(result.current.pullStage).toBe("restoring");
+    await act(async () => { await result.current.pull(); });
+    expect(mocks.analyzePull).toHaveBeenCalledOnce();
+    await act(async () => {
+      complete({outcome: "integrated", restore: "restore_failed", stashOid: "abc", backendUsed: "git-cli"});
+      await pull;
+    });
+    expect(result.current.pullStage).toBeNull();
+    expect(options.showToast).toHaveBeenCalledWith(expect.stringContaining("Pull complete"), "error");
+    expect(mocks.appendResultLog).toHaveBeenCalledWith("error", expect.stringContaining("could not be restored"), "git-cli", undefined, "abc");
   });
 });

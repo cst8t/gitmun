@@ -334,6 +334,11 @@ describe("StagingView file tree", () => {
     expect(onStopAiConflictBatchFailure).toHaveBeenCalledOnce();
   });
 
+  it("shows conflicts from stash restoration without an integration operation", () => {
+    renderStagingView({conflictedFiles: [{path: "src/notes.ts", conflictType: "both_modified"}]});
+    expect(screen.getByText("src/notes.ts").closest(".staging__conflict-row")).not.toBeNull();
+  });
+
   it("shows clear progress while waiting for an AI conflict proposal", async () => {
     const conflict = {path: "src/report.ts", conflictType: "both_modified"};
     const onCancelAiConflict = vi.fn();

@@ -269,7 +269,12 @@ describe("repository shell actions", () => {
     const handlers = operations();
     vi.mocked(ask).mockResolvedValueOnce(true);
     handlers.handleFetch.mockResolvedValueOnce(success);
-    await runRepositoryAction({action: "update", path: "/repo"}, handlers);
+    await runRepositoryAction({action: "update", path: "/repo"}, {
+      ...handlers,
+      currentBranchInfo: {name: "main", isCurrent: true, isRemote: false, upstream: "upstream/main", upstreamStatus: "tracked", ahead: 0, behind: 1},
+    });
+    expect(handlers.handleFetch).toHaveBeenCalledWith("upstream");
+    if (success) expect(handlers.handlePull).toHaveBeenCalledWith(true);
     expect(handlers.handleFetch).toHaveBeenCalledOnce();
     expect(handlers.handlePull).toHaveBeenCalledTimes(success ? 1 : 0);
   });

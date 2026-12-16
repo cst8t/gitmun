@@ -1,3 +1,4 @@
+use crate::git::cli::{CliGitHandler, resolve_git_dir, quick_pull};
 use crate::git::types::{
     BranchPullResult, PullBranchRequest, CloneRequest, CommitAttemptResult, CommitDetails, CommitDetailsRequest, CommitFileItem,
     CommitFilesRequest, CommitMarkers, CommitMessageRecovery, CommitProgressEvent, CommitRequest,
@@ -5,7 +6,7 @@ use crate::git::types::{
     FileDiff, FileRequest, GitHookAttemptResult, GitIdentity, HunkStageRequest, IdentityRequest,
     ImportPatchRequest, LocalCopyDestinationMode, LocalCopyError, LocalCopyMode, LocalCopyProgress,
     LocalCopyProgressPhase, LocalCopyRequest, LocalCopyResult, LocalCopyWarning, NumstatRequest,
-    NumstatResult, OperationResult, PullAnalysis, PullStrategyRequest, PushRequest, PushResult,
+    NumstatResult, OperationResult, PullAnalysis, PullResult, PullStrategyRequest, PushRequest, PushResult,
     RepoRequest, RepoStatus, SetIdentityRequest, SshAllowedSignerStatus, StageFilesRequest,
     StashEntry, StashPushRequest, StashRequest, SubmoduleActionRequest, SubmoduleApplyRequest,
     SubmoduleRemotePreview,
@@ -68,29 +69,6 @@ fn parse_repo_description(description: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
-}
-
-fn resolve_git_dir(repo_path: &Path) -> Option<PathBuf> {
-    let dot_git = repo_path.join(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git);
-    }
-    if !dot_git.is_file() {
-        return None;
-    }
-
-    let gitdir = std::fs::read_to_string(&dot_git).ok()?;
-    let path = gitdir.trim().strip_prefix("gitdir:")?.trim();
-    if path.is_empty() {
-        return None;
-    }
-
-    let path = PathBuf::from(path);
-    if path.is_absolute() {
-        Some(path)
-    } else {
-        Some(repo_path.join(path))
-    }
 }
 
 #[cfg(test)]
@@ -2895,32 +2873,81 @@ pub async fn pull_changes(
     .map_err(|e| e.to_string())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysePullRequest {
+    repo_path: String,
+    fetch_first: bool,
+}
+
 #[tauri::command]
-pub fn analyze_pull(
-    request: RepoRequest,
-    state: tauri::State<'_, AppState>,
-) -> Result<PullAnalysis, String> {
-    state
-        .git_service
-        .analyze_pull(request)
-        .map_err(|error| error.to_string())
+pub async fn analyze_pull(request: AnalysePullRequest) -> Result<PullAnalysis, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        CliGitHandler::new().analyse_current_pull(&request.repo_path, request.fetch_first)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentPullRequest {
+    #[serde(flatten)]
+    pull: PullStrategyRequest,
+    quick_pull: bool,
+    expected_branch: String,
+    expected_upstream: String,
 }
 
 #[tauri::command]
 pub async fn pull_with_strategy(
-    request: PullStrategyRequest,
+    request: CurrentPullRequest,
     skip_hooks: bool,
     on_progress: tauri::ipc::Channel<CommitProgressEvent>,
-    app: tauri::AppHandle,
-) -> Result<GitHookAttemptResult<OperationResult>, String> {
+    stage_progress: tauri::ipc::Channel<String>,
+) -> Result<GitHookAttemptResult<PullResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<AppState>()
-            .git_service
-            .pull_with_strategy_with_progress(
-                request,
-                skip_hooks,
-                Arc::new(move |event| drop(on_progress.send(event))),
-            )
+        CliGitHandler::new().quick_pull_with_progress(
+            &request.pull,
+            request.quick_pull,
+            &request.expected_branch,
+            &request.expected_upstream,
+            skip_hooks,
+            Arc::new(move |event| drop(on_progress.send(event))),
+            &|stage| drop(stage_progress.send(stage.to_owned())),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn inspect_quick_pull(repo_path: String) -> Result<Option<quick_pull::Recovery>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&repo_path);
+        if !resolve_git_dir(path).is_some_and(|dir| dir.join(quick_pull::JOURNAL_NAME).exists()) {
+            return Ok(None);
+        }
+        let _lock = CliGitHandler::lock_stashes(path)?;
+        quick_pull::inspect(path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn decide_quick_pull(
+    repo_path: String,
+    id: String,
+    restore: bool,
+) -> Result<quick_pull::RestoreOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&repo_path);
+        let _lock = CliGitHandler::lock_stashes(path)?;
+        quick_pull::decide(path, &id, restore)
     })
     .await
     .map_err(|e| e.to_string())?

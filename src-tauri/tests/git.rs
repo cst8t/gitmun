@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
-use gitmun_lib::git::cli::CliGitHandler;
+use gitmun_lib::git::cli::{CliGitHandler, quick_pull};
 use gitmun_lib::git::error_interpretation::GitErrorCategory;
 use gitmun_lib::git::gix_handler::GixGitHandler;
 use gitmun_lib::git::handler::GitOperationHandler;
@@ -13,7 +13,7 @@ use gitmun_lib::git::types::{
     CommitProgressEvent, CommitRefKind, CommitRequest, CreateBranchRequest, DeleteBranchRequest,
     ExportCommitPatchRequest, ExportPatchFileSelection, ExportPatchRequest, ExportPatchScope,
     FileRequest, FileEntryKind, GitHookAttemptResult, IdentityField, IdentityRequest, IdentityScope, ImportPatchRequest,
-    MergeRequest, PullStrategy, PullStrategyRequest, PushFailureKind, PushRequest, RebaseRequest,
+    MergeRequest, PullOutcome, PullResult, PullStrategy, PullStrategyRequest, PushFailureKind, PushRequest, RebaseRequest,
     RepoRequest, RepoStatus, ResetMode, ResetRequest, SetBranchUpstreamRequest, SetIdentityRequest,
     SshAllowedSignerReason, StageFilesRequest, StashPushRequest, SubmoduleActionRequest, SubmoduleApplyRequest,
     SubmoduleRemotePreview, SubmoduleState, UnversionedItemKind,
@@ -4626,7 +4626,7 @@ fn analyze_pull_reports_divergent() {
 }
 
 #[test]
-fn analyze_pull_blocks_dirty_worktree() {
+fn analyze_pull_reports_dirty_worktree_without_hiding_branch_state() {
     let (_remote, local) = init_remote_with_clone();
     write_file(local.path(), "seed.txt", "changed");
 
@@ -4637,7 +4637,7 @@ fn analyze_pull_blocks_dirty_worktree() {
     assert!(analysis.has_working_tree_changes);
     assert!(matches!(
         analysis.state,
-        gitmun_lib::git::types::PullState::BlockedDirtyWorktree
+        gitmun_lib::git::types::PullState::UpToDate
     ));
 }
 
@@ -5443,5 +5443,587 @@ fn branch_operations_reject_invalid_and_checked_out_targets() {
             .unwrap_err()
             .to_string()
             .contains("GITMUN_BRANCH_CHECKED_OUT")
+    );
+}
+
+fn quick_pull_request(local: &TempDir, strategy: PullStrategy) -> PullStrategyRequest {
+    PullStrategyRequest {
+        repo_path: local.path().to_string_lossy().into_owned(),
+        strategy,
+    }
+}
+
+fn run_current_pull(
+    local: &TempDir,
+    strategy: PullStrategy,
+    quick: bool,
+) -> gitmun_lib::git::error::GitResult<GitHookAttemptResult<PullResult>> {
+    handler().quick_pull_with_progress(
+        &quick_pull_request(local, strategy),
+        quick,
+        "main",
+        "origin/main",
+        false,
+        Arc::new(|_| {}),
+        &|_| {},
+    )
+}
+
+fn quick_pull_fixture() -> (TempDir, TempDir, TempDir) {
+    let (remote, local) = init_remote_with_clone();
+    let peer = clone_test_remote(&remote);
+    write_file(peer.path(), "incoming.txt", "incoming\n");
+    git(peer.path(), &["add", "incoming.txt"]);
+    git(peer.path(), &["commit", "-m", "incoming"]);
+    git(peer.path(), &["push", "origin", "main"]);
+    git(local.path(), &["fetch", "origin"]);
+    (remote, local, peer)
+}
+
+#[test]
+fn quick_pull_restores_index_worktree_and_untracked_files() {
+    let (_remote, local, peer) = quick_pull_fixture();
+    write_file(local.path(), "older.txt", "older stash\n");
+    git(
+        local.path(),
+        &["stash", "push", "--include-untracked", "-m", "older"],
+    );
+    let older_stash = git_stdout(local.path(), &["rev-parse", "refs/stash"]);
+    write_file(local.path(), "seed.txt", "staged\n");
+    git(local.path(), &["add", "seed.txt"]);
+    write_file(local.path(), "seed.txt", "staged and unstaged\n");
+    write_file(local.path(), "untracked.txt", "untracked\n");
+    fs::write(local.path().join(".git/info/exclude"), "ignored.txt\n").unwrap();
+    write_file(local.path(), "ignored.txt", "ignored\n");
+
+    let stages = Mutex::new(Vec::new());
+    let result = handler()
+        .quick_pull_with_progress(
+            &quick_pull_request(&local, PullStrategy::FfOnly),
+            true,
+            "main",
+            "origin/main",
+            false,
+            Arc::new(|_| {}),
+            &|stage| stages.lock().unwrap().push(stage.to_owned()),
+        )
+        .expect("quick pull");
+    assert_eq!(
+        *stages.lock().unwrap(),
+        ["stashing", "pulling", "restoring"]
+    );
+    let wire = serde_json::to_value(&result).unwrap();
+    assert_eq!(wire["result"]["outcome"], "integrated");
+    assert_eq!(wire["result"]["backendUsed"], "git-cli");
+    assert_eq!(wire["result"]["restore"], "restored");
+    assert!(wire["result"]["stashOid"].is_string());
+    assert!(
+        matches!(result, GitHookAttemptResult::Completed { ref result, .. }
+        if result.outcome == PullOutcome::Integrated
+            && result.restore == Some(quick_pull::RestoreOutcome::Restored))
+    );
+    assert_eq!(head_hash(local.path()), head_hash(peer.path()));
+    assert_eq!(git_stdout(local.path(), &["show", ":seed.txt"]), "staged");
+    assert_eq!(read_file(local.path(), "seed.txt"), "staged and unstaged\n");
+    assert_eq!(read_file(local.path(), "untracked.txt"), "untracked\n");
+    assert_eq!(read_file(local.path(), "ignored.txt"), "ignored\n");
+    assert_eq!(
+        git_stdout(local.path(), &["rev-parse", "refs/stash"]),
+        older_stash
+    );
+    assert_eq!(
+        git_stdout(local.path(), &["stash", "list", "--format=%H"])
+            .lines()
+            .count(),
+        1
+    );
+    assert!(quick_pull::inspect(local.path()).unwrap().is_none());
+}
+
+#[test]
+fn quick_pull_keeps_stash_when_restoration_conflicts() {
+    let (remote, local) = init_remote_with_clone();
+    let peer = clone_test_remote(&remote);
+    write_file(peer.path(), "seed.txt", "remote\n");
+    git(peer.path(), &["add", "seed.txt"]);
+    git(peer.path(), &["commit", "-m", "remote"]);
+    git(peer.path(), &["push", "origin", "main"]);
+    git(local.path(), &["fetch", "origin"]);
+    write_file(local.path(), "seed.txt", "local\n");
+
+    let result = run_current_pull(&local, PullStrategy::FfOnly, true)
+        .expect("quick pull with restoration conflict");
+    assert!(
+        matches!(result, GitHookAttemptResult::Completed { ref result, .. }
+        if result.outcome == PullOutcome::Integrated
+            && result.restore == Some(quick_pull::RestoreOutcome::RestoreFailed))
+    );
+    assert_eq!(head_hash(local.path()), head_hash(peer.path()));
+    assert!(!git_stdout(local.path(), &["stash", "list", "--format=%H"]).is_empty());
+    assert_eq!(
+        handler()
+            .get_repo_status(&repo_request(&local))
+            .unwrap()
+            .conflicted_files
+            .len(),
+        1
+    );
+    let pending = quick_pull::inspect(local.path())
+        .unwrap()
+        .expect("pending recovery");
+    assert!(pending.interrupted);
+    assert!(!pending.can_restore);
+}
+
+#[test]
+fn normal_pull_accepts_non_overlapping_local_changes() {
+    let (_remote, local, peer) = quick_pull_fixture();
+    write_file(local.path(), "seed.txt", "local\n");
+    let result = run_current_pull(&local, PullStrategy::FfOnly, false).expect("normal pull");
+    assert!(
+        matches!(result, GitHookAttemptResult::Completed { ref result, .. }
+        if result.outcome == PullOutcome::Integrated && result.restore.is_none())
+    );
+    assert_eq!(head_hash(local.path()), head_hash(peer.path()));
+    assert_eq!(read_file(local.path(), "seed.txt"), "local\n");
+    assert!(git_stdout(local.path(), &["stash", "list"]).is_empty());
+}
+
+#[test]
+fn quick_pull_preserves_changes_through_merge_and_rebase() {
+    for strategy in [PullStrategy::Merge, PullStrategy::Rebase] {
+        let (_remote, local, _peer) = quick_pull_fixture();
+        write_file(local.path(), "local-commit.txt", "local commit\n");
+        git(local.path(), &["add", "local-commit.txt"]);
+        git(local.path(), &["commit", "-m", "local commit"]);
+        write_file(local.path(), "seed.txt", "staged\n");
+        git(local.path(), &["add", "seed.txt"]);
+        write_file(local.path(), "seed.txt", "worktree\n");
+
+        let result = run_current_pull(&local, strategy, true).expect("quick pull with divergence");
+        assert!(
+            matches!(result, GitHookAttemptResult::Completed { ref result, .. }
+        if result.outcome == PullOutcome::Integrated
+            && result.restore == Some(quick_pull::RestoreOutcome::Restored))
+        );
+        assert_eq!(read_file(local.path(), "incoming.txt"), "incoming\n");
+        assert_eq!(
+            read_file(local.path(), "local-commit.txt"),
+            "local commit\n"
+        );
+        assert_eq!(git_stdout(local.path(), &["show", ":seed.txt"]), "staged");
+        assert_eq!(read_file(local.path(), "seed.txt"), "worktree\n");
+        assert!(git_stdout(local.path(), &["stash", "list"]).is_empty());
+    }
+}
+
+#[test]
+fn quick_pull_recovers_after_merge_abort_and_rebase_completion() {
+    for strategy in [PullStrategy::Merge, PullStrategy::Rebase] {
+        let rebase = matches!(strategy, PullStrategy::Rebase);
+        let (remote, local) = init_remote_with_clone();
+        let peer = clone_test_remote(&remote);
+        write_file(local.path(), "seed.txt", "local commit\n");
+        git(local.path(), &["add", "seed.txt"]);
+        git(local.path(), &["commit", "-m", "local"]);
+        write_file(peer.path(), "seed.txt", "remote commit\n");
+        git(peer.path(), &["add", "seed.txt"]);
+        git(peer.path(), &["commit", "-m", "remote"]);
+        git(peer.path(), &["push", "origin", "main"]);
+        git(local.path(), &["fetch", "origin"]);
+        write_file(local.path(), "local-untracked.txt", "saved\n");
+
+        let result = run_current_pull(&local, strategy, true).expect("quick pull conflict");
+        assert!(
+            matches!(result, GitHookAttemptResult::Completed { ref result, .. }
+        if result.outcome == PullOutcome::Conflicts
+            && result.restore == Some(quick_pull::RestoreOutcome::Retained))
+        );
+        assert!(quick_pull::inspect(local.path()).unwrap().is_none());
+        assert!(!git_stdout(local.path(), &["stash", "list"]).is_empty());
+        if rebase {
+            write_file(local.path(), "seed.txt", "resolved\n");
+            git(local.path(), &["add", "seed.txt"]);
+            git(
+                local.path(),
+                &["-c", "core.editor=true", "rebase", "--continue"],
+            );
+        } else {
+            handler()
+                .merge_abort(&repo_request(&local))
+                .expect("abort merge");
+        }
+        let pending = quick_pull::inspect(local.path())
+            .unwrap()
+            .expect("pending recovery");
+        assert!(pending.can_restore);
+        quick_pull::decide(local.path(), &pending.id, true)
+            .expect("restore after integration ends");
+        assert_eq!(read_file(local.path(), "local-untracked.txt"), "saved\n");
+        assert!(git_stdout(local.path(), &["stash", "list"]).is_empty());
+    }
+}
+
+#[test]
+fn pull_analysis_fetches_the_configured_upstream_before_classifying() {
+    let (remote, local) = init_remote_with_clone();
+    let peer = clone_test_remote(&remote);
+    write_file(peer.path(), "incoming.txt", "incoming\n");
+    git(peer.path(), &["add", "incoming.txt"]);
+    git(peer.path(), &["commit", "-m", "incoming"]);
+    git(peer.path(), &["push", "origin", "main"]);
+    git(local.path(), &["remote", "rename", "origin", "upstream"]);
+    write_file(local.path(), "seed.txt", "local\n");
+    let path = local.path().to_string_lossy();
+
+    let cached = handler()
+        .analyse_current_pull(&path, false)
+        .expect("cached analysis");
+    assert_eq!(cached.behind, 0);
+    let fetched = handler()
+        .analyse_current_pull(&path, true)
+        .expect("fetched analysis");
+    assert_eq!(fetched.behind, 1);
+    assert!(fetched.has_working_tree_changes);
+    assert!(matches!(
+        fetched.state,
+        gitmun_lib::git::types::PullState::BehindOnly
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn quick_pull_restores_changes_after_hook_rejection_before_retry() {
+    let (_remote, local, _peer) = quick_pull_fixture();
+    write_file(local.path(), "local-commit.txt", "local commit\n");
+    git(local.path(), &["add", "local-commit.txt"]);
+    git(local.path(), &["commit", "-m", "local commit"]);
+    write_file(local.path(), "seed.txt", "local changes\n");
+    install_hook(local.path(), "pre-merge-commit", "#!/bin/sh\nexit 1\n");
+    let request = quick_pull_request(&local, PullStrategy::Merge);
+    let result = handler()
+        .quick_pull_with_progress(
+            &request,
+            true,
+            "main",
+            "origin/main",
+            false,
+            Arc::new(|_| {}),
+            &|_| {},
+        )
+        .expect("rejected pull");
+    assert!(matches!(
+        result,
+        GitHookAttemptResult::HookRejected {
+            bypass_supported: true,
+            ..
+        }
+    ));
+    assert_eq!(read_file(local.path(), "seed.txt"), "local changes\n");
+    assert!(git_stdout(local.path(), &["stash", "list"]).is_empty());
+    let result = handler()
+        .quick_pull_with_progress(
+            &request,
+            true,
+            "main",
+            "origin/main",
+            true,
+            Arc::new(|_| {}),
+            &|_| {},
+        )
+        .expect("pull after bypass");
+    assert!(
+        matches!(result, GitHookAttemptResult::Completed { ref result, .. }
+        if result.outcome == PullOutcome::Integrated
+            && result.restore == Some(quick_pull::RestoreOutcome::Restored))
+    );
+    assert_eq!(read_file(local.path(), "seed.txt"), "local changes\n");
+    assert!(git_stdout(local.path(), &["stash", "list"]).is_empty());
+}
+
+#[test]
+fn quick_pull_recovery_is_scoped_to_linked_worktree() {
+    let (_remote, local, _peer) = quick_pull_fixture();
+    let parent = TempDir::new().expect("worktree parent");
+    let worktree = parent.path().join("linked");
+    git(
+        local.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "linked",
+            worktree.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    write_file(&worktree, "seed.txt", "linked changes\n");
+    let recovery = quick_pull::begin(&worktree, "linked").expect("stash in linked worktree");
+    assert!(quick_pull::inspect(local.path()).unwrap().is_none());
+    let pending = quick_pull::inspect(&worktree)
+        .unwrap()
+        .expect("linked recovery");
+    assert_eq!(pending.id, recovery.id);
+    assert!(pending.can_restore);
+    quick_pull::decide(&worktree, &pending.id, true).expect("restore linked changes");
+    assert_eq!(read_file(&worktree, "seed.txt"), "linked changes\n");
+    assert!(quick_pull::inspect(&worktree).unwrap().is_none());
+}
+
+#[test]
+fn quick_pull_revalidates_branch_before_stashing() {
+    let (_remote, local, _peer) = quick_pull_fixture();
+    write_file(local.path(), "seed.txt", "local changes\n");
+    let original_head = head_hash(local.path());
+    let result = handler().quick_pull_with_progress(
+        &quick_pull_request(&local, PullStrategy::FfOnly),
+        true,
+        "other",
+        "origin/main",
+        false,
+        Arc::new(|_| {}),
+        &|_| {},
+    );
+    assert!(result.is_err());
+    assert_eq!(head_hash(local.path()), original_head);
+    assert_eq!(read_file(local.path(), "seed.txt"), "local changes\n");
+    assert!(git_stdout(local.path(), &["stash", "list"]).is_empty());
+}
+
+#[test]
+fn pull_analysis_does_not_change_local_files_when_fetch_fails() {
+    let (_remote, local) = init_remote_with_clone();
+    git(
+        local.path(),
+        &["remote", "set-url", "origin", "/nonexistent/gitmun-remote"],
+    );
+    write_file(local.path(), "seed.txt", "local changes\n");
+    let original_head = head_hash(local.path());
+    let result = handler().analyse_current_pull(&local.path().to_string_lossy(), true);
+    assert!(result.is_err());
+    assert_eq!(head_hash(local.path()), original_head);
+    assert_eq!(read_file(local.path(), "seed.txt"), "local changes\n");
+    assert!(git_stdout(local.path(), &["stash", "list"]).is_empty());
+}
+
+#[test]
+fn quick_pull_restores_its_stash_after_another_stash_is_created() {
+    let dir = init_repo();
+    write_file(dir.path(), "first.txt", "quick pull changes\n");
+    let recovery = quick_pull::begin(dir.path(), "main").expect("quick pull stash");
+    write_file(dir.path(), "second.txt", "other changes\n");
+    git(
+        dir.path(),
+        &["stash", "push", "--include-untracked", "-m", "other"],
+    );
+    let other_oid = git_stdout(dir.path(), &["rev-parse", "refs/stash"]);
+    quick_pull::decide(dir.path(), &recovery.id, true).expect("restore quick pull stash");
+    assert_eq!(read_file(dir.path(), "first.txt"), "quick pull changes\n");
+    assert_eq!(
+        git_stdout(dir.path(), &["rev-parse", "refs/stash"]),
+        other_oid
+    );
+    assert_eq!(
+        git_stdout(dir.path(), &["stash", "list", "--format=%H"])
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn quick_pull_missing_stash_never_restores_or_drops_another_stash() {
+    let dir = init_repo();
+    write_file(dir.path(), "first.txt", "quick pull changes\n");
+    let recovery = quick_pull::begin(dir.path(), "main").expect("quick pull stash");
+    git(dir.path(), &["stash", "drop", "stash@{0}"]);
+    write_file(dir.path(), "second.txt", "other changes\n");
+    git(
+        dir.path(),
+        &["stash", "push", "--include-untracked", "-m", "other"],
+    );
+    let other_oid = git_stdout(dir.path(), &["rev-parse", "refs/stash"]);
+    let pending = quick_pull::inspect(dir.path())
+        .unwrap()
+        .expect("pending recovery");
+    assert!(!pending.can_restore);
+    quick_pull::decide(dir.path(), &recovery.id, true).expect("refuse restore");
+    assert_eq!(
+        git_stdout(dir.path(), &["rev-parse", "refs/stash"]),
+        other_oid
+    );
+    assert!(!dir.path().join("second.txt").exists());
+}
+
+#[test]
+fn quick_pull_restores_deleted_renamed_and_binary_files() {
+    let (remote, local) = init_remote_with_clone();
+    write_file(local.path(), "deleted.txt", "delete me\n");
+    write_file(local.path(), "rename-source.txt", "rename me\n");
+    fs::write(local.path().join("binary.dat"), [0, 1, 2, 3]).unwrap();
+    git(
+        local.path(),
+        &["add", "deleted.txt", "rename-source.txt", "binary.dat"],
+    );
+    git(local.path(), &["commit", "-m", "fixtures"]);
+    git(local.path(), &["push", "origin", "main"]);
+    let peer = clone_test_remote(&remote);
+    write_file(peer.path(), "incoming.txt", "incoming\n");
+    git(peer.path(), &["add", "incoming.txt"]);
+    git(peer.path(), &["commit", "-m", "incoming"]);
+    git(peer.path(), &["push", "origin", "main"]);
+    git(local.path(), &["fetch", "origin"]);
+    fs::remove_file(local.path().join("deleted.txt")).unwrap();
+    git(local.path(), &["add", "deleted.txt"]);
+    git(
+        local.path(),
+        &["mv", "rename-source.txt", "rename-target.txt"],
+    );
+    fs::write(local.path().join("binary.dat"), [0, 9, 8, 7]).unwrap();
+    let result = run_current_pull(&local, PullStrategy::FfOnly, true).expect("quick pull");
+    assert!(
+        matches!(result, GitHookAttemptResult::Completed { ref result, .. }
+        if result.outcome == PullOutcome::Integrated
+            && result.restore == Some(quick_pull::RestoreOutcome::Restored))
+    );
+    assert!(!local.path().join("deleted.txt").exists());
+    assert!(!local.path().join("rename-source.txt").exists());
+    assert_eq!(read_file(local.path(), "rename-target.txt"), "rename me\n");
+    assert_eq!(
+        fs::read(local.path().join("binary.dat")).unwrap(),
+        [0, 9, 8, 7]
+    );
+    assert_eq!(
+        git_stdout(local.path(), &["diff", "--cached", "--name-status"]),
+        "D\tdeleted.txt\nR100\trename-source.txt\trename-target.txt"
+    );
+}
+
+#[test]
+fn normal_pull_rejects_overlapping_changes_without_modifying_them() {
+    let (remote, local) = init_remote_with_clone();
+    let peer = clone_test_remote(&remote);
+    write_file(peer.path(), "seed.txt", "remote\n");
+    git(peer.path(), &["add", "seed.txt"]);
+    git(peer.path(), &["commit", "-m", "remote"]);
+    git(peer.path(), &["push", "origin", "main"]);
+    git(local.path(), &["fetch", "origin"]);
+    write_file(local.path(), "seed.txt", "local\n");
+    let head = head_hash(local.path());
+    let result = run_current_pull(&local, PullStrategy::FfOnly, false);
+    assert!(result.is_err());
+    assert_eq!(head_hash(local.path()), head);
+    assert_eq!(read_file(local.path(), "seed.txt"), "local\n");
+    assert!(git_stdout(local.path(), &["stash", "list"]).is_empty());
+}
+
+#[test]
+fn quick_pull_restores_changes_when_pull_fetch_fails() {
+    let (_remote, local, _peer) = quick_pull_fixture();
+    git(
+        local.path(),
+        &["remote", "set-url", "origin", "/nonexistent/gitmun-remote"],
+    );
+    write_file(local.path(), "seed.txt", "staged\n");
+    git(local.path(), &["add", "seed.txt"]);
+    write_file(local.path(), "seed.txt", "working\n");
+    let head = head_hash(local.path());
+    let result = run_current_pull(&local, PullStrategy::FfOnly, true).expect("failed pull outcome");
+    assert!(
+        matches!(result, GitHookAttemptResult::Completed { ref result, .. }
+        if result.outcome == PullOutcome::PullFailed
+            && result.restore == Some(quick_pull::RestoreOutcome::Restored))
+    );
+    assert_eq!(head_hash(local.path()), head);
+    assert_eq!(git_stdout(local.path(), &["show", ":seed.txt"]), "staged");
+    assert_eq!(read_file(local.path(), "seed.txt"), "working\n");
+    assert!(git_stdout(local.path(), &["stash", "list"]).is_empty());
+}
+
+#[test]
+fn quick_pull_keeps_untracked_file_when_incoming_file_collides() {
+    let (_remote, local, peer) = quick_pull_fixture();
+    write_file(local.path(), "incoming.txt", "local untracked\n");
+    let result = run_current_pull(&local, PullStrategy::FfOnly, true).expect("restoration outcome");
+    assert!(
+        matches!(result, GitHookAttemptResult::Completed { ref result, .. }
+        if result.outcome == PullOutcome::Integrated
+            && result.restore == Some(quick_pull::RestoreOutcome::RestoreFailed))
+    );
+    assert_eq!(head_hash(local.path()), head_hash(peer.path()));
+    assert_eq!(read_file(local.path(), "incoming.txt"), "incoming\n");
+    let stash = git_stdout(local.path(), &["rev-parse", "refs/stash"]);
+    assert_eq!(
+        git_stdout(local.path(), &["show", &format!("{stash}^3:incoming.txt")]),
+        "local untracked"
+    );
+}
+
+#[test]
+fn quick_pull_rejects_unresolved_conflicts_before_stashing() {
+    let (remote, local) = init_remote_with_clone();
+    git(local.path(), &["switch", "-c", "conflicting"]);
+    write_file(local.path(), "seed.txt", "other\n");
+    git(local.path(), &["add", "seed.txt"]);
+    git(local.path(), &["commit", "-m", "other"]);
+    git(local.path(), &["switch", "main"]);
+    write_file(local.path(), "seed.txt", "main\n");
+    git(local.path(), &["add", "seed.txt"]);
+    git(local.path(), &["commit", "-m", "main"]);
+    let output = Command::new("git")
+        .args(["merge", "conflicting"])
+        .current_dir(local.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    fs::remove_file(local.path().join(".git/MERGE_HEAD")).unwrap();
+    let peer = clone_test_remote(&remote);
+    write_file(peer.path(), "incoming.txt", "incoming\n");
+    git(peer.path(), &["add", "incoming.txt"]);
+    git(peer.path(), &["commit", "-m", "incoming"]);
+    git(peer.path(), &["push", "origin", "main"]);
+    git(local.path(), &["fetch", "origin"]);
+    let head = head_hash(local.path());
+    let result = run_current_pull(&local, PullStrategy::Merge, true);
+    assert!(result.is_err());
+    assert_eq!(head_hash(local.path()), head);
+    assert!(!git_stdout(local.path(), &["diff", "--name-only", "--diff-filter=U"]).is_empty());
+    assert!(git_stdout(local.path(), &["stash", "list"]).is_empty());
+}
+
+#[test]
+fn quick_pull_stops_when_dirty_submodule_cannot_be_stashed() {
+    let submodule = init_repo();
+    write_file(submodule.path(), "tracked.txt", "base\n");
+    git(submodule.path(), &["add", "tracked.txt"]);
+    git(submodule.path(), &["commit", "-m", "submodule fixture"]);
+    let (remote, local) = init_remote_with_clone();
+    git(
+        local.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            submodule.path().to_str().unwrap(),
+            "module",
+        ],
+    );
+    git(local.path(), &["commit", "-m", "add submodule"]);
+    git(local.path(), &["push", "origin", "main"]);
+    let peer = clone_test_remote(&remote);
+    write_file(peer.path(), "incoming.txt", "incoming\n");
+    git(peer.path(), &["add", "incoming.txt"]);
+    git(peer.path(), &["commit", "-m", "incoming"]);
+    git(peer.path(), &["push", "origin", "main"]);
+    git(local.path(), &["fetch", "origin"]);
+    write_file(&local.path().join("module"), "tracked.txt", "dirty\n");
+    let head = head_hash(local.path());
+    let result = run_current_pull(&local, PullStrategy::FfOnly, true);
+    assert!(result.is_err());
+    assert_eq!(head_hash(local.path()), head);
+    assert_eq!(
+        read_file(&local.path().join("module"), "tracked.txt"),
+        "dirty\n"
     );
 }

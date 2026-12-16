@@ -46,6 +46,9 @@ import type {
     RebaseResult,
     OperationResult,
     PullAnalysis,
+    PullResult,
+    QuickPullRecovery,
+    QuickPullRestore,
     PullBranchRequest,
     BranchPullResult,
     PullStrategy,
@@ -351,17 +354,29 @@ export function pullBranch(request: PullBranchRequest): Promise<BranchPullResult
     return invoke<BranchPullResult>("pull_branch", {request});
 }
 
-export function analyzePull(repoPath: string): Promise<PullAnalysis> {
-    return invoke<PullAnalysis>("analyze_pull", {request: {repoPath}});
+export function analyzePull(repoPath: string, fetchFirst = true): Promise<PullAnalysis> {
+    return invoke<PullAnalysis>("analyze_pull", {request: {repoPath, fetchFirst}});
 }
 
 export function pullWithStrategy(
     repoPath: string,
     strategy: PullStrategy,
+    quickPull: boolean,
+    expectedBranch: string,
+    expectedUpstream: string,
     onProgress: Channel<GitHookProgressEvent>,
+    stageProgress: Channel<string>,
     skipHooks = false,
-): Promise<GitHookAttemptResult<OperationResult>> {
-    return invoke<GitHookAttemptResult<OperationResult>>("pull_with_strategy", {request: {repoPath, strategy}, onProgress, skipHooks});
+): Promise<GitHookAttemptResult<PullResult>> {
+    return invoke<GitHookAttemptResult<PullResult>>("pull_with_strategy", {request: {repoPath, strategy, quickPull, expectedBranch, expectedUpstream}, onProgress, stageProgress, skipHooks});
+}
+
+export function inspectQuickPull(repoPath: string): Promise<QuickPullRecovery | null> {
+    return invoke("inspect_quick_pull", {repoPath});
+}
+
+export function decideQuickPull(repoPath: string, id: string, restore: boolean): Promise<QuickPullRestore> {
+    return invoke("decide_quick_pull", {repoPath, id, restore});
 }
 
 export function pushChanges(request: PushRequest, onProgress: Channel<GitHookProgressEvent>, skipHooks = false): Promise<GitHookAttemptResult<PushResult>> {
