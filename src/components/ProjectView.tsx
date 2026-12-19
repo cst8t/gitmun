@@ -83,7 +83,7 @@ import type { ResultLogEntry, ResultLogLevel } from "../utils/resultLog";
 import { appendResultLog } from "../utils/resultLog";
 import type { PlatformType } from "../hooks/usePlatform";
 import type { ToastType } from "../hooks/useToast";
-import { getRemoteActionState, splitUpstreamRef } from "../utils/remoteActionState";
+import { getRemoteActionState } from "../utils/remoteActionState";
 import { displayNameForRepoPath } from "../utils/repoDisplayName";
 import {AiConflictProposalDialog, AiWritingDialog, useAiConflictResolution} from "../features/ai";
 
@@ -108,7 +108,7 @@ function readShowCommitGraphPreference(): boolean {
 }
 
 function isStagingOperationKind(kind: LongRunningOperationKind): kind is StagingOperationKind {
-  return kind === "stage" || kind === "stageAll" || kind === "unstage" || kind === "unstageAll";
+  return kind === "discard" || kind === "stage" || kind === "stageAll" || kind === "unstage" || kind === "unstageAll";
 }
 
 function deriveLocalBranchName(remoteBranchName: string): string | null {
@@ -271,55 +271,10 @@ export async function importPatchWithRecovery(
   }
 }
 
-export async function runRepositoryAction(shellAction: ShellStartupAction, {
-  t, setCentreTab, currentBranch, currentBranchInfo, handleFetch, handlePull, handlePush,
-  openBranchUpstream, refreshAll, onStaged,
-}: {
-  t: TFunction<"projectView">;
-  setCentreTab: (tab: CentreTab) => void;
-  currentBranch: string | null;
-  currentBranchInfo?: BranchInfo;
-  handleFetch: (remote?: string) => Promise<boolean>;
-  handlePull: (alreadyFetched?: boolean) => Promise<void>;
-  handlePush: (mode: "normal") => Promise<void>;
-  openBranchUpstream: (mode: "change" | "repair") => void;
-  refreshAll: () => Promise<unknown>;
-  onStaged: () => void;
-}) {
-  if (shellAction.action === "log") {
-    setCentreTab("log");
-  } else if (shellAction.action === "commit") {
-    setCentreTab("changes");
-  } else if (shellAction.action === "add") {
-    setCentreTab("changes");
-    await invoke("stage_shell_paths", { repoPath: shellAction.path, paths: shellAction.paths ?? [] });
-    await refreshAll();
-    onStaged();
-  } else if (shellAction.action === "update" || shellAction.action === "push") {
-    const isUpdate = shellAction.action === "update";
-    const confirmed = await ask(t(isUpdate ? "shellActions.updateMessage" : "shellActions.pushMessage", {
-      repo: shellAction.path,
-      branch: currentBranch ?? t("shellActions.detached"),
-      upstream: currentBranchInfo?.upstream ?? t("shellActions.noUpstream"),
-    }), {
-      title: t(isUpdate ? "shellActions.updateTitle" : "shellActions.pushTitle"),
-      okLabel: t(isUpdate ? "shellActions.updateTitle" : "shellActions.pushTitle"),
-      cancelLabel: t("actions.cancel"),
-    });
-    if (!confirmed) return;
-    if (!isUpdate) return handlePush("normal");
-    const upstreamRemote = splitUpstreamRef(currentBranchInfo?.upstream)?.remote;
-    if (!await handleFetch(upstreamRemote)) return;
-    if (currentBranchInfo && currentBranchInfo.upstreamStatus !== "tracked") {
-      openBranchUpstream(currentBranchInfo.upstreamStatus === "none" ? "change" : "repair");
-      return;
-    }
-    await handlePull(Boolean(upstreamRemote));
-  }
-}
-
-export type ProjectViewProps = {
+type FullProjectViewProps = {
   shellAction?: ShellStartupAction;
+  initialShellFile?: {path: string; staged: boolean};
+  standaloneChanges?: false;
   onShellActionComplete: () => void;
   /** The active repository path. Changing this key causes a full remount. */
   repoPath: string | null;
@@ -355,6 +310,17 @@ export type ProjectViewProps = {
   isNative: boolean;
   winRadius: number;
 };
+
+type SharedProjectViewProps = Pick<FullProjectViewProps,
+  "repoPath" | "repoDisplayName" | "settingsRevision" | "lastFetchAttemptAt" | "platform" | "showToast" | "appBodyRef" | "confirmRevert" | "onSetConfirmRevert" | "isNative" | "winRadius"
+>;
+
+type StandaloneProjectViewProps = SharedProjectViewProps & {
+  standaloneChanges: true;
+  repoPath: string;
+} & { [K in Exclude<keyof FullProjectViewProps, keyof SharedProjectViewProps | "standaloneChanges">]?: never };
+
+export type ProjectViewProps = FullProjectViewProps | StandaloneProjectViewProps;
 
 export function EmptyRecentRepositories({
   paths,
@@ -411,58 +377,73 @@ export function EmptyRecentRepositories({
   );
 }
 
-export function ProjectView({
-  shellAction,
-  onShellActionComplete,
-  repoPath,
-  repoDisplayName,
-  settingsRevision,
-  lastFetchAttemptAt,
-  onFetchAttemptComplete,
-  platform,
-  showToast,
-  recentRepos,
-  recentRepoDisplayNames,
-  identityOpen,
-  onIdentityToggle,
-  onRepoSelect,
-  onRemoveRecentRepo,
-  onOpenRepoLocation,
-  onOpenExistingClick,
-  onCloneClick,
-  onInitRepoClick,
-  onAboutClick,
-  onSettingsClick,
-  leftPaneWidth,
-  rightPaneWidth,
-  leftPaneCollapsed,
-  onSetLeftPaneCollapsed,
-  draggingPane,
-  onSetDraggingPane,
-  appBodyRef,
-  confirmRevert,
-  onSetConfirmRevert,
-  isNative,
-  winRadius,
-}: ProjectViewProps) {
+export function ProjectView(props: ProjectViewProps) {
+  const {
+    shellAction,
+    initialShellFile,
+    standaloneChanges,
+    onShellActionComplete,
+    repoPath,
+    repoDisplayName,
+    settingsRevision,
+    lastFetchAttemptAt,
+    onFetchAttemptComplete,
+    platform,
+    showToast,
+    recentRepos,
+    recentRepoDisplayNames,
+    identityOpen,
+    onIdentityToggle,
+    onRepoSelect,
+    onRemoveRecentRepo,
+    onOpenRepoLocation,
+    onOpenExistingClick,
+    onCloneClick,
+    onInitRepoClick,
+    onAboutClick,
+    onSettingsClick,
+    leftPaneWidth,
+    rightPaneWidth,
+    leftPaneCollapsed,
+    onSetLeftPaneCollapsed,
+    draggingPane,
+    onSetDraggingPane,
+    appBodyRef,
+    confirmRevert,
+    onSetConfirmRevert,
+    isNative,
+    winRadius,
+  } = props;
   const { t } = useTranslation("projectView");
   const { t: tGitAdvice } = useTranslation("gitAdvice");
-  const emptyStateRecentRepos = !repoPath ? recentRepos.slice(0, 5) : [];
+  const shellError = useCallback((error: unknown) => {
+    const detail = String(error);
+    const code = detail.match(/^(?:Invalid input: )?shell\.(\w+)$/)?.[1];
+    return code ? t(code, {ns: "shell", defaultValue: detail}) : detail;
+  }, [t]);
+  const emptyStateRecentRepos = !standaloneChanges && !repoPath ? recentRepos.slice(0, 5) : [];
   const collapsedRightPaneBonus = leftPaneCollapsed
     ? Math.max(0, leftPaneWidth + 6 - 22)
     : 0;
-  const effectiveRightPaneWidth = rightPaneWidth + collapsedRightPaneBonus;
+  const effectiveRightPaneWidth = (rightPaneWidth ?? 0) + collapsedRightPaneBonus;
 
-  const { status, error: statusError, refresh: refreshStatus } = useGitStatus(repoPath);
-  const { branches, loading: branchesLoading, error: branchesError, refresh: refreshBranches } = useGitBranches(repoPath);
-  const { tags, refresh: refreshTags } = useGitTags(repoPath);
+  const { status, error: statusError, refresh: refreshStatus, indexSnapshot } = useGitStatus(repoPath, standaloneChanges);
+  const reviewedIndexSnapshotRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!standaloneChanges || !indexSnapshot) return;
+    if (reviewedIndexSnapshotRef.current === null) {
+      reviewedIndexSnapshotRef.current = indexSnapshot;
+    }
+  }, [standaloneChanges, indexSnapshot]);
+  const { branches, refresh: refreshBranches } = useGitBranches(repoPath);
+  const { tags, refresh: refreshTags } = useGitTags(standaloneChanges ? null : repoPath);
   const { remotes, refresh: refreshRemotes } = useGitRemotes(repoPath);
-  const { stashes, refresh: refreshStashes } = useGitStashes(repoPath);
+  const { stashes, refresh: refreshStashes } = useGitStashes(standaloneChanges ? null : repoPath);
   const [logScope, setLogScope] = useState<CommitLogScope>("currentCheckout");
   const [autoFetchIntervalMinutes, setAutoFetchIntervalMinutes] = useState(0);
 
-  const [selectedFile, setSelectedFile] = useState<string | null>(null);
-  const [selectedFileStaged, setSelectedFileStaged] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<string | null>(initialShellFile?.path ?? null);
+  const [selectedFileStaged, setSelectedFileStaged] = useState(initialShellFile?.staged ?? false);
   const [selectedUnstagedFiles, setSelectedUnstagedFiles] = useState<Record<string, boolean>>({});
   const [selectedStagedFiles, setSelectedStagedFiles] = useState<Record<string, boolean>>({});
   const [selectedSubmodulePath, setSelectedSubmodulePath] = useState<string | null>(null);
@@ -474,7 +455,7 @@ export function ProjectView({
   const [showNoDiffToolWarning, setShowNoDiffToolWarning] = useState(false);
   const { diff, loading: diffLoading } = useGitDiff(
     repoPath,
-    selectedSubmodulePath || status?.submodules.some(module => module.path === selectedFile) ? null : selectedFile,
+    standaloneChanges || selectedSubmodulePath || status?.submodules.some(module => module.path === selectedFile) ? null : selectedFile,
     selectedFileStaged,
     diffRefreshKey,
   );
@@ -491,8 +472,21 @@ export function ProjectView({
   const [createTagTarget, setCreateTagTarget] = useState<string | null>(null);
   const [createBranchFromTagName, setCreateBranchFromTagName] = useState<string | null>(null);
   const [operationLock, setOperationLock] = useState<LongRunningOperation | null>(null);
+  const [standalonePushPending, setStandalonePushPending] = useState<string | null>(null);
+  const [indexPublishFailed, setIndexPublishFailed] = useState(false);
+  const [standaloneRetrying, setStandaloneRetrying] = useState(false);
+  const standaloneRetryingRef = useRef(false);
   const operationLockRef = useRef<LongRunningOperation | null>(null);
   const nextOperationIdRef = useRef(1);
+  useEffect(() => {
+    if (!standaloneChanges) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/window").then(({getCurrentWindow}) => getCurrentWindow().onCloseRequested(event => {
+      if (operationLockRef.current || standaloneRetryingRef.current) event.preventDefault();
+    })).then(dispose => { if (cancelled) dispose(); else unlisten = dispose; });
+    return () => { cancelled = true; unlisten?.(); };
+  }, [standaloneChanges]);
   const [hookProgress, setHookProgress] = useState<GitHookProgressState | null>(null);
   const [hookRejection, setHookRejection] = useState<(GitHookFailure & {operation: GitHookOperation}) | null>(null);
   const hookDecisionRef = useRef<((skipHooks: boolean) => void) | null>(null);
@@ -574,7 +568,7 @@ export function ProjectView({
     loadMoreError: logLoadMoreError,
     pageSize: logPageSize,
     refresh: refreshLog,
-  } = useGitLog(repoPath, logScope, windowFocused, showCommitGraph);
+  } = useGitLog(repoPath, logScope, windowFocused, showCommitGraph, standaloneChanges ? 1 : undefined);
   const commitSearch = useCommitSearch(repoPath, searchQuery, logScope, showCommitGraph, searchSettingsKey);
   const searching = commitSearch.active;
   const visibleCommits = searching ? commitSearch.commits : commits;
@@ -649,7 +643,7 @@ export function ProjectView({
     unversionedFiles.includes(selectedFile ?? "");
 
   useEffect(() => {
-    if (!repoPath) {
+    if (!repoPath || standaloneChanges) {
       setCommitMarkers(EMPTY_COMMIT_MARKERS);
       return;
     }
@@ -658,7 +652,7 @@ export function ProjectView({
       .then(markers => { if (!cancelled) setCommitMarkers(markers); })
       .catch(() => { if (!cancelled) setCommitMarkers(EMPTY_COMMIT_MARKERS); });
     return () => { cancelled = true; };
-  }, [repoPath, commitMarkersKey]);
+  }, [repoPath, commitMarkersKey, standaloneChanges]);
 
   // Keep selectedFile in sync when the file disappears from the working tree.
   useEffect(() => {
@@ -732,7 +726,7 @@ export function ProjectView({
 
   useEffect(() => {
     let cancelled = false;
-    if (!repoPath) { setRepoDiffToolName(null); return; }
+    if (!repoPath || standaloneChanges) { setRepoDiffToolName(null); return; }
     api.getRepoDiffTool(repoPath)
       .then(tool => {
         if (cancelled) return;
@@ -744,7 +738,7 @@ export function ProjectView({
       })
       .catch(() => { if (!cancelled) setRepoDiffToolName(null); });
     return () => { cancelled = true; };
-  }, [repoPath]);
+  }, [repoPath, standaloneChanges]);
 
   useEffect(() => {
     let cancelled = false;
@@ -780,18 +774,22 @@ export function ProjectView({
     const email = identityScope === "local"
       ? (localIdentity?.email || globalIdentity?.email)
       : globalIdentity?.email;
-    if (!email || !repoPath) { setIdentityAvatar(null); return; }
+    if (standaloneChanges || !email || !repoPath) { setIdentityAvatar(null); return; }
     let cancelled = false;
     api.fetchAvatar(email, repoPath)
       .then(url => { if (!cancelled) setIdentityAvatar(url); })
       .catch(() => { if (!cancelled) setIdentityAvatar(null); });
     return () => { cancelled = true; };
-  }, [localIdentity?.email, globalIdentity?.email, identityScope, repoPath, settingsRevision]);
+  }, [localIdentity?.email, globalIdentity?.email, identityScope, repoPath, settingsRevision, standaloneChanges]);
 
   const refreshAll = useCallback(async () => {
+    if (standaloneChanges) {
+      await Promise.all([refreshStatus(), refreshBranches(), refreshLog()]);
+      return;
+    }
     commitSearch.refresh();
     await Promise.all([refreshStatus(), refreshBranches(), refreshTags(), refreshRemotes(), refreshLog(), refreshStashes()]);
-  }, [refreshStatus, refreshBranches, refreshTags, refreshRemotes, refreshLog, refreshStashes, commitSearch.refresh]);
+  }, [refreshStatus, refreshBranches, refreshTags, refreshRemotes, refreshLog, refreshStashes, commitSearch.refresh, standaloneChanges]);
 
   const createHookProgressChannel = useCallback((operation: GitHookOperation) => {
     const progress = new Channel<GitHookProgressEvent>();
@@ -948,7 +946,7 @@ export function ProjectView({
   const pullLocked = remoteOp === "pull" || quickPullRecoveryBusy
     || Boolean(quickPullAnalysis || divergentPullAnalysis || quickPullRecovery);
   useEffect(() => {
-    if (!repoPath || !status || remoteOp || quickPullRecoveryBusy) return;
+    if (!repoPath || !status || remoteOp || quickPullRecoveryBusy || standaloneChanges) return;
     let cancelled = false;
     api.inspectQuickPull(repoPath).then(recovery => {
       if (!cancelled) setQuickPullRecovery(recovery && (recovery.canRestore || recovery.interrupted) ? recovery : null);
@@ -956,7 +954,7 @@ export function ProjectView({
       if (!cancelled) appendResultLog("error", String(error), "unknown");
     });
     return () => { cancelled = true; };
-  }, [repoPath, status, remoteOp, quickPullRecoveryBusy]);
+  }, [repoPath, status, remoteOp, quickPullRecoveryBusy, standaloneChanges]);
 
   const handleQuickPullRecovery = useCallback(async (restore: boolean) => {
     if (!repoPath || !quickPullRecovery || quickPullRecoveryBusy) return;
@@ -990,7 +988,7 @@ export function ProjectView({
 
   useAutoFetch(
     autoFetchIntervalMinutes,
-    Boolean(repoPath && windowFocused && !operationLock && !remoteOp && !shellAction),
+    Boolean(!standaloneChanges && repoPath && windowFocused && !operationLock && !remoteOp && !shellAction),
     repoPath,
     lastFetchAttemptAt,
     handleAutoFetch,
@@ -1088,6 +1086,15 @@ export function ProjectView({
     };
   }, [repoPath]);
 
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    listen<string>("shell-refresh", event => {
+      if (event.payload === repoPath) refreshCoalescerRef.current.trigger();
+    }).then(dispose => { if (cancelled) dispose(); else unlisten = dispose; });
+    return () => { cancelled = true; unlisten?.(); };
+  }, [repoPath]);
+
   const startOperation = useCallback((kind: LongRunningOperationKind, count?: number) => {
     if (operationLockRef.current || remoteOp || isBranchRemoteOperationRunning() || hookProgress || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning) {
       return null;
@@ -1103,7 +1110,7 @@ export function ProjectView({
     operationLockRef.current = operation;
     setOperationLock(operation);
     return operation;
-  }, [remoteOp, hookProgress, isRebaseActionRunning, isCherryPickActionRunning, isRevertActionRunning]);
+  }, [remoteOp, hookProgress, isRebaseActionRunning, isCherryPickActionRunning, isRevertActionRunning, standaloneChanges]);
 
   const finishOperation = useCallback((operation: LongRunningOperation) => {
     if (operationLockRef.current?.id !== operation.id) {
@@ -1112,41 +1119,18 @@ export function ProjectView({
 
     operationLockRef.current = null;
     setOperationLock(null);
-  }, []);
+    if (standaloneChanges && repoPath) void invoke("shell_refresh", {repoPath}).catch(error => showToast(String(error), "error"));
+  }, [standaloneChanges, repoPath, showToast]);
 
-  const handledShellAction = useRef<ShellStartupAction | undefined>(undefined);
   useEffect(() => {
-    if (!shellAction || !repoPath || handledShellAction.current === shellAction) return;
-    if (statusError || ((shellAction.action === "update" || shellAction.action === "push") && branchesError)) {
-      handledShellAction.current = shellAction;
-      showToast(statusError ?? branchesError!, "error");
-      onShellActionComplete();
-      return;
-    }
-    if (!status || operationLock || remoteOp || branchRemoteOperation) return;
-    if ((shellAction.action === "update" || shellAction.action === "push") && branchesLoading) return;
-    const stagingOperation = shellAction.action === "add" ? startOperation("stage", shellAction.paths?.length) : null;
-    if (shellAction.action === "add" && !stagingOperation) return;
-    handledShellAction.current = shellAction;
-    const run = async () => {
-      try {
-        await runRepositoryAction(shellAction, {
-          t, setCentreTab, currentBranch, currentBranchInfo, handleFetch, handlePull, handlePush,
-          openBranchUpstream, refreshAll, onStaged: () => showToast(t("shellActions.addComplete"), "success"),
-        });
-      } catch (error) {
-        showToast(String(error).includes("shell.stageFailed") ? t("shellActions.addFailed") : String(error), "error");
-      } finally {
-        if (stagingOperation) finishOperation(stagingOperation);
-        onShellActionComplete();
-      }
-    };
-    void run();
-  }, [shellAction, repoPath, status, statusError, branchesError, branchesLoading, currentBranch, currentBranchInfo, openBranchUpstream, handleFetch, handlePull, handlePush, refreshAll, showToast, t, onShellActionComplete, startOperation, finishOperation, operationLock, remoteOp, branchRemoteOperation]);
+    if (shellAction?.action !== "log" || shellAction.path !== repoPath) return;
+    setCentreTab("log");
+    onShellActionComplete?.();
+  }, [shellAction, repoPath, onShellActionComplete]);
 
   const refreshSubmoduleStatus = useCallback(() => refreshStatus({throwOnError: true}), [refreshStatus]);
   const startSubmoduleOperation = useCallback(() => startOperation("submodule"), [startOperation]);
-  const openSubmoduleRepository = useCallback((path: string) => onRepoSelect(path, true), [onRepoSelect]);
+  const openSubmoduleRepository = useCallback((path: string) => onRepoSelect?.(path, true), [onRepoSelect]);
   const submoduleOperations = useSubmoduleOperations({
     repoPath, refreshStatus: refreshSubmoduleStatus, showToast,
     startOperation: startSubmoduleOperation, finishOperation, openRepository: openSubmoduleRepository,
@@ -1240,6 +1224,20 @@ export function ProjectView({
 
   const runCommitRequest = useCallback(async (message: string, amend: boolean) => {
     if (!repoPath) return false;
+    if (standaloneChanges && (!indexSnapshot || mergeInProgress || conflictedFiles.length > 0)) {
+      showToast(t("indexChanged", {ns: "shell"}), "error");
+      await refreshStatus();
+      return false;
+    }
+    if (standaloneChanges && reviewedIndexSnapshotRef.current !== indexSnapshot) {
+      const reviewed = await ask(t("reviewIndex", {ns: "shell", count: stagedFiles.length}), {
+        title: t("commitTitle", {ns: "shell"}),
+        okLabel: t("confirmIndex", {ns: "shell"}),
+        cancelLabel: t("actions.cancel"),
+      });
+      if (!reviewed) return false;
+      reviewedIndexSnapshotRef.current = indexSnapshot;
+    }
     if (rebaseInProgress) {
       showToast(t("toast.commitBlockedByRebase"), "error");
       return false;
@@ -1271,7 +1269,11 @@ export function ProjectView({
           });
         };
         setHookProgress({operation: "commit", startedAt: Date.now(), phase: "running", hookName: null, output: "", outputTruncated: false, expanded: false});
-        const attempt = await api.commitChanges(repoPath, message, amend, progress, skipHooks);
+        const attempt = standaloneChanges
+          ? await invoke<Awaited<ReturnType<typeof api.commitChanges>>>("shell_commit_changes", {
+            request: {repoPath, message, amend, skipHooks}, expectedSnapshot: indexSnapshot, onProgress: progress,
+          })
+          : await api.commitChanges(repoPath, message, amend, progress, skipHooks);
         if (attempt.status === "committed") {
           const { result } = attempt;
           showToast(amend ? t("toast.amendedCommit") : t("toast.commitCreated"));
@@ -1309,14 +1311,20 @@ export function ProjectView({
         }
       }
     } catch (e) {
-      showToast(String(e), "error");
+      if (standaloneChanges && String(e).startsWith("shell.indexPublishFailed")) {
+        setIndexPublishFailed(true);
+        appendResultLog("error", String(e), "git-cli");
+        return false;
+      }
+      showToast(shellError(e), "error");
+      if (standaloneChanges && String(e).includes("shell.indexChanged")) await refreshStatus();
       appendResultLog("error", t("log.commitFailed", { message: String(e) }), "unknown");
       return false;
     } finally {
       setHookProgress(null);
       hookDecisionRef.current = null;
     }
-  }, [repoPath, rebaseInProgress, cherryPickInProgress, revertInProgress, refreshAll, showToast, t]);
+  }, [repoPath, rebaseInProgress, cherryPickInProgress, revertInProgress, refreshAll, refreshStatus, showToast, t, standaloneChanges, indexSnapshot, mergeInProgress, conflictedFiles.length, stagedFiles.length, shellError]);
 
   const handleCommit = useCallback(async (message: string, amend: boolean) => {
     const operation = startOperation("commit");
@@ -1325,11 +1333,15 @@ export function ProjectView({
     }
 
     try {
-      return await runCommitRequest(message, amend);
+      const committed = await runCommitRequest(message, amend);
+      if (committed && standaloneChanges) {
+        setTimeout(() => { void import("@tauri-apps/api/window").then(({getCurrentWindow}) => getCurrentWindow().close()); }, 0);
+      }
+      return committed;
     } finally {
       finishOperation(operation);
     }
-  }, [finishOperation, runCommitRequest, startOperation]);
+  }, [finishOperation, runCommitRequest, startOperation, standaloneChanges]);
 
   const handleCommitAndPush = useCallback(async (message: string, amend: boolean) => {
     const operation = startOperation("commitAndPush");
@@ -1342,12 +1354,22 @@ export function ProjectView({
       if (!committed) {
         return false;
       }
-      await handlePush();
+      if (standaloneChanges && repoPath) {
+        try {
+          await invoke("shell_push", {repoPath, expectedBranch: currentBranch});
+          setTimeout(() => { void import("@tauri-apps/api/window").then(({getCurrentWindow}) => getCurrentWindow().close()); }, 0);
+        } catch (error) {
+          setStandalonePushPending(currentBranch);
+          showToast(`${t("commitCreatedPushFailed", {ns: "shell"})} ${shellError(error)}`, "error");
+        }
+      } else {
+        await handlePush();
+      }
       return true;
     } finally {
       finishOperation(operation);
     }
-  }, [finishOperation, handlePush, runCommitRequest, startOperation]);
+  }, [finishOperation, handlePush, runCommitRequest, startOperation, standaloneChanges, repoPath, currentBranch, showToast, t, shellError]);
 
   const handleStash = useCallback(() => {
     if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
@@ -2449,6 +2471,7 @@ export function ProjectView({
 
   const handleShowLogSearch = useCallback(() => setCentreTab("log"), []);
   useProjectKeyboardShortcuts({
+    enabled: !standaloneChanges,
     platform,
     selectedFile,
     isUnstaged,
@@ -2466,7 +2489,7 @@ export function ProjectView({
 
   return (
     <>
-      <IdentityPanel
+      {!standaloneChanges && <IdentityPanel
         open={identityOpen}
         onClose={onIdentityToggle}
         localIdentity={localIdentity}
@@ -2479,9 +2502,9 @@ export function ProjectView({
         onRefreshGlobalIdentity={refreshGlobalIdentity}
         onScopeChange={setIdentityScope}
         repoPath={repoPath}
-      />
+      />}
 
-      {showNoDiffToolWarning && (
+      {!standaloneChanges && showNoDiffToolWarning && (
         <NoDiffToolWarning
           platform={platform}
           onDismiss={handleDismissNoDiffToolWarning}
@@ -2612,7 +2635,7 @@ export function ProjectView({
         border: "none",
         boxShadow: "none",
       }}>
-        <Titlebar
+        {!standaloneChanges && <Titlebar
           platform={platform}
           native={isNative}
           repoPath={repoPath}
@@ -2657,12 +2680,37 @@ export function ProjectView({
           aiEnabled={aiEnabled}
           aiConfigured={aiConfigured}
           onAiWriting={() => setShowAiWriting(true)}
-        />
+        />}
+
+        {standaloneChanges && <div className="standalone-changes__header">
+          <span title={repoPath}>{displayNameForRepoPath(repoPath, repoDisplayName)}</span>
+          <span title={currentBranch ?? undefined}>{currentBranch}</span>
+          {standalonePushPending && <button type="button" disabled={standaloneRetrying} onClick={() => {
+            if (standaloneRetryingRef.current) return;
+            standaloneRetryingRef.current = true;
+            setStandaloneRetrying(true);
+            void invoke("shell_push", {repoPath, expectedBranch: standalonePushPending}).then(async () => {
+              standaloneRetryingRef.current = false;
+              const {getCurrentWindow} = await import("@tauri-apps/api/window");
+              await getCurrentWindow().close();
+            }).catch(error => showToast(shellError(error), "error")).finally(() => {
+              standaloneRetryingRef.current = false;
+              setStandaloneRetrying(false);
+            });
+          }}>{t("retryPush", {ns: "shell"})}</button>}
+          <button type="button" onClick={() => void invoke("open_shell_changes", {repoPath, path: selectedFile, staged: selectedFileStaged}).catch(error => showToast(String(error), "error"))}>{t("openInGitmun", {ns: "shell"})}</button>
+        </div>}
+
+        {standaloneChanges && <>
+          {indexPublishFailed && <div className="standalone-changes__notice" role="alert">{t("indexPublishFailed", {ns: "shell"})}</div>}
+          {statusError && <div className="standalone-changes__notice" role="alert">{statusError.includes("shell.indexChanged") ? t("indexChanged", {ns: "shell"}) : statusError}</div>}
+          {(mergeInProgress || rebaseInProgress || cherryPickInProgress || revertInProgress || conflictedFiles.length > 0) && <div className="standalone-changes__notice" role="alert">{t("operationInProgress", {ns: "shell"})}</div>}
+        </>}
 
         <div className="app__body" ref={appBodyRef}>
           {repoPath ? (
             <>
-              {!leftPaneCollapsed && (
+              {!standaloneChanges && !leftPaneCollapsed && (
                 <>
                   <div className="app__pane app__pane--left" style={{ width: leftPaneWidth }}>
                     <div className="app__pane app__pane--left-content" inert={submoduleOperations.busy || pullLocked}>
@@ -2730,7 +2778,7 @@ export function ProjectView({
                 </>
               )}
 
-              {leftPaneCollapsed && (
+              {!standaloneChanges && leftPaneCollapsed && (
                 <button
                   className="app__left-divider app__left-divider--collapsed"
                   type="button"
@@ -2743,15 +2791,16 @@ export function ProjectView({
 
               <div className="app__pane app__pane--centre">
                 <CentrePanel
-                  interactionLocked={pullLocked}
+                  standaloneChanges={standaloneChanges}
+                  interactionLocked={pullLocked || (standaloneChanges && (!status || Boolean(statusError) || Boolean(standalonePushPending) || indexPublishFailed || mergeInProgress || rebaseInProgress || cherryPickInProgress || revertInProgress || conflictedFiles.length > 0))}
                   repoPath={repoPath}
                   currentBranch={currentBranch}
                   stagedFiles={stagedFiles}
                   unstagedFiles={unstagedFiles}
                   unversionedFiles={unversionedFiles}
                   unversionedItems={unversionedItems}
-                  submodules={submodules}
-                  conflictedFiles={conflictedFiles}
+                  submodules={standaloneChanges ? [] : submodules}
+                  conflictedFiles={standaloneChanges ? [] : conflictedFiles}
                   mergeInProgress={mergeInProgress}
                   mergeHeadBranch={mergeHeadBranch}
                   mergeMessage={mergeMessage}
@@ -2821,7 +2870,9 @@ export function ProjectView({
                   onDiscardFile={handleDiscardFile}
                   onDiscardFiles={handleDiscardFiles}
                   onDiscardAll={handleDiscardAll}
-                  onExternalDiff={handleExternalDiff}
+                  onExternalDiff={standaloneChanges ? (path, staged) => {
+                    void invoke("open_shell_changes", {repoPath, path, staged}).catch(error => showToast(String(error), "error"));
+                  } : handleExternalDiff}
                   onStageAll={handleStageAll}
                   onUnstageAll={handleUnstageAll}
                   selectedCommitAction={effectiveCommitAction}
@@ -2870,14 +2921,14 @@ export function ProjectView({
                  />
               </div>
 
-              <div
+              {!standaloneChanges && <div
                 className={`app__splitter ${draggingPane === "right" ? "app__splitter--active" : ""}`}
                 onMouseDown={() => onSetDraggingPane("right")}
                 role="separator"
                 aria-label={t("labels.resizeRightPanel")}
-              />
+              />}
 
-              <div className="app__pane app__pane--right" style={{ width: effectiveRightPaneWidth }} inert={pullLocked}>
+              {!standaloneChanges && <div className="app__pane app__pane--right" style={{ width: effectiveRightPaneWidth }} inert={pullLocked}>
                 <DiffPanel
                   mode={centreTab}
                   diff={diff}
@@ -2899,9 +2950,9 @@ export function ProjectView({
                   rowStriping={rowStriping}
                   onHunkAction={handleHunkAction}
                 />
-              </div>
+              </div>}
             </>
-          ) : (
+          ) : !standaloneChanges && (
             <div className="app__empty-state">
               <div className="app__empty-card">
                 <div className="app__empty-icon">

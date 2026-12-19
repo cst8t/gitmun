@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod operations;
 
 use serde::{Deserialize, Serialize};
 

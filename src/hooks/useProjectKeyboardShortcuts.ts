@@ -3,6 +3,7 @@ import type {RefObject} from "react";
 import type {PlatformType} from "./usePlatform";
 
 type UseProjectKeyboardShortcutsOptions = {
+  enabled?: boolean;
   platform: PlatformType;
   selectedFile: string | null;
   isUnstaged: boolean;
@@ -14,11 +15,12 @@ type UseProjectKeyboardShortcutsOptions = {
   onPush: () => void;
   onFetch: () => void;
   onPull: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings?: () => void;
   onRefresh: () => void;
 };
 
 export function useProjectKeyboardShortcuts({
+  enabled = true,
   platform,
   selectedFile,
   isUnstaged,
@@ -34,6 +36,7 @@ export function useProjectKeyboardShortcuts({
   onRefresh,
 }: UseProjectKeyboardShortcutsOptions): void {
   useEffect(() => {
+    if (!enabled) return;
     const isMac = platform === "macos";
     const handler = (event: KeyboardEvent) => {
       const mod = isMac ? event.metaKey : event.ctrlKey;
@@ -43,7 +46,7 @@ export function useProjectKeyboardShortcuts({
       if (mod && event.key === "Enter") { event.preventDefault(); return; }
       if (mod && event.shiftKey && event.key.toLowerCase() === "a") { event.preventDefault(); onStageAll(); return; }
       if (mod && event.shiftKey && event.key.toLowerCase() === "p") { event.preventDefault(); onPush(); return; }
-      if (mod && event.key === ",") { event.preventDefault(); onOpenSettings(); return; }
+      if (mod && event.key === ",") { event.preventDefault(); onOpenSettings?.(); return; }
       if (mod && !event.shiftKey && event.key.toLowerCase() === "f") {
         event.preventDefault();
         onShowLog();
@@ -61,6 +64,7 @@ export function useProjectKeyboardShortcuts({
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [
+    enabled,
     platform,
     selectedFile,
     isUnstaged,

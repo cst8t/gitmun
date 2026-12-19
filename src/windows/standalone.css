@@ -1,0 +1,38 @@
+.standalone-changes__header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  padding: 0 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+}
+
+.standalone-changes__header span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.standalone-changes__header button:first-of-type {
+  margin-left: auto;
+}
+
+.standalone-changes__header button {
+  flex-shrink: 0;
+  color: var(--accent);
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.standalone-changes__notice {
+  padding: 8px 12px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  max-height: 100px;
+  overflow-y: auto;
+}

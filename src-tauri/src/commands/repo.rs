@@ -2813,6 +2813,7 @@ pub fn import_patch_file(
     request: ImportPatchRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .import_patch_file(request)
@@ -2860,6 +2861,8 @@ pub async fn pull_changes(
     app: tauri::AppHandle,
 ) -> Result<GitHookAttemptResult<OperationResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>()
             .git_service
             .pull_changes_with_progress(
@@ -2908,6 +2911,8 @@ pub async fn pull_with_strategy(
     stage_progress: tauri::ipc::Channel<String>,
 ) -> Result<GitHookAttemptResult<PullResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.pull.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         CliGitHandler::new().quick_pull_with_progress(
             &request.pull,
             request.quick_pull,
@@ -2945,6 +2950,8 @@ pub async fn decide_quick_pull(
     restore: bool,
 ) -> Result<quick_pull::RestoreOutcome, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = crate::shell::operations::lock_repository(&repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         let path = Path::new(&repo_path);
         let _lock = CliGitHandler::lock_stashes(path)?;
         quick_pull::decide(path, &id, restore)
@@ -2980,15 +2987,7 @@ pub async fn get_numstat(
     .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-pub async fn stage_shell_paths(repo_path: String, paths: Vec<String>) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || stage_shell_paths_blocking(repo_path, paths))
-        .await
-        .map_err(|_| "shell.stageFailed".to_string())?
-        .map_err(|_| "shell.stageFailed".to_string())
-}
-
-fn stage_shell_paths_blocking(repo_path: String, paths: Vec<String>) -> Result<(), String> {
+pub(crate) fn stage_shell_paths_blocking(repo_path: String, paths: Vec<String>) -> Result<(), String> {
     let root = crate::shell::cli::repository_root(std::path::Path::new(&repo_path))?;
     if paths.is_empty() {
         return Err("No paths selected".into());
@@ -3111,6 +3110,8 @@ pub async fn stage_files(
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>().git_service.stage_files(request)
     })
     .await
@@ -3125,6 +3126,8 @@ pub async fn commit_changes(
     app: tauri::AppHandle,
 ) -> Result<CommitAttemptResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>()
             .git_service
             .commit_changes_with_progress(
@@ -3164,6 +3167,8 @@ pub async fn unstage_file(
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>().git_service.unstage_file(request)
     })
     .await
@@ -3177,6 +3182,8 @@ pub async fn unstage_files(
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>().git_service.unstage_files(request)
     })
     .await
@@ -3190,6 +3197,8 @@ pub async fn unstage_all(
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>().git_service.unstage_all(request)
     })
     .await
@@ -3203,6 +3212,8 @@ pub async fn stage_all(
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>().git_service.stage_all(request)
     })
     .await
@@ -3215,6 +3226,7 @@ pub fn stage_hunk(
     request: HunkStageRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .stage_hunk(request)
@@ -3226,6 +3238,7 @@ pub fn unstage_hunk(
     request: HunkStageRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .unstage_hunk(request)
@@ -3237,6 +3250,7 @@ pub fn discard_file(
     request: FileRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .discard_file(request)
@@ -3248,10 +3262,14 @@ pub async fn submodule_init(
     request: SubmoduleActionRequest,
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().git_service.submodule_init(request))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>().git_service.submodule_init(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3259,10 +3277,14 @@ pub async fn submodule_update(
     request: SubmoduleActionRequest,
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().git_service.submodule_update(request))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>().git_service.submodule_update(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3270,10 +3292,14 @@ pub async fn submodule_prepare_update(
     request: SubmoduleActionRequest,
     app: tauri::AppHandle,
 ) -> Result<SubmoduleRemotePreview, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().git_service.submodule_prepare_update(request))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>().git_service.submodule_prepare_update(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3281,10 +3307,14 @@ pub async fn submodule_apply_update(
     request: SubmoduleApplyRequest,
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().git_service.submodule_apply_update(request))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>().git_service.submodule_apply_update(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3292,10 +3322,14 @@ pub async fn submodule_sync(
     request: SubmoduleActionRequest,
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().git_service.submodule_sync(request))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>().git_service.submodule_sync(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3303,10 +3337,14 @@ pub async fn submodule_fetch(
     request: SubmoduleActionRequest,
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().git_service.submodule_fetch(request))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>().git_service.submodule_fetch(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3314,10 +3352,14 @@ pub async fn submodule_pull(
     request: SubmoduleActionRequest,
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().git_service.submodule_pull(request))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>().git_service.submodule_pull(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3326,6 +3368,8 @@ pub async fn fetch_remote(
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>().git_service.fetch_remote(request)
     })
     .await
@@ -3338,10 +3382,14 @@ pub async fn stash(
     request: StashPushRequest,
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().git_service.stash(request))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>().git_service.stash(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3377,6 +3425,7 @@ pub fn stash_apply(
     request: StashRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .stash_apply(request)
@@ -3388,6 +3437,7 @@ pub fn stash_pop(
     request: StashRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .stash_pop(request)
@@ -3399,6 +3449,7 @@ pub fn stash_drop(
     request: StashRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .stash_drop(request)
@@ -3455,6 +3506,8 @@ pub async fn pull_branch(
     app: tauri::AppHandle,
 ) -> Result<BranchPullResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>().git_service.pull_branch(request)
     })
     .await
@@ -3470,6 +3523,8 @@ pub async fn push_changes(
     app: tauri::AppHandle,
 ) -> Result<GitHookAttemptResult<PushResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>()
             .git_service
             .push_changes_with_progress(
@@ -3495,4 +3550,51 @@ pub async fn fetch_avatar(
     tauri::async_runtime::spawn_blocking(move || service.fetch(&email, &repo_path))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn shell_index_snapshot(repo_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::shell::operations::index_snapshot(&repo_path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn shell_push(
+    repo_path: String,
+    expected_branch: String,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&repo_path)?;
+        crate::shell::operations::push(
+            &app.state::<AppState>().git_service,
+            &repo_path,
+            Some(&expected_branch),
+        )
+        .map(|_| ())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn shell_commit_changes(
+    request: CommitRequest,
+    expected_snapshot: String,
+    on_progress: tauri::ipc::Channel<CommitProgressEvent>,
+    app: tauri::AppHandle,
+) -> Result<CommitAttemptResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::shell::operations::commit(
+            &app.state::<AppState>().git_service,
+            &request,
+            &expected_snapshot,
+            Arc::new(move |event| drop(on_progress.send(event))),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

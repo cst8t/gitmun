@@ -42,6 +42,7 @@ function readShowCommitGraphPreference(): boolean {
 }
 
 type CentrePanelProps = {
+  standaloneChanges?: boolean;
   repoPath: string | null;
   activeTab: CentreTab;
   currentBranch: string | null;
@@ -247,6 +248,12 @@ function getOperationContent(
   if (!operation) return null;
 
   switch (operation.kind) {
+    case "discard":
+      return {
+        kind: operation.kind,
+        title: t("operation.discardTitle"),
+        message: t("operation.discardMessage", {count: operation.count ?? 0}),
+      };
     case "stage":
       return {
         kind: operation.kind,
@@ -379,11 +386,11 @@ export function CentrePanel(props: CentrePanelProps) {
           {t("tabs.changes")}
           {totalChanges > 0 && <span className="centre__tab-badge">{totalChanges}</span>}
         </button>
-        <button
+        {!props.standaloneChanges && <button
           className={`centre__tab ${tab === "log" ? "centre__tab--active" : ""}`}
           onClick={() => props.onTabChange("log")}>
           {t("tabs.log")}
-        </button>
+        </button>}
         <div className="centre__tabs-spacer" />
         {tab === "log" && (
           <div className="centre__tabs-actions">
@@ -500,7 +507,7 @@ export function CentrePanel(props: CentrePanelProps) {
            onStopAiConflictBatchFailure={props.onStopAiConflictBatchFailure ?? (() => {})}
          />
       </div>
-      <React.Activity mode={tab === "log" ? "visible" : "hidden"} name="log">
+      {!props.standaloneChanges && <React.Activity mode={tab === "log" ? "visible" : "hidden"} name="log">
         <LogView
           active={tab === "log"}
           repoPath={props.repoPath}
@@ -532,7 +539,7 @@ export function CentrePanel(props: CentrePanelProps) {
           onResetToCommit={props.onResetToCommit}
           onExportCommitPatch={props.onExportCommitPatch}
         />
-      </React.Activity>
+      </React.Activity>}
       </div>
       {props.hookRejection && <HookFailureDialog failure={props.hookRejection} onClose={props.onHookRejectionClose ?? (() => {})} onBypass={props.onHookRejectionBypass ?? (() => {})} />}
       {popupOperationContent && (

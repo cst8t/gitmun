@@ -976,12 +976,24 @@ impl CliGitHandler {
         args: &[String],
         on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
     ) -> GitResult<HookCommandOutput> {
+        Self::run_git_with_index_progress(repo_path, args, on_progress, None)
+    }
+
+    fn run_git_with_index_progress(
+        repo_path: &Path,
+        args: &[String],
+        on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
+        index: Option<&Path>,
+    ) -> GitResult<HookCommandOutput> {
         const MAX_CAPTURED_OUTPUT_BYTES: usize = 1024 * 1024;
 
         let git_dir = Self::run_git(&["rev-parse", "--absolute-git-dir"], Some(repo_path))?;
         let trace = tempfile::NamedTempFile::new_in(Path::new(&git_dir))?;
-        let mut command =
-            crate::git_command_with_environment(&[("GIT_TRACE2_EVENT", trace.path().as_os_str())]);
+        let mut environment = vec![("GIT_TRACE2_EVENT", trace.path().as_os_str())];
+        if let Some(index) = index {
+            environment.push(("GIT_INDEX_FILE", index.as_os_str()));
+        }
+        let mut command = crate::git_command_with_environment(&environment);
         Self::configure_command(&mut command);
         command
             .args(args)
@@ -1110,6 +1122,15 @@ impl CliGitHandler {
         request: &CommitRequest,
         on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
     ) -> GitResult<CommitAttemptResult> {
+        self.commit_with_index(request, on_progress, None)
+    }
+
+    pub(crate) fn commit_with_index(
+        &self,
+        request: &CommitRequest,
+        on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
+        index: Option<&Path>,
+    ) -> GitResult<CommitAttemptResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
         let message = request.message.trim();
         if message.is_empty() {
@@ -1158,7 +1179,7 @@ impl CliGitHandler {
             }
             args.push("-S".to_string());
         }
-        let outcome = Self::run_git_with_hook_progress(&repo_path, &args, on_progress)?;
+        let outcome = Self::run_git_with_index_progress(&repo_path, &args, on_progress, index)?;
         drop(fs::remove_file(&message_file_path));
         if outcome.status.success() {
             return Ok(CommitAttemptResult::Committed {
@@ -3901,7 +3922,12 @@ impl CliGitHandler {
                     ));
                 }
                 (
-                    vec!["pull".to_string(), "--ff-only".to_string()],
+                    vec![
+                        "pull".to_string(),
+                        "--ff-only".to_string(),
+                        "--no-rebase".to_string(),
+                        "--no-autostash".to_string(),
+                    ],
                     "Fast-forward pull complete.",
                     "Pull started a conflict resolution flow. Resolve the conflicts, then continue or complete the operation.",
                     PullIntegrationKind::Merge,

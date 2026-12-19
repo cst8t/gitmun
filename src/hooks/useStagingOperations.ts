@@ -104,6 +104,8 @@ export function useStagingOperations({
 
   const revertFiles = useCallback(async (paths: string[]) => {
     if (!repoPath) return;
+    const operation = startOperation("discard", paths.length);
+    if (!operation) return;
     try {
       let backendUsed: ResultLogEntry["backend"] = "unknown";
       for (const path of paths) {
@@ -121,8 +123,10 @@ export function useStagingOperations({
     } catch (error) {
       showToast(String(error), "error");
       appendResultLog("error", t("log.revertFailed", {message: String(error)}), "unknown");
+    } finally {
+      finishOperation(operation);
     }
-  }, [repoPath, refreshStatus, showToast, t]);
+  }, [repoPath, refreshStatus, showToast, t, startOperation, finishOperation]);
 
   const discardFile = useCallback((path: string) => {
     if (confirmRevert) {

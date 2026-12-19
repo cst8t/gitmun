@@ -5,7 +5,7 @@ export type AvatarProviderMode = "Off" | "Libravatar";
 export type CommitDateMode = "AuthorDate" | "CommitterDate";
 export type CommitLogScope = "currentCheckout" | "allRefs";
 export type CommitPrimaryAction = "commit" | "commitAndPush";
-export type StagingOperationKind = "stage" | "stageAll" | "unstage" | "unstageAll";
+export type StagingOperationKind = "discard" | "stage" | "stageAll" | "unstage" | "unstageAll";
 export type LongRunningOperationKind = StagingOperationKind | CommitPrimaryAction | "submodule";
 
 export type StagingOperation = {
