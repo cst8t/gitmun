@@ -673,8 +673,7 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  height: var(--commit-box-height, auto);
-  min-height: min-content;
+  min-height: var(--commit-box-height, auto);
 }
 
 .commit-box__resize-handle {
