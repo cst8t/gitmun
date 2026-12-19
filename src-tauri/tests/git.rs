@@ -1518,6 +1518,280 @@ fn discard_file_does_not_remove_clean_tracked_directory() {
     assert!(dir.path().join("tracked/file.txt").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn discard_files_uses_literal_paths_from_status() {
+    let dir = init_repo();
+    let repo = dir.path();
+    let names = [" report -> notes ", "line\nbreak", ":(glob)*", "notes"];
+    for path in names {
+        write_file(repo, path, "original");
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add notes"]);
+    for path in names {
+        write_file(repo, path, "changed");
+    }
+    let status = handler().get_repo_status(&repo_request(&dir)).unwrap();
+    let files: Vec<_> = status
+        .changed_files
+        .into_iter()
+        .map(|file| file.path)
+        .filter(|path| path != "notes")
+        .collect();
+    assert_eq!(files.len(), 3);
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: repo.to_str().unwrap().to_string(),
+            files,
+        })
+        .unwrap();
+    assert_eq!(read_file(repo, "notes"), "changed");
+    for path in &names[..3] {
+        assert_eq!(read_file(repo, path), "original");
+    }
+}
+
+#[test]
+fn discard_files_rejects_nested_repositories_and_overlapping_paths() {
+    let dir = init_repo();
+    let repo = dir.path();
+    write_file(repo, "keep.txt", "keep");
+    fs::create_dir_all(repo.join("reports/nested")).unwrap();
+    write_file(repo, "reports/data.txt", "keep");
+    git(&repo.join("reports/nested"), &["init"]);
+    for paths in [
+        vec!["keep.txt", "reports"],
+        vec!["reports", "reports/data.txt"],
+    ] {
+        assert!(
+            handler()
+                .discard_files(&StageFilesRequest {
+                    repo_path: repo.to_str().unwrap().to_string(),
+                    files: paths.into_iter().map(String::from).collect(),
+                })
+                .is_err()
+        );
+        assert_eq!(read_file(repo, "keep.txt"), "keep");
+        assert_eq!(read_file(repo, "reports/data.txt"), "keep");
+    }
+}
+
+#[test]
+fn discard_files_preserves_index_and_unselected_changes() {
+    let dir = init_repo();
+    let repo = dir.path();
+    let unusual = "report [draft] é.txt";
+    for path in ["partly-staged.txt", "deleted.txt", unusual, "untouched.txt"] {
+        write_file(repo, path, "original");
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add reports"]);
+    write_file(repo, "partly-staged.txt", "staged");
+    git(repo, &["add", "partly-staged.txt"]);
+    write_file(repo, "partly-staged.txt", "working");
+    fs::remove_file(repo.join("deleted.txt")).expect("delete tracked file");
+    write_file(repo, unusual, "working");
+    write_file(repo, "untouched.txt", "keep this change");
+    write_file(repo, "untracked.txt", "remove this file");
+    let index_before = git_stdout(repo, &["write-tree"]);
+
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: repo.to_str().unwrap().to_string(),
+            files: [
+                "partly-staged.txt",
+                "deleted.txt",
+                unusual,
+                "untracked.txt",
+                unusual,
+            ]
+            .iter()
+            .map(|path| path.to_string())
+            .collect(),
+        })
+        .expect("discard files");
+
+    assert_eq!(read_file(repo, "partly-staged.txt"), "staged");
+    assert_eq!(read_file(repo, "deleted.txt"), "original");
+    assert_eq!(read_file(repo, unusual), "original");
+    assert_eq!(read_file(repo, "untouched.txt"), "keep this change");
+    assert!(!repo.join("untracked.txt").exists());
+    assert_eq!(git_stdout(repo, &["write-tree"]), index_before);
+}
+
+#[test]
+fn gix_discard_files_restores_multiple_inspection_batches() {
+    let dir = init_repo();
+    let repo = dir.path();
+    let files: Vec<_> = (0..500)
+        .map(|i| format!("monthly-shipping-report-for-the-northern-harbour-{i}.txt"))
+        .collect();
+    for path in &files {
+        write_file(repo, path, "original");
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-qm", "add reports"]);
+    for path in &files {
+        write_file(repo, path, "changed");
+    }
+    GixGitHandler::new()
+        .discard_files(&StageFilesRequest {
+            repo_path: repo.to_str().unwrap().to_string(),
+            files,
+        })
+        .expect("discard all batches");
+    git(repo, &["diff", "--quiet"]);
+}
+
+#[test]
+fn discard_files_restores_index_in_unborn_repository() {
+    let dir = init_unborn_repo();
+    write_file(dir.path(), "new-report.txt", "staged");
+    git(dir.path(), &["add", "new-report.txt"]);
+    write_file(dir.path(), "new-report.txt", "working");
+
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: dir.path().to_str().unwrap().to_string(),
+            files: vec!["new-report.txt".to_string()],
+        })
+        .expect("discard files in unborn repository");
+
+    assert_eq!(read_file(dir.path(), "new-report.txt"), "staged");
+    assert_eq!(
+        git_stdout(dir.path(), &["show", ":new-report.txt"]),
+        "staged"
+    );
+}
+
+#[test]
+fn discard_files_rejects_mixed_directory_before_modifying_selection() {
+    let dir = init_repo();
+    let repo = dir.path();
+    fs::create_dir(repo.join("reports")).expect("create directory");
+    write_file(repo, "reports/tracked.txt", "original");
+    write_file(repo, "selected.txt", "original");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add reports"]);
+    write_file(repo, "reports/tracked.txt", "working");
+    write_file(repo, "reports/untracked.txt", "keep");
+    write_file(repo, "selected.txt", "working");
+
+    let result = handler().discard_files(&StageFilesRequest {
+        repo_path: repo.to_str().unwrap().to_string(),
+        files: vec!["selected.txt".to_string(), "reports".to_string()],
+    });
+
+    assert!(result.is_err());
+    assert_eq!(read_file(repo, "selected.txt"), "working");
+    assert_eq!(read_file(repo, "reports/tracked.txt"), "working");
+    assert_eq!(read_file(repo, "reports/untracked.txt"), "keep");
+}
+
+#[test]
+fn discard_files_removes_explicit_untracked_and_ignored_directories() {
+    let dir = init_repo();
+    let repo = dir.path();
+    write_file(repo, ".gitignore", "generated/\n");
+    git(repo, &["add", ".gitignore"]);
+    git(repo, &["commit", "-m", "ignore generated reports"]);
+    for path in ["generated", "untracked"] {
+        fs::create_dir(repo.join(path)).expect("create directory");
+        write_file(repo, &format!("{path}/report.txt"), "remove");
+    }
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: repo.to_str().unwrap().to_string(),
+            files: vec!["generated".to_string(), "untracked".to_string()],
+        })
+        .expect("discard directories");
+    assert!(!repo.join("generated").exists());
+    assert!(!repo.join("untracked").exists());
+}
+
+#[test]
+fn discard_files_restores_tracked_directory() {
+    let dir = init_repo();
+    let repo = dir.path();
+    fs::create_dir(repo.join("reports")).expect("create directory");
+    write_file(repo, "reports/one.txt", "one");
+    write_file(repo, "reports/two.txt", "two");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add reports"]);
+    write_file(repo, "reports/one.txt", "changed");
+    fs::remove_file(repo.join("reports/two.txt")).expect("delete report");
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: repo.to_str().unwrap().to_string(),
+            files: vec!["reports".to_string()],
+        })
+        .expect("discard tracked directory");
+    assert_eq!(read_file(repo, "reports/one.txt"), "one");
+    assert_eq!(read_file(repo, "reports/two.txt"), "two");
+}
+
+#[cfg(unix)]
+#[test]
+fn discard_files_removes_untracked_symlink_without_following_it() {
+    use std::os::unix::fs::symlink;
+    let dir = init_repo();
+    let outside = TempDir::new().expect("create outside directory");
+    write_file(outside.path(), "keep.txt", "keep");
+    symlink(outside.path(), dir.path().join("outside")).expect("create symlink");
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: dir.path().to_str().unwrap().to_string(),
+            files: vec!["outside".to_string()],
+        })
+        .expect("discard symlink");
+    assert!(!dir.path().join("outside").exists());
+    assert_eq!(read_file(outside.path(), "keep.txt"), "keep");
+}
+
+#[test]
+fn discard_files_rejects_unsafe_path_before_modifying_selection() {
+    let dir = init_repo();
+    write_file(dir.path(), "selected.txt", "keep");
+    for path in ["../outside", ".git/config", "", "/absolute/path"] {
+        let result = handler().discard_files(&StageFilesRequest {
+            repo_path: dir.path().to_str().unwrap().to_string(),
+            files: vec!["selected.txt".to_string(), path.to_string()],
+        });
+        assert!(result.is_err(), "accepted unsafe path {path:?}");
+        assert_eq!(read_file(dir.path(), "selected.txt"), "keep");
+    }
+}
+
+#[test]
+fn discard_files_rejects_submodule_before_modifying_selection() {
+    let (dir, _submodule) = repo_with_submodule();
+    write_file(dir.path(), "selected.txt", "untracked");
+    let result = handler().discard_files(&StageFilesRequest {
+        repo_path: dir.path().to_str().unwrap().to_string(),
+        files: vec!["selected.txt".to_string(), "deps/lib".to_string()],
+    });
+    assert!(result.is_err());
+    assert!(dir.path().join("selected.txt").exists());
+    assert!(dir.path().join("deps/lib/lib.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn discard_files_rejects_symlink_parent_escape() {
+    use std::os::unix::fs::symlink;
+    let dir = init_repo();
+    let outside = TempDir::new().expect("create outside directory");
+    write_file(outside.path(), "keep.txt", "keep");
+    symlink(outside.path(), dir.path().join("outside")).expect("create symlink");
+    let result = handler().discard_files(&StageFilesRequest {
+        repo_path: dir.path().to_str().unwrap().to_string(),
+        files: vec!["outside/keep.txt".to_string()],
+    });
+    assert!(result.is_err());
+    assert_eq!(read_file(outside.path(), "keep.txt"), "keep");
+}
+
 #[test]
 fn stage_files_moves_file_to_staged() {
     let dir = init_repo();

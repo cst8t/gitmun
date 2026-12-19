@@ -1278,10 +1278,10 @@ impl GitOperationHandler for GixGitHandler {
             .map(Self::with_cli_fallback_backend)
     }
 
-    fn discard_file(&self, request: &FileRequest) -> GitResult<OperationResult> {
+    fn discard_files(&self, request: &StageFilesRequest) -> GitResult<OperationResult> {
         self.validate_repo_with_gix(&request.repo_path)?;
         self.cli_fallback
-            .discard_file(request)
+            .discard_files(request)
             .map(Self::with_cli_fallback_backend)
     }
 

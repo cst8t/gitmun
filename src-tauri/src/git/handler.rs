@@ -64,7 +64,13 @@ pub trait GitOperationHandler: Send + Sync {
     fn stage_all(&self, request: &RepoRequest) -> GitResult<OperationResult>;
     fn stage_hunk(&self, request: &HunkStageRequest) -> GitResult<OperationResult>;
     fn unstage_hunk(&self, request: &HunkStageRequest) -> GitResult<OperationResult>;
-    fn discard_file(&self, request: &FileRequest) -> GitResult<OperationResult>;
+    fn discard_file(&self, request: &FileRequest) -> GitResult<OperationResult> {
+        self.discard_files(&StageFilesRequest {
+            repo_path: request.repo_path.clone(),
+            files: vec![request.file_path.clone()],
+        })
+    }
+    fn discard_files(&self, request: &StageFilesRequest) -> GitResult<OperationResult>;
     fn submodule_init(&self, request: &SubmoduleActionRequest) -> GitResult<OperationResult>;
     fn submodule_update(&self, request: &SubmoduleActionRequest) -> GitResult<OperationResult>;
     fn submodule_prepare_update(
@@ -858,6 +864,7 @@ impl GitService {
         fn stage_all(request: RepoRequest) -> GitResult<OperationResult>;
         fn stage_hunk(request: HunkStageRequest) -> GitResult<OperationResult>;
         fn unstage_hunk(request: HunkStageRequest) -> GitResult<OperationResult>;
+        fn discard_files(request: StageFilesRequest) -> GitResult<OperationResult>;
         fn discard_file(request: FileRequest) -> GitResult<OperationResult>;
         fn submodule_init(request: SubmoduleActionRequest) -> GitResult<OperationResult>;
         fn submodule_update(request: SubmoduleActionRequest) -> GitResult<OperationResult>;

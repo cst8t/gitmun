@@ -1732,6 +1732,7 @@ pub fn run() {
             commands::repo::stage_hunk,
             commands::repo::unstage_hunk,
             commands::repo::discard_file,
+            commands::repo::discard_files,
             commands::repo::submodule_init,
             commands::repo::submodule_update,
             commands::repo::submodule_prepare_update,

@@ -293,6 +293,10 @@ export function discardFile(repoPath: string, filePath: string): Promise<Operati
     return invoke<OperationResult>("discard_file", {request: {repoPath, filePath}});
 }
 
+export function discardFiles(repoPath: string, files: string[]): Promise<OperationResult> {
+    return invoke<OperationResult>("discard_files", {request: {repoPath, files}});
+}
+
 export function submoduleInit(request: SubmoduleActionRequest): Promise<OperationResult> {
     return invoke<OperationResult>("submodule_init", {request});
 }

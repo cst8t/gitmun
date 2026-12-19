@@ -271,6 +271,12 @@ function getOperationContent(
         title: t("operation.unstageAllTitle"),
         message: t("operation.unstageAllMessage"),
       };
+    case "revert":
+      return {
+        kind: operation.kind,
+        title: t("operation.revertTitle"),
+        message: t("operation.revertMessage", { count: operation.count ?? 0 }),
+      };
     case "commitAndPush":
       return {
         kind: operation.kind,

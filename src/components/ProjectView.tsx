@@ -108,7 +108,7 @@ function readShowCommitGraphPreference(): boolean {
 }
 
 function isStagingOperationKind(kind: LongRunningOperationKind): kind is StagingOperationKind {
-  return kind === "stage" || kind === "stageAll" || kind === "unstage" || kind === "unstageAll";
+  return kind === "stage" || kind === "stageAll" || kind === "unstage" || kind === "unstageAll" || kind === "revert";
 }
 
 function deriveLocalBranchName(remoteBranchName: string): string | null {

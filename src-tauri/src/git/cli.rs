@@ -35,6 +35,7 @@ use super::types::{
 };
 
 mod current_pull;
+mod discard;
 pub mod quick_pull;
 
 pub struct CliGitHandler;
@@ -4846,7 +4847,7 @@ impl GitOperationHandler for CliGitHandler {
     fn get_repo_status(&self, request: &RepoRequest) -> GitResult<RepoStatus> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
         let output = Self::run_git_without_optional_locks(
-            &["-c", "core.quotepath=false", "status", "--porcelain=v1"],
+            &["status", "--porcelain=v1", "-z"],
             Some(&repo_path),
         )?;
         let mut status = Self::parse_repo_status(&output);
@@ -5523,51 +5524,11 @@ impl GitOperationHandler for CliGitHandler {
         })
     }
 
-    fn discard_file(&self, request: &FileRequest) -> GitResult<OperationResult> {
+    fn discard_files(&self, request: &StageFilesRequest) -> GitResult<OperationResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let file_path = request.file_path.trim();
-        Self::reject_gitlink_file_operation(&repo_path, file_path)?;
-
-        // Check if the file is untracked
-        let status_output = Self::run_git_without_optional_locks(
-            &[
-                "-c",
-                "core.quotepath=false",
-                "status",
-                "--porcelain=v1",
-                "--",
-                file_path,
-            ],
-            Some(&repo_path),
-        )?;
-
-        let is_untracked = status_output.lines().any(|line| line.starts_with("??"));
-
-        if is_untracked {
-            let full_path = repo_path.join(file_path);
-            if full_path.is_dir() {
-                fs::remove_dir_all(&full_path).map_err(|e| GitError::IoError(e.to_string()))?;
-            } else {
-                fs::remove_file(&full_path).map_err(|e| GitError::IoError(e.to_string()))?;
-            }
-        } else {
-            let full_path = repo_path.join(file_path);
-            let status_is_empty = status_output.trim().is_empty();
-            if full_path.is_dir() && status_is_empty {
-                let tracked_files =
-                    Self::run_git(&["ls-files", "--", file_path], Some(&repo_path))?;
-                if tracked_files.trim().is_empty() {
-                    fs::remove_dir_all(&full_path).map_err(|e| GitError::IoError(e.to_string()))?;
-                } else {
-                    Self::run_git(&["checkout", "--", file_path], Some(&repo_path))?;
-                }
-            } else {
-                Self::run_git(&["checkout", "--", file_path], Some(&repo_path))?;
-            }
-        }
-
+        Self::discard_paths(&repo_path, &request.files)?;
         Ok(OperationResult {
-            message: format!("Discarded changes in {file_path}"),
+            message: String::new(),
             output: None,
             repo_path: Some(Self::path_to_string(&repo_path)),
             backend_used: "git-cli".to_string(),
@@ -7975,7 +7936,7 @@ impl CliGitHandler {
         let mut staged_files = Vec::new();
         let mut unversioned_files = Vec::new();
 
-        for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        for line in Self::status_records(output) {
             let Some((x, y, path)) = Self::parse_status_line(line) else {
                 continue;
             };
@@ -8042,7 +8003,7 @@ impl CliGitHandler {
 
     fn parse_conflicted_files(porcelain_output: &str) -> Vec<ConflictFileItem> {
         let mut conflicts = Vec::new();
-        for line in porcelain_output.lines() {
+        for line in Self::status_records(porcelain_output) {
             let Some((x, y, path)) = Self::parse_status_line(line) else {
                 continue;
             };
@@ -8188,31 +8149,22 @@ impl CliGitHandler {
         }
     }
 
-    fn parse_status_line(line: &str) -> Option<(char, char, String)> {
-        if line.len() < 4 {
-            return None;
-        }
-
-        let mut chars = line.chars();
-        let x = chars.next()?;
-        let y = chars.next()?;
-        let path_part = line.get(3..)?.trim();
-        let path = Self::extract_status_path(path_part);
-
-        if path.is_empty() {
-            return None;
-        }
-
-        Some((x, y, path))
+    fn status_records(output: &str) -> impl Iterator<Item = &str> {
+        let mut records = output.split_terminator('\0');
+        std::iter::from_fn(move || {
+            let record = records.next()?;
+            // In porcelain -z, renames and copies have a second record for the source.
+            if record.starts_with(['R', 'C']) || matches!(record.as_bytes().get(1), Some(b'R' | b'C')) {
+                records.next();
+            }
+            Some(record)
+        })
     }
 
-    fn extract_status_path(path_part: &str) -> String {
-        let trimmed = path_part.trim();
-        if let Some((_, renamed_to)) = trimmed.rsplit_once(" -> ") {
-            renamed_to.trim().to_string()
-        } else {
-            trimmed.to_string()
-        }
+    fn parse_status_line(line: &str) -> Option<(char, char, String)> {
+        let path = line.get(3..)?;
+        let mut chars = line.chars();
+        (!path.is_empty()).then_some((chars.next()?, chars.next()?, path.to_string()))
     }
 
     pub fn resolve_clone_destination(repo_url: &str, destination: &str) -> GitResult<PathBuf> {
@@ -8553,8 +8505,10 @@ mod tests {
 
     #[test]
     fn status_line_rename() {
-        let result = CliGitHandler::parse_status_line("R  old.rs -> new.rs");
-        assert_eq!(result, Some(('R', ' ', "new.rs".to_string())));
+        let status = CliGitHandler::parse_repo_status("R  new.rs\0 M old.rs\0 M other.rs\0");
+        assert_eq!(status.staged_files[0].path, "new.rs");
+        assert_eq!(status.changed_files.len(), 1);
+        assert_eq!(status.changed_files[0].path, "other.rs");
     }
 
     #[test]
@@ -8565,12 +8519,12 @@ mod tests {
 
     #[test]
     fn status_line_empty_path_returns_none() {
-        assert_eq!(CliGitHandler::parse_status_line("M    "), None);
+        assert_eq!(CliGitHandler::parse_status_line("M  "), None);
     }
 
     #[test]
     fn conflict_both_modified() {
-        let output = "UU src/conflict.rs\n";
+        let output = "UU src/conflict.rs\0";
         let result = CliGitHandler::parse_conflicted_files(output);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].conflict_type, "both_modified");
@@ -8580,13 +8534,13 @@ mod tests {
     #[test]
     fn conflict_all_types() {
         let output = "\
-UU both_mod.rs
-AA both_add.rs
-DD both_del.rs
-AU added_by_us.rs
-UA added_by_them.rs
-DU deleted_by_us.rs
-UD deleted_by_them.rs
+UU both_mod.rs\0\
+AA both_add.rs\0\
+DD both_del.rs\0\
+AU added_by_us.rs\0\
+UA added_by_them.rs\0\
+DU deleted_by_us.rs\0\
+UD deleted_by_them.rs\0\
 ";
         let result = CliGitHandler::parse_conflicted_files(output);
         assert_eq!(result.len(), 7);
@@ -8602,7 +8556,7 @@ UD deleted_by_them.rs
 
     #[test]
     fn conflict_non_conflict_lines_ignored() {
-        let output = " M regular.rs\n?? untracked.rs\n";
+        let output = " M regular.rs\0?? untracked.rs\0";
         let result = CliGitHandler::parse_conflicted_files(output);
         assert!(result.is_empty());
     }
@@ -8639,7 +8593,7 @@ UD deleted_by_them.rs
 
     #[test]
     fn repo_status_untracked_file() {
-        let output = "?? new_file.txt\n";
+        let output = "?? new_file.txt\0";
         let status = CliGitHandler::parse_repo_status(output);
         assert_eq!(status.unversioned_files, vec!["new_file.txt"]);
         assert!(status.staged_files.is_empty());
@@ -8648,7 +8602,7 @@ UD deleted_by_them.rs
 
     #[test]
     fn repo_status_staged_new_file() {
-        let output = "A  new_staged.rs\n";
+        let output = "A  new_staged.rs\0";
         let status = CliGitHandler::parse_repo_status(output);
         assert_eq!(status.staged_files.len(), 1);
         assert_eq!(status.staged_files[0].path, "new_staged.rs");
@@ -8657,7 +8611,7 @@ UD deleted_by_them.rs
 
     #[test]
     fn repo_status_modified_unstaged() {
-        let output = " M changed.rs\n";
+        let output = " M changed.rs\0";
         let status = CliGitHandler::parse_repo_status(output);
         assert_eq!(status.changed_files.len(), 1);
         assert_eq!(status.changed_files[0].path, "changed.rs");
@@ -8666,7 +8620,7 @@ UD deleted_by_them.rs
 
     #[test]
     fn repo_status_staged_and_unstaged() {
-        let output = "MM both.rs\n";
+        let output = "MM both.rs\0";
         let status = CliGitHandler::parse_repo_status(output);
         assert_eq!(status.staged_files.len(), 1);
         assert_eq!(status.changed_files.len(), 1);
@@ -8674,7 +8628,7 @@ UD deleted_by_them.rs
 
     #[test]
     fn repo_status_conflict_lines_excluded_from_staged_changed() {
-        let output = "UU conflict.rs\nAA also_conflict.rs\n";
+        let output = "UU conflict.rs\0AA also_conflict.rs\0";
         let status = CliGitHandler::parse_repo_status(output);
         assert!(status.staged_files.is_empty());
         assert!(status.changed_files.is_empty());
