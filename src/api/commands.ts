@@ -486,6 +486,10 @@ export function resetTo(repoPath: string, target: string, mode: ResetMode): Prom
     return invoke<OperationResult>("reset", {request: {repoPath, target, mode}});
 }
 
+export function conflictMarkResolved(repoPath: string, filePath: string): Promise<OperationResult> {
+    return invoke<OperationResult>("conflict_mark_resolved", {request: {repoPath, filePath}});
+}
+
 export function conflictAcceptTheirs(repoPath: string, filePath: string): Promise<OperationResult> {
     return invoke<OperationResult>("conflict_accept_theirs", {request: {repoPath, filePath}});
 }
@@ -747,7 +751,7 @@ export function watchRepo(repoPath: string): Promise<void> {
     return invoke<void>("watch_repo", {repoPath});
 }
 
-export type RepoChange = {repoPath: string; generation: number; requiresFullRefresh: boolean};
+export type RepoChange = {repoPath: string; generation: number; requiresFullRefresh: boolean; indexOnly: boolean};
 
 export function repoChangeGeneration(repoPath: string): Promise<number | null> {
     return invoke<number | null>("repo_change_generation", {repoPath});

@@ -35,6 +35,7 @@ use super::types::{
 };
 
 mod current_pull;
+mod hook_trace;
 mod submodule_status;
 mod discard;
 pub mod quick_pull;
@@ -90,6 +91,66 @@ struct ConfiguredSubmodule {
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 impl CliGitHandler {
+    fn resolve_conflict_file(
+        request: &FileRequest,
+        side: Option<&str>,
+    ) -> GitResult<OperationResult> {
+        let repo_path = Self::normalise_repo_path(&request.repo_path)?;
+        let path = &request.file_path;
+        if path.is_empty() || path.contains('\0') {
+            return Err(GitError::InvalidInput(
+                "GITMUN_CONFLICT_INVALID_PATH".into(),
+            ));
+        }
+        let entries = Self::run_git_bytes(
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--unmerged",
+                "-z",
+                "--",
+                path,
+            ],
+            Some(&repo_path),
+        )?;
+        let exact = entries.split(|byte| *byte == 0).any(|entry| {
+            entry
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .is_some_and(|position| &entry[position + 1..] == path.as_bytes())
+        });
+        if !exact {
+            return Err(GitError::InvalidInput(
+                "GITMUN_CONFLICT_NOT_UNMERGED".into(),
+            ));
+        }
+        if let Some(side) = side {
+            Self::run_git(
+                &["--literal-pathspecs", "checkout", side, "--", path],
+                Some(&repo_path),
+            )?;
+        }
+        let mut pathspec = path.as_bytes().to_vec();
+        pathspec.push(0);
+        Self::run_git_with_stdin(
+            &[
+                "--literal-pathspecs",
+                "add",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            &repo_path,
+            &pathspec,
+        )?;
+        Ok(OperationResult {
+            message: String::new(),
+            output: None,
+            repo_path: Some(Self::path_to_string(&repo_path)),
+            backend_used: "git-cli".into(),
+            interpreted_error: None,
+        })
+    }
+
     const EMPTY_TREE_HASH: &'static str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     const SSH_ALLOWED_SIGNERS_ADDED: &'static str = "GITMUN_SSH_ALLOWED_SIGNERS_ADDED";
     const SSH_ALLOWED_SIGNERS_HOME_UNAVAILABLE: &'static str =
@@ -848,66 +909,6 @@ impl CliGitHandler {
         cleaned
     }
 
-    fn hooks_from_trace(trace_path: &Path) -> Vec<(String, String, Option<i32>)> {
-        let Ok(trace) = fs::read_to_string(trace_path) else {
-            return Vec::new();
-        };
-        let root_session_id = trace.lines().find_map(|line| {
-            serde_json::from_str::<serde_json::Value>(line)
-                .ok()?
-                .get("sid")?
-                .as_str()
-                .map(str::to_string)
-        });
-        let Some(root_session_id) = root_session_id else {
-            return Vec::new();
-        };
-        let mut hooks = Vec::new();
-        let mut exit_codes = HashMap::new();
-        for line in trace.lines() {
-            let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let Some(session_id) = event.get("sid").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            if session_id != root_session_id
-                && !session_id
-                    .strip_prefix(root_session_id.as_str())
-                    .is_some_and(|suffix| suffix.starts_with('/'))
-            {
-                continue;
-            }
-            let child_id = event.get("child_id").and_then(serde_json::Value::as_u64);
-            match event.get("event").and_then(serde_json::Value::as_str) {
-                Some("child_start")
-                    if event.get("child_class").and_then(serde_json::Value::as_str)
-                        == Some("hook") =>
-                {
-                    if let (Some(child_id), Some(hook_name)) = (
-                        child_id,
-                        event.get("hook_name").and_then(serde_json::Value::as_str),
-                    ) {
-                        hooks.push((format!("{session_id}:{child_id}"), hook_name.to_string()));
-                    }
-                }
-                Some("child_exit") => {
-                    if let (Some(child_id), Some(code)) = (
-                        child_id,
-                        event.get("code").and_then(serde_json::Value::as_i64),
-                    ) {
-                        exit_codes.insert(format!("{session_id}:{child_id}"), code as i32);
-                    }
-                }
-                _ => {}
-            }
-        }
-        hooks
-            .into_iter()
-            .map(|(key, hook_name)| (key.clone(), hook_name, exit_codes.get(&key).copied()))
-            .collect()
-    }
-
     fn run_git_with_hook_progress(
         repo_path: &Path,
         args: &[String],
@@ -927,6 +928,7 @@ impl CliGitHandler {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        let mut hook_trace = hook_trace::HookTrace::new(trace.path()).ok();
         let mut child = command.spawn()?;
         let stdout = child.stdout.take().expect("Git command stdout is piped");
         let stderr = child.stderr.take().expect("Git command stderr is piped");
@@ -989,47 +991,28 @@ impl CliGitHandler {
         };
         let stdout_reader = spawn_reader(Box::new(stdout), CommitOutputStream::Stdout);
         let stderr_reader = spawn_reader(Box::new(stderr), CommitOutputStream::Stderr);
-        let mut announced_hooks = HashSet::new();
-        let mut finished_hooks = HashSet::new();
+        let (completion_send, completion_receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(completion_send.send(child.wait()));
+        });
         let status = loop {
-            for (key, hook_name, hook_exit_status) in Self::hooks_from_trace(trace.path()) {
-                if announced_hooks.insert(key.clone()) {
-                    on_progress(CommitProgressEvent::HookStarted {
-                        hook_name: hook_name.clone(),
-                    });
-                }
-                if let Some(exit_status) = hook_exit_status
-                    && finished_hooks.insert(key)
-                {
-                    on_progress(CommitProgressEvent::HookFinished {
-                        hook_name,
-                        exit_status: Some(exit_status),
-                    });
+            if let Some(trace) = &mut hook_trace {
+                drop(trace.read_available(&on_progress));
+            }
+            match completion_receive.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(status) => break status?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(GitError::IoError(std::io::Error::from(std::io::ErrorKind::BrokenPipe).to_string()));
                 }
             }
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
         };
         drop(stdout_reader.join());
         drop(stderr_reader.join());
-        let hooks = Self::hooks_from_trace(trace.path());
-        for (key, hook_name, hook_exit_status) in &hooks {
-            if announced_hooks.insert(key.clone()) {
-                on_progress(CommitProgressEvent::HookStarted {
-                    hook_name: hook_name.clone(),
-                });
-            }
-            if let Some(exit_status) = hook_exit_status
-                && finished_hooks.insert(key.clone())
-            {
-                on_progress(CommitProgressEvent::HookFinished {
-                    hook_name: hook_name.clone(),
-                    exit_status: Some(*exit_status),
-                });
-            }
+        if let Some(trace) = &mut hook_trace {
+            drop(trace.read_available(&on_progress));
         }
+        let hooks = hook_trace.map(|trace| trace.hooks()).unwrap_or_default();
         let (output, output_truncated) = captured
             .lock()
             .map(|output| output.clone())
@@ -7326,41 +7309,13 @@ impl GitOperationHandler for CliGitHandler {
     }
 
     fn conflict_accept_theirs(&self, request: &FileRequest) -> GitResult<OperationResult> {
-        let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let file_path = request.file_path.trim();
-        if file_path.is_empty() {
-            return Err(GitError::InvalidInput("File path is required".to_string()));
-        }
-
-        Self::run_git(&["checkout", "--theirs", "--", file_path], Some(&repo_path))?;
-        Self::run_git(&["add", "--", file_path], Some(&repo_path))?;
-
-        Ok(OperationResult {
-            message: format!("Accepted theirs for {file_path}"),
-            output: None,
-            repo_path: Some(Self::path_to_string(&repo_path)),
-            backend_used: "git-cli".to_string(),
-            interpreted_error: None,
-        })
+        Self::resolve_conflict_file(request, Some("--theirs"))
     }
-
     fn conflict_accept_ours(&self, request: &FileRequest) -> GitResult<OperationResult> {
-        let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let file_path = request.file_path.trim();
-        if file_path.is_empty() {
-            return Err(GitError::InvalidInput("File path is required".to_string()));
-        }
-
-        Self::run_git(&["checkout", "--ours", "--", file_path], Some(&repo_path))?;
-        Self::run_git(&["add", "--", file_path], Some(&repo_path))?;
-
-        Ok(OperationResult {
-            message: format!("Accepted ours for {file_path}"),
-            output: None,
-            repo_path: Some(Self::path_to_string(&repo_path)),
-            backend_used: "git-cli".to_string(),
-            interpreted_error: None,
-        })
+        Self::resolve_conflict_file(request, Some("--ours"))
+    }
+    fn conflict_mark_resolved(&self, request: &FileRequest) -> GitResult<OperationResult> {
+        Self::resolve_conflict_file(request, None)
     }
 
     fn open_merge_tool(&self, request: &FileRequest) -> GitResult<OperationResult> {

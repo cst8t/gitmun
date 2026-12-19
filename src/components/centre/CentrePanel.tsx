@@ -136,6 +136,9 @@ type CentrePanelProps = {
   onRevertAbort: () => void;
   onConflictAcceptTheirs: (path: string) => void;
   onConflictAcceptOurs: (path: string) => void;
+  onConflictMarkResolved?: (path: string) => void;
+  conflictQueue?: readonly string[];
+  resolvedConflicts?: ReadonlySet<string>;
   onConflictResolveWithAi: (path: string) => void;
   getAiConflictEligibility?: (path: string) => Promise<{eligible: boolean; reason: string | null}>;
   onConflictResolveAllWithAi: (paths: string[]) => void;
@@ -277,6 +280,12 @@ function getOperationContent(
         title: t("operation.revertTitle"),
         message: t("operation.revertMessage", { count: operation.count ?? 0 }),
       };
+    case "conflict":
+      return {
+        kind: operation.kind,
+        title: t("operation.conflictTitle"),
+        message: t("operation.conflictMessage"),
+      };
     case "commitAndPush":
       return {
         kind: operation.kind,
@@ -302,7 +311,7 @@ export function CentrePanel(props: CentrePanelProps) {
   const operationContent = getOperationContent(props.operationLock, t);
   const operationFeedback = useDelayedOperationFeedback(props.operationLock);
   const inlineOperationContent = operationFeedback.showInline ? operationContent : null;
-  const popupOperationContent = operationFeedback.showPopup && operationContent && !props.hookProgress
+  const popupOperationContent = operationFeedback.showPopup && operationContent && operationContent.kind !== "conflict" && !props.hookProgress
     ? { ...operationContent, message: t("operation.stillRunningMessage") }
     : null;
   const totalChanges = props.stagedFiles.length + props.unstagedFiles.length + props.unversionedFiles.length;
@@ -342,7 +351,7 @@ export function CentrePanel(props: CentrePanelProps) {
           onMergeAbort={props.onMergeAbort}
           onCommitMerge={handleCommitMerge}
           isCommitting={props.isCommitting}
-          interactionLocked={props.aiResolvingPath !== null}
+          interactionLocked={props.aiResolvingPath !== null || Boolean(props.conflictQueue?.length)}
         />
       )}
       {!props.mergeInProgress && props.rebaseInProgress && (
@@ -353,7 +362,7 @@ export function CentrePanel(props: CentrePanelProps) {
           onRebaseContinue={props.onRebaseContinue}
           onRebaseAbort={props.onRebaseAbort}
           isRunning={props.isRebaseActionRunning}
-          interactionLocked={props.aiResolvingPath !== null}
+          interactionLocked={props.aiResolvingPath !== null || Boolean(props.conflictQueue?.length)}
         />
       )}
       {!props.mergeInProgress && !props.rebaseInProgress && props.cherryPickInProgress && (
@@ -364,7 +373,7 @@ export function CentrePanel(props: CentrePanelProps) {
           onCherryPickContinue={props.onCherryPickContinue}
           onCherryPickAbort={props.onCherryPickAbort}
           isRunning={props.isCherryPickActionRunning}
-          interactionLocked={props.aiResolvingPath !== null}
+          interactionLocked={props.aiResolvingPath !== null || Boolean(props.conflictQueue?.length)}
         />
       )}
       {!props.mergeInProgress && !props.rebaseInProgress && !props.cherryPickInProgress && props.revertInProgress && (
@@ -374,7 +383,7 @@ export function CentrePanel(props: CentrePanelProps) {
           onRevertContinue={props.onRevertContinue}
           onRevertAbort={props.onRevertAbort}
           isRunning={props.isRevertActionRunning}
-          interactionLocked={props.aiResolvingPath !== null}
+          interactionLocked={props.aiResolvingPath !== null || Boolean(props.conflictQueue?.length)}
         />
       )}
       {props.hookProgress && <HookProgressBanner progress={props.hookProgress} onDismiss={props.onHookRejectionClose ?? (() => {})} />}
@@ -484,6 +493,9 @@ export function CentrePanel(props: CentrePanelProps) {
           onCommit={props.onCommit}
           onConflictAcceptTheirs={props.onConflictAcceptTheirs}
           onConflictAcceptOurs={props.onConflictAcceptOurs}
+          onConflictMarkResolved={props.onConflictMarkResolved}
+          conflictQueue={props.conflictQueue}
+          resolvedConflicts={props.resolvedConflicts}
           onConflictResolveWithAi={props.onConflictResolveWithAi}
           getAiConflictEligibility={props.getAiConflictEligibility}
           onConflictResolveAllWithAi={props.onConflictResolveAllWithAi}

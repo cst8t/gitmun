@@ -224,6 +224,23 @@ describe("StagingView file tree", () => {
     await waitFor(() => expect(numstat).toHaveBeenCalledTimes(1));
   });
 
+  it("shows queued conflicts and permits resolving other files", () => {
+    const conflicts = ["one", "two", "three", "four"].map(path => ({path, conflictType: "both_modified"}));
+    const onConflictAcceptOurs = vi.fn();
+    renderStagingView({conflictedFiles: conflicts, mergeInProgress: true, submoduleBusy: true,
+      conflictQueue: ["one", "two"], resolvedConflicts: new Set(["four"]), onConflictAcceptOurs});
+    const row = (path: string) => within(screen.getByText(path).closest(".staging__conflict-row")!);
+    expect(row("one").getByText("Resolving")).toBeInTheDocument();
+    expect(row("four").getByText("Resolved")).toBeInTheDocument();
+    expect(row("four").getByTitle("Accept ours (keep current branch version)")).toBeDisabled();
+    expect(row("two").getByText("Queued")).toBeInTheDocument();
+    expect(row("one").getByTitle("Accept ours (keep current branch version)")).toBeDisabled();
+    expect(row("two").getByTitle("Accept ours (keep current branch version)")).toBeDisabled();
+    fireEvent.click(row("three").getByTitle("Accept ours (keep current branch version)"));
+    expect(onConflictAcceptOurs).toHaveBeenCalledWith("three");
+    expect(row("three").getByTitle("Open in merge tool")).toBeDisabled();
+  });
+
   it("hides conflict AI actions when the AI extension is disabled", () => {
     const conflict = {path: "src/report.ts", conflictType: "both_modified"};
 

@@ -173,6 +173,8 @@
     "verified": "Verified"
   },
   "operation": {
+    "conflictTitle": "Resolving conflicts",
+    "conflictMessage": "Gitmun is resolving the selected conflicts.",
     "commitAndPushMessage": "Gitmun is creating the commit and pushing it to the remote.",
     "commitAndPushTitle": "Committing and pushing",
     "commitMessage": "Gitmun is writing the commit. This can take a moment for large indexes.",
@@ -255,6 +257,9 @@
     "title": "Push Rejected"
   },
   "staging": {
+    "conflictResolving": "Resolving",
+    "conflictResolved": "Resolved",
+    "conflictQueued": "Queued",
     "aiResolve": "AI Resolve",
     "aiResolving": "Resolving...",
     "configureAi": "Configure AI",

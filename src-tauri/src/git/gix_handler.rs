@@ -1551,6 +1551,10 @@ impl GitOperationHandler for GixGitHandler {
         self.cli_fallback.conflict_accept_ours(request)
     }
 
+    fn conflict_mark_resolved(&self, request: &FileRequest) -> GitResult<OperationResult> {
+        self.cli_fallback.conflict_mark_resolved(request)
+    }
+
     fn open_merge_tool(&self, request: &FileRequest) -> GitResult<OperationResult> {
         self.cli_fallback.open_merge_tool(request)
     }

@@ -42,6 +42,7 @@ vi.mock("../api/commands", () => ({
     state.generation++;
     return state.commitResult;
   }),
+  conflictAcceptOurs: vi.fn(async () => {await state.record("ours"); state.generation++; return {backendUsed: "git-cli"};}),
   stageFiles: vi.fn(async () => {await state.record("stage"); return {backendUsed: "git-cli"};}),
   pushChanges: vi.fn(async () => {await state.record("push"); state.generation++; return state.pushResult;}),
 }));
@@ -114,6 +115,23 @@ describe("ProjectView commit refresh", () => {
     state.calls = {};
     return view;
   }
+
+  it("covers resolved index events but retains branch changes during resolution", async () => {
+    await mount();
+    await act(async () => {
+      centre().onConflictAcceptOurs("notes.txt");
+      centre().onStageFiles(["unrelated.txt"]);
+    });
+    expect(state.calls.ours).toBe(1);
+    expect(state.calls.stage).toBeUndefined();
+    expect(state.calls.status).toBe(1);
+    const change = {repoPath: "/repo", generation: state.generation, requiresFullRefresh: false};
+    await act(async () => {await state.listener?.({payload: {...change, indexOnly: true}});});
+    expect(state.calls.status).toBe(1);
+    await act(async () => {await state.listener?.({payload: {...change, indexOnly: false}});});
+    await waitFor(() => expect(state.calls.history).toBe(1));
+    expect(state.calls.status).toBe(2);
+  });
 
   it.each([false, true])("refreshes changed repository data after commit, amend=%s", async amend => {
     await mount();
@@ -200,7 +218,7 @@ describe("ProjectView commit refresh", () => {
     let result: Promise<boolean> | undefined;
     act(() => {result = Promise.resolve(centre().onCommit("measure", false, "commit"));});
     await waitFor(() => expect(state.calls.status).toBe(1));
-    act(() => {state.listener?.({payload:{repoPath:"/repo",generation:++state.generation,requiresFullRefresh:false}});});
+    act(() => {state.listener?.({payload:{repoPath:"/repo",generation:++state.generation,indexOnly:false,requiresFullRefresh:false}});});
     finishRefresh();
     await act(async () => {await result;});
     await waitFor(() => expect(state.calls.status).toBe(2));
@@ -216,7 +234,7 @@ describe("ProjectView commit refresh", () => {
     expect(state.calls.push ?? 0).toBe(0);
     state.rejectRefresh = false;
     await act(async () => {
-      state.listener?.({payload: {repoPath: "/repo", generation: state.generation, requiresFullRefresh: false}});
+      state.listener?.({payload: {repoPath: "/repo", generation: state.generation, indexOnly:false,requiresFullRefresh: false}});
     });
     expect(state.calls.status).toBe(2);
   });
@@ -234,7 +252,7 @@ describe("ProjectView commit refresh", () => {
   it("avoids repeating refreshes for a watcher event already covered by the commit", async () => {
     await mount();
     await act(async () => {await centre().onCommit("measure", false, "commit");});
-    await act(async () => {state.listener?.({payload:{repoPath:"/repo",generation:state.generation,requiresFullRefresh:false}}); await Promise.resolve();});
+    await act(async () => {state.listener?.({payload:{repoPath:"/repo",generation:state.generation,indexOnly:false,requiresFullRefresh:false}}); await Promise.resolve();});
     expect(state.calls.status).toBe(1);
     expect(state.calls.tags ?? 0).toBe(0);
   });
@@ -246,7 +264,7 @@ describe("ProjectView commit refresh", () => {
     await waitFor(() => expect(state.listener).not.toBe(previousListener));
     state.calls = {};
     await act(async () => {
-      previousListener?.({payload:{repoPath:"/repo",generation:1,requiresFullRefresh:true}});
+      previousListener?.({payload:{repoPath:"/repo",generation:1,indexOnly:false,requiresFullRefresh:true}});
       await Promise.resolve();
     });
     expect(state.calls.status ?? 0).toBe(0);
@@ -256,7 +274,7 @@ describe("ProjectView commit refresh", () => {
     await mount();
     act(() => {window.dispatchEvent(new Event("blur"));});
     await act(async () => {
-      state.listener?.({payload:{repoPath:"/repo",generation:1,requiresFullRefresh:true}});
+      state.listener?.({payload:{repoPath:"/repo",generation:1,indexOnly:false,requiresFullRefresh:true}});
       await Promise.resolve();
     });
     expect(state.calls.status ?? 0).toBe(0);
@@ -268,7 +286,7 @@ describe("ProjectView commit refresh", () => {
   it("refreshes metadata even when the generation was covered by the commit", async () => {
     await mount();
     await act(async () => {await centre().onCommit("measure", false, "commit");});
-    await act(async () => {state.listener?.({payload:{repoPath:"/repo",generation:state.generation,requiresFullRefresh:true}}); await Promise.resolve();});
+    await act(async () => {state.listener?.({payload:{repoPath:"/repo",generation:state.generation,indexOnly:false,requiresFullRefresh:true}}); await Promise.resolve();});
     await waitFor(() => expect(state.calls.status).toBe(2));
     expect(state.calls.tags).toBe(1);
     expect(state.calls.remotes).toBe(1);

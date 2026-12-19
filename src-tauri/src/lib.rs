@@ -44,6 +44,7 @@ struct RepoChange {
     repo_path: String,
     generation: u64,
     requires_full_refresh: bool,
+    index_only: bool,
 }
 
 struct StartupState(Mutex<Option<ShellStartupAction>>);
@@ -1349,6 +1350,7 @@ fn start_repo_watch(
         .and_then(|path| git_dir.join(path.trim()).canonicalize().ok())
         .unwrap_or_else(|| git_dir.clone());
     let root = common_dir.clone();
+    let git_dir_index = git_dir.join("index");
     let watched_path = repo_path.clone();
     let generation = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&generation);
@@ -1360,9 +1362,11 @@ fn start_repo_watch(
         }
         let mut relevant = false;
         let mut full = false;
+        let mut index_only = true;
         for path in &event.paths {
             if git_watch_path_is_relevant(path) {
                 relevant = true;
+                index_only &= path == &git_dir_index;
                 full |= path.strip_prefix(&root).map_or(true, requires_full_refresh);
             }
         }
@@ -1372,6 +1376,7 @@ fn start_repo_watch(
                 repo_path: watched_path.clone(),
                 generation: next,
                 requires_full_refresh: full,
+                index_only,
             }));
         }
     })
@@ -1395,6 +1400,7 @@ fn start_repo_watch(
                     Ok(next) => {
                         change.generation = next.generation;
                         change.requires_full_refresh |= next.requires_full_refresh;
+                        change.index_only &= next.index_only;
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         emit(change);
@@ -1756,6 +1762,7 @@ pub fn run() {
             commands::history::reset,
             commands::history::conflict_accept_theirs,
             commands::history::conflict_accept_ours,
+            commands::history::conflict_mark_resolved,
             commands::history::open_merge_tool,
             commands::recent_repositories::sync_recent_repositories,
             commands::repo::get_commit_markers,

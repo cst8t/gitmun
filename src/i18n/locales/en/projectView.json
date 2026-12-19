@@ -263,6 +263,8 @@
     "aiConflictRegionsApplied_one": "Applied 1 conflict region in {{file}}. Remaining conflicts are still unresolved.",
     "aiConflictRegionsApplied_other": "Applied {{count}} conflict regions in {{file}}. Remaining conflicts are still unresolved.",
     "acceptedOurs": "Accepted ours for {{file}}",
+    "conflictResolutionFailed": "Could not resolve {{path}}. Check the file before trying again.",
+    "conflictRefreshFailed": "Could not refresh conflicts. Refresh the repository before continuing.",
     "acceptedTheirs": "Accepted theirs for {{file}}",
     "alreadyUpToDate": "Already up to date",
     "amendedCommit": "Amended commit",

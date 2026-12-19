@@ -135,6 +135,7 @@ pub trait GitOperationHandler: Send + Sync {
     fn prune_remote(&self, request: &PruneRemoteRequest) -> GitResult<OperationResult>;
     fn conflict_accept_theirs(&self, request: &FileRequest) -> GitResult<OperationResult>;
     fn conflict_accept_ours(&self, request: &FileRequest) -> GitResult<OperationResult>;
+    fn conflict_mark_resolved(&self, request: &FileRequest) -> GitResult<OperationResult>;
     fn open_merge_tool(&self, request: &FileRequest) -> GitResult<OperationResult>;
 }
 
@@ -908,6 +909,7 @@ impl GitService {
         fn prune_remote(request: PruneRemoteRequest) -> GitResult<OperationResult>;
         fn conflict_accept_theirs(request: FileRequest) -> GitResult<OperationResult>;
         fn conflict_accept_ours(request: FileRequest) -> GitResult<OperationResult>;
+        fn conflict_mark_resolved(request: FileRequest) -> GitResult<OperationResult>;
         fn open_merge_tool(request: FileRequest) -> GitResult<OperationResult>;
         fn check_patch_file(request: ImportPatchRequest) -> GitResult<OperationResult>;
         fn import_patch_file(request: ImportPatchRequest) -> GitResult<OperationResult>;

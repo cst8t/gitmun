@@ -626,6 +626,70 @@ fn repo_with_merge_tool_conflict(tool_command: &str) -> TempDir {
 }
 
 #[test]
+fn manual_conflict_missing_side_does_not_stage_delete_modify_conflict() {
+    let dir = init_repo();
+    let repo = dir.path();
+    write_file(repo, "report.txt", "base");
+    git(repo, &["add", "report.txt"]);
+    git(repo, &["commit", "-m", "base"]);
+    git(repo, &["switch", "-c", "change"]);
+    write_file(repo, "report.txt", "changed");
+    git(repo, &["commit", "-am", "change"]);
+    git(repo, &["switch", "main"]);
+    git(repo, &["rm", "report.txt"]);
+    git(repo, &["commit", "-m", "delete"]);
+    let merge = Command::new("git").current_dir(repo).args(["merge", "change"]).output().unwrap();
+    assert_eq!(merge.status.code(), Some(1));
+    let request = file_request(&dir, "report.txt");
+    assert!(handler().conflict_accept_ours(&request).is_err());
+    assert!(!git_stdout(repo, &["ls-files", "--unmerged", "--", "report.txt"]).is_empty());
+    handler().conflict_accept_theirs(&request).expect("accept changed version");
+    assert_eq!(read_file(repo, "report.txt"), "changed");
+}
+
+#[test]
+fn manual_conflict_actions_handle_binary_and_missing_stage() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    for (stage, action, succeeds) in [(2, "ours", true), (3, "theirs", true), (2, "theirs", false)] {
+        let dir = init_repo();
+        let path = "binary [é].dat";
+        fs::write(dir.path().join(path), [0, 1, 2, 255]).unwrap();
+        let output = Command::new("git").current_dir(dir.path())
+            .args(["hash-object", "-w", path]).output().unwrap();
+        assert!(output.status.success());
+        let hash = String::from_utf8(output.stdout).unwrap();
+        let mut child = Command::new("git").current_dir(dir.path())
+            .args(["update-index", "--index-info"]).stdin(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "100644 {} {stage}\t{path}", hash.trim()).unwrap();
+        assert!(child.wait().unwrap().success());
+        let request = file_request(&dir, path);
+        let result = if action == "ours" { handler().conflict_accept_ours(&request) }
+            else { handler().conflict_accept_theirs(&request) };
+        assert_eq!(result.is_ok(), succeeds);
+        assert_eq!(fs::read(dir.path().join(path)).unwrap(), [0, 1, 2, 255]);
+        let unmerged = git_stdout(dir.path(), &["ls-files", "--unmerged", "--", path]);
+        assert_eq!(unmerged.is_empty(), succeeds);
+    }
+}
+
+#[test]
+fn manual_conflict_actions_require_exact_unmerged_path() {
+    for action in ["ours", "theirs", "resolved"] {
+        let dir = repo_with_merge_tool_conflict("true");
+        let request = file_request(&dir, "report conflict.txt");
+        match action {
+            "ours" => handler().conflict_accept_ours(&request),
+            "theirs" => handler().conflict_accept_theirs(&request),
+            _ => handler().conflict_mark_resolved(&request),
+        }.expect("resolve conflict");
+        let error = handler().conflict_mark_resolved(&request).unwrap_err();
+        assert!(error.to_string().contains("GITMUN_CONFLICT_NOT_UNMERGED"));
+    }
+}
+
+#[test]
 fn open_merge_tool_reports_failure_and_preserves_conflict() {
     let dir = repo_with_merge_tool_conflict("echo merge-tool-launch-failed >&2; exit 1");
     let content_before = read_file(dir.path(), "report conflict.txt");

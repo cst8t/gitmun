@@ -6,7 +6,7 @@ export type CommitDateMode = "AuthorDate" | "CommitterDate";
 export type CommitLogScope = "currentCheckout" | "allRefs";
 export type CommitPrimaryAction = "commit" | "commitAndPush";
 export type StagingOperationKind = "stage" | "stageAll" | "unstage" | "unstageAll" | "revert";
-export type LongRunningOperationKind = StagingOperationKind | CommitPrimaryAction | "submodule";
+export type LongRunningOperationKind = StagingOperationKind | CommitPrimaryAction | "submodule" | "conflict";
 
 export type StagingOperation = {
     kind: StagingOperationKind;
