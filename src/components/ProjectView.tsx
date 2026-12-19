@@ -498,6 +498,7 @@ export function ProjectView({
   const hookDecisionRef = useRef<((skipHooks: boolean) => void) | null>(null);
 
   useEffect(() => () => {
+    operationLockRef.current = null;
     hookDecisionRef.current?.(false);
     hookDecisionRef.current = null;
   }, []);
@@ -793,6 +794,34 @@ export function ProjectView({
     await Promise.all([refreshStatus(), refreshBranches(), refreshTags(), refreshRemotes(), refreshLog(), refreshStashes()]);
   }, [refreshStatus, refreshBranches, refreshTags, refreshRemotes, refreshLog, refreshStashes, commitSearch.refresh]);
 
+  // A watcher event may arrive while the reads covering its generation are still running.
+  const coveredChanges = useRef<Promise<number | null>>(Promise.resolve(null));
+  const refreshAfterCommit = useCallback(async (pushPending = false) => {
+    if (!repoPath) return;
+    const refresh = async () => {
+      const generation = await api.repoChangeGeneration(repoPath).catch(() => null);
+      commitSearch.refresh();
+      if (generation === null) {
+        void Promise.all([refreshTags(), refreshRemotes(), refreshStashes()]);
+      }
+      const [, updatedBranches] = await Promise.all([
+        refreshStatus({throwOnError: true}),
+        refreshBranches({throwOnError: true}),
+        refreshLog({force: true, throwOnError: true}),
+      ]);
+      return {generation, branch: updatedBranches?.find(branch => branch.isCurrent && !branch.isRemote)};
+    };
+    const pending = refresh();
+    coveredChanges.current = pending.then(result => result.generation, () => null);
+    try {
+      return await pending;
+    } catch {
+      const warning = pushPending ? t("toast.commitPushRefreshFailed") : t("toast.commitRefreshFailed");
+      showToast(warning, "error");
+      appendResultLog("error", warning, "unknown");
+    }
+  }, [repoPath, commitSearch.refresh, refreshStatus, refreshBranches, refreshLog, refreshTags, refreshRemotes, refreshStashes, showToast, t]);
+
   const createHookProgressChannel = useCallback((operation: GitHookOperation) => {
     const progress = new Channel<GitHookProgressEvent>();
     setHookProgress({operation, startedAt: Date.now(), phase: "running", hookName: null, output: "", outputTruncated: false, expanded: false});
@@ -812,6 +841,7 @@ export function ProjectView({
   const runBlockingHookOperation = useCallback(async <T extends Pick<OperationResult, "backendUsed">,>(
     hookOperation: Exclude<GitHookOperation, "checkout">,
     operation: (progress: Channel<GitHookProgressEvent>, skipHooks: boolean) => Promise<GitHookAttemptResult<T>>,
+    refreshOnCompletion = true,
   ): Promise<T | null> => {
     let skipHooks = false;
     for (;;) {
@@ -823,7 +853,7 @@ export function ProjectView({
         throw error;
       }
       if (attempt.status === "completed") {
-        await refreshAll().catch(() => undefined);
+        if (refreshOnCompletion) await refreshAll().catch(() => undefined);
         if (attempt.hookWarning) {
           setHookProgress(current => ({
             operation: hookOperation,
@@ -922,7 +952,14 @@ export function ProjectView({
     cancelPushRejection: handlePushRejectionCancel,
   } = useRemoteOperations({
     repoPath,
-    isMutationBlocked: () => Boolean(quickPullRecoveryBusy || quickPullRecovery || operationLockRef.current || hunkActionBusy || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning),
+    isMutationBlocked: commitAndPushId => {
+      const lock = operationLockRef.current;
+      const blockedByLock = commitAndPushId === undefined
+        ? lock !== null
+        : lock?.kind !== "commitAndPush" || lock.id !== commitAndPushId;
+      return Boolean(blockedByLock || quickPullRecoveryBusy || quickPullRecovery || hunkActionBusy
+        || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning);
+    },
     isBranchMutationBlocked: () => Boolean(operationLockRef.current || hunkActionBusy || hookProgress?.phase === "running" || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning),
     currentBranchInfo,
     remoteActionKind: remoteActionState.kind,
@@ -933,7 +970,8 @@ export function ProjectView({
     showToast,
     onForcePushComplete: handleForcePushComplete,
     onFetchAttemptComplete,
-    pushChanges: request => runBlockingHookOperation("push", (progress, skipHooks) => api.pushChanges(request, progress, skipHooks)),
+    refreshAfterPush: refreshAfterCommit,
+    pushChanges: request => runBlockingHookOperation("push", (progress, skipHooks) => api.pushChanges(request, progress, skipHooks), false),
     pullWithStrategy: async (strategy, quickPull, analysis, onStage) => {
       const stageProgress = new Channel<string>();
       stageProgress.onmessage = onStage;
@@ -1072,7 +1110,10 @@ export function ProjectView({
 
     api.watchRepo(repoPath).catch(() => {/* ignore - watcher is best-effort */});
 
-    listen("git-fs-changed", () => {
+    listen<api.RepoChange>("git-fs-changed", async ({payload}) => {
+      if (cancelled || payload.repoPath !== repoPath) return;
+      const covered = await coveredChanges.current;
+      if (cancelled || (!payload.requiresFullRefresh && covered !== null && payload.generation <= covered)) return;
       if (!windowFocusedRef.current) {
         pendingFocusRefreshRef.current = true;
         return;
@@ -1285,8 +1326,7 @@ export function ProjectView({
           if (skipHooks) {
             appendResultLog("info", t("log.commitHooksSkipped"), result.backendUsed);
           }
-          await refreshAll();
-          return true;
+          return {refresh: await refreshAfterCommit(operationLockRef.current?.kind === "commitAndPush")};
         }
 
         setHookProgress(current => current ? {...current, phase: "awaitingDecision", hookName: attempt.hookName, output: attempt.output ?? capturedOutput, outputTruncated: Boolean(attempt.outputTruncated), expanded: true} : current);
@@ -1316,7 +1356,7 @@ export function ProjectView({
       setHookProgress(null);
       hookDecisionRef.current = null;
     }
-  }, [repoPath, rebaseInProgress, cherryPickInProgress, revertInProgress, refreshAll, showToast, t]);
+  }, [repoPath, rebaseInProgress, cherryPickInProgress, revertInProgress, refreshAfterCommit, showToast, t]);
 
   const handleCommit = useCallback(async (message: string, amend: boolean) => {
     const operation = startOperation("commit");
@@ -1325,7 +1365,7 @@ export function ProjectView({
     }
 
     try {
-      return await runCommitRequest(message, amend);
+      return Boolean(await runCommitRequest(message, amend));
     } finally {
       finishOperation(operation);
     }
@@ -1342,12 +1382,19 @@ export function ProjectView({
       if (!committed) {
         return false;
       }
-      await handlePush();
+      if (!committed.refresh || operationLockRef.current !== operation) return true;
+      const branch = committed.refresh.branch;
+      if (!branch || branch.name !== currentBranchInfo?.name || branch.upstreamStatus !== "tracked"
+        || !branch.upstream || branch.upstream !== currentBranchInfo.upstream || !splitUpstreamRef(branch.upstream)) {
+        showToast(t("toast.commitPushTargetChanged"), "error");
+        return true;
+      }
+      await handlePush(undefined, operation.id);
       return true;
     } finally {
       finishOperation(operation);
     }
-  }, [finishOperation, handlePush, runCommitRequest, startOperation]);
+  }, [currentBranchInfo, finishOperation, handlePush, runCommitRequest, showToast, startOperation, t]);
 
   const handleStash = useCallback(() => {
     if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;

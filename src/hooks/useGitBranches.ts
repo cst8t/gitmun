@@ -25,7 +25,7 @@ export function useGitBranches(repoPath: string | null) {
     setError(null);
   }, [repoPath]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: {throwOnError?: boolean}) => {
     if (!repoPath) {
       setBranches([]);
       return;
@@ -39,11 +39,13 @@ export function useGitBranches(repoPath: string | null) {
       // already started for the same repo.
       if (currentRepoRef.current === repoPath && fetchId.current === myId) {
         setBranches(b);
+        return b;
       }
     } catch (e) {
       if (currentRepoRef.current === repoPath && fetchId.current === myId) {
         setError(String(e));
       }
+      if (options?.throwOnError) throw e;
     } finally {
       if (currentRepoRef.current === repoPath && fetchId.current === myId) {
         setLoading(false);

@@ -35,6 +35,7 @@ use super::types::{
 };
 
 mod current_pull;
+mod submodule_status;
 mod discard;
 pub mod quick_pull;
 
@@ -621,36 +622,8 @@ impl CliGitHandler {
         path.to_string_lossy().to_string()
     }
 
-    fn split_config_entry(line: &str) -> Option<(&str, &str)> {
-        let split_at = line.char_indices().find_map(|(index, ch)| {
-            if ch.is_whitespace() {
-                Some(index)
-            } else {
-                None
-            }
-        })?;
-        let key = line[..split_at].trim();
-        let value = line[split_at..].trim();
-        if key.is_empty() || value.is_empty() {
-            return None;
-        }
-        Some((key, value))
-    }
-
     fn submodule_name_from_key<'a>(key: &'a str, suffix: &str) -> Option<&'a str> {
         key.strip_prefix("submodule.")?.strip_suffix(suffix)
-    }
-
-    fn get_gitmodules_value(repo_path: &Path, name: &str, field: &str) -> Option<String> {
-        let key = format!("submodule.{name}.{field}");
-        Self::run_git_allow_exit_codes(
-            &["config", "--file", ".gitmodules", "--get", key.as_str()],
-            Some(repo_path),
-            &[1],
-        )
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
     }
 
     fn get_submodule_local_url(repo_path: &Path, name: &str) -> Option<String> {
@@ -741,43 +714,6 @@ impl CliGitHandler {
             return configured_url.to_string();
         }
         Self::join_relative_submodule_url(&Self::superproject_base_url(repo_path), configured_url)
-    }
-
-    fn collect_configured_submodules(repo_path: &Path) -> GitResult<Vec<ConfiguredSubmodule>> {
-        if !repo_path.join(".gitmodules").exists() {
-            return Ok(vec![]);
-        }
-
-        let output = Self::run_git_allow_exit_codes(
-            &[
-                "config",
-                "--file",
-                ".gitmodules",
-                "--get-regexp",
-                r"^submodule\..*\.path$",
-            ],
-            Some(repo_path),
-            &[1],
-        )?;
-
-        let mut submodules = Vec::new();
-        for line in output.lines() {
-            let Some((key, path)) = Self::split_config_entry(line) else {
-                continue;
-            };
-            let Some(name) = Self::submodule_name_from_key(key, ".path") else {
-                continue;
-            };
-            submodules.push(ConfiguredSubmodule {
-                name: name.to_string(),
-                path: path.to_string(),
-                configured_url: Self::get_gitmodules_value(repo_path, name, "url"),
-                branch: Self::get_gitmodules_value(repo_path, name, "branch"),
-            });
-        }
-
-        submodules.sort_by(|left, right| left.path.cmp(&right.path));
-        Ok(submodules)
     }
 
     fn validate_submodule_action(
@@ -1731,12 +1667,6 @@ impl CliGitHandler {
         Ok(())
     }
 
-    fn submodule_status_prefix(repo_path: &Path, path: &str) -> Option<char> {
-        Self::run_git_allow_exit_codes(&["submodule", "status", "--", path], Some(repo_path), &[1])
-            .ok()
-            .and_then(|output| output.chars().next())
-    }
-
     fn submodule_checked_out_commit(repo_path: &Path, path: &str) -> Option<String> {
         let submodule_path = repo_path.join(path);
         if !submodule_path.join(".git").exists() {
@@ -1790,160 +1720,6 @@ impl CliGitHandler {
         } else {
             SubmoduleState::Clean
         }
-    }
-
-    fn collect_gitlink_paths(repo_path: &Path) -> HashSet<String> {
-        let mut paths = HashSet::new();
-        if let Ok(output) = Self::run_git_allow_exit_codes_without_optional_locks(
-            &[
-                "-c",
-                "core.quotepath=false",
-                "-c",
-                "submodule.recurse=false",
-                "ls-files",
-                "--stage",
-            ],
-            Some(repo_path),
-            &[1],
-        ) {
-            for line in output.lines() {
-                if !line.starts_with("160000 ") {
-                    continue;
-                }
-                if let Some(path) = line.split_once('\t').map(|(_, path)| path.trim()) {
-                    if !path.is_empty() {
-                        paths.insert(path.to_string());
-                    }
-                }
-            }
-        }
-        if let Ok(output) = Self::run_git_allow_exit_codes_without_optional_locks(
-            &[
-                "-c",
-                "core.quotepath=false",
-                "-c",
-                "submodule.recurse=false",
-                "ls-tree",
-                "-r",
-                "-z",
-                "HEAD",
-            ],
-            Some(repo_path),
-            &[1, 128],
-        ) {
-            for record in output.split('\0') {
-                if !record.starts_with("160000 ") {
-                    continue;
-                }
-                if let Some(path) = record.split_once('\t').map(|(_, path)| path.trim()) {
-                    if !path.is_empty() {
-                        paths.insert(path.to_string());
-                    }
-                }
-            }
-        }
-        paths
-    }
-
-    pub(crate) fn collect_submodules_for_status(
-        repo_path: &Path,
-        dirty_submodule_paths: Option<&HashSet<String>>,
-    ) -> Vec<SubmoduleStatus> {
-        let mut configured = Self::collect_configured_submodules(repo_path).unwrap_or_default();
-        let unmerged = Self::run_git(&["ls-files", "--unmerged", "-z"], Some(repo_path))
-            .unwrap_or_default();
-        let conflicted_paths: HashSet<&str> = unmerged
-            .split('\0')
-            .filter_map(|entry| entry.split_once('\t').map(|(_, path)| path))
-            .collect();
-        let known_paths: HashSet<String> = configured.iter().map(|submodule| submodule.path.clone()).collect();
-        for path in Self::collect_gitlink_paths(repo_path) {
-            if known_paths.contains(&path) {
-                continue;
-            }
-            configured.push(ConfiguredSubmodule {
-                name: path.clone(),
-                path,
-                configured_url: None,
-                branch: None,
-            });
-        }
-        configured.sort_by(|left, right| left.path.cmp(&right.path));
-        configured
-            .into_iter()
-            .map(|submodule| {
-                let worktree_path = repo_path.join(&submodule.path);
-                let expected_commit = Self::submodule_index_commit(repo_path, &submodule.path);
-                let parent_head_commit = Self::submodule_head_commit(repo_path, &submodule.path);
-                let checked_out_commit =
-                    Self::submodule_checked_out_commit(repo_path, &submodule.path);
-                let initialised = checked_out_commit.is_some();
-                let status_prefix = Self::submodule_status_prefix(repo_path, &submodule.path);
-                let conflict = conflicted_paths.contains(submodule.path.as_str());
-                let uninitialised = status_prefix == Some('-')
-                    || (!initialised && expected_commit.is_some() && status_prefix != Some('U'));
-                let missing = !worktree_path.exists() && !uninitialised;
-                let dirty = initialised
-                    && dirty_submodule_paths
-                        .map(|paths| paths.contains(&submodule.path))
-                        .unwrap_or_else(|| Self::submodule_is_dirty(repo_path, &submodule.path));
-                let out_of_sync = status_prefix == Some('+')
-                    || expected_commit
-                        .as_ref()
-                        .zip(checked_out_commit.as_ref())
-                        .map(|(expected, checked_out)| expected != checked_out)
-                        .unwrap_or(false);
-                let staged_gitlink = !conflict && parent_head_commit != expected_commit;
-                let unstaged_gitlink = !conflict && initialised && expected_commit != checked_out_commit;
-                let local_url = Self::get_submodule_local_url(repo_path, &submodule.name);
-                let sync_required = submodule
-                    .configured_url
-                    .as_ref()
-                    .zip(local_url.as_ref())
-                    .map(|(configured_url, local_url)| {
-                        Self::resolved_submodule_url(repo_path, configured_url) != *local_url
-                    })
-                    .unwrap_or(false);
-                let state = Self::classify_submodule(
-                    conflict,
-                    missing,
-                    uninitialised,
-                    sync_required,
-                    dirty,
-                    out_of_sync,
-                );
-                let current_branch = if initialised {
-                    Self::submodule_current_branch(repo_path, &submodule.path)
-                } else {
-                    None
-                };
-
-                SubmoduleStatus {
-                    path: submodule.path,
-                    name: submodule.name,
-                    configured_url: submodule.configured_url,
-                    local_url,
-                    branch: submodule.branch,
-                    current_branch,
-                    expected_commit,
-                    parent_head_commit,
-                    checked_out_commit,
-                    staged_gitlink,
-                    unstaged_gitlink,
-                    upstream_branch: if initialised {
-                        Self::upstream_branch_name(&worktree_path)
-                    } else {
-                        None
-                    },
-                    initialised,
-                    missing,
-                    dirty,
-                    out_of_sync,
-                    sync_required,
-                    state,
-                }
-            })
-            .collect()
     }
 
     fn is_submodule_status_path(path: &str, submodule_paths: &HashSet<String>) -> bool {
@@ -4847,7 +4623,7 @@ impl GitOperationHandler for CliGitHandler {
     fn get_repo_status(&self, request: &RepoRequest) -> GitResult<RepoStatus> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
         let output = Self::run_git_without_optional_locks(
-            &["status", "--porcelain=v1", "-z"],
+            &["status", "--porcelain=v1", "-z", "--ignore-submodules=dirty"],
             Some(&repo_path),
         )?;
         let mut status = Self::parse_repo_status(&output);
@@ -4887,7 +4663,7 @@ impl GitOperationHandler for CliGitHandler {
 
         // Gather numstat for unstaged changes
         let unstaged_numstat =
-            Self::run_git_without_optional_locks(&["diff-files", "--numstat"], Some(&repo_path))
+            Self::run_git_without_optional_locks(&["diff-files", "--numstat", "--ignore-submodules=dirty"], Some(&repo_path))
                 .unwrap_or_default();
         let unstaged_stats = Self::parse_numstat(&unstaged_numstat);
 

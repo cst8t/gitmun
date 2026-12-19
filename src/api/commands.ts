@@ -747,6 +747,12 @@ export function watchRepo(repoPath: string): Promise<void> {
     return invoke<void>("watch_repo", {repoPath});
 }
 
+export type RepoChange = {repoPath: string; generation: number; requiresFullRefresh: boolean};
+
+export function repoChangeGeneration(repoPath: string): Promise<number | null> {
+    return invoke<number | null>("repo_change_generation", {repoPath});
+}
+
 export function unwatchRepo(): Promise<void> {
     return invoke<void>("unwatch_repo");
 }

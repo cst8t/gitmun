@@ -2210,7 +2210,7 @@ fn gix_status_detects_staged_submodule_change() {
 }
 
 #[test]
-fn gix_status_detects_untracked_submodule_change() {
+fn status_detects_untracked_submodule_change() {
     let (parent, _submodule) = repo_with_submodule();
     write_file(
         &parent.path().join("deps/lib"),
@@ -2218,12 +2218,115 @@ fn gix_status_detects_untracked_submodule_change() {
         "untracked",
     );
 
-    let status = gix_handler()
-        .get_repo_status(&repo_request(&parent))
-        .expect("gix get_repo_status");
+    for status in [
+        handler().get_repo_status(&repo_request(&parent)).unwrap(),
+        gix_handler()
+            .get_repo_status(&repo_request(&parent))
+            .unwrap(),
+    ] {
+        assert_eq!(status.submodules[0].state, SubmoduleState::Dirty);
+        assert!(status.submodules[0].dirty);
+    }
+}
 
-    assert_eq!(status.submodules[0].state, SubmoduleState::Dirty);
-    assert!(status.submodules[0].dirty);
+#[test]
+fn submodule_status_preserves_tracking_and_detached_heads_with_unusual_paths() {
+    let parent = init_unborn_repo();
+    let source = init_submodule_source();
+    let path = "deps/field notes [é]";
+    git(
+        parent.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source.path().to_str().unwrap(),
+            path,
+        ],
+    );
+    for detached in [false, true] {
+        if detached {
+            git(&parent.path().join(path), &["switch", "--detach"]);
+        }
+        for status in [
+            handler().get_repo_status(&repo_request(&parent)).unwrap(),
+            gix_handler()
+                .get_repo_status(&repo_request(&parent))
+                .unwrap(),
+        ] {
+            assert_eq!(status.submodules.len(), 1);
+            let module = &status.submodules[0];
+            assert_eq!(module.path, path);
+            assert!(module.staged_gitlink);
+            assert_eq!(module.parent_head_commit, None);
+            assert_eq!(
+                module.current_branch.as_deref(),
+                (!detached).then_some("main")
+            );
+            assert_eq!(
+                module.upstream_branch.as_deref(),
+                (!detached).then_some("origin/main")
+            );
+            assert_eq!(module.expected_commit, module.checked_out_commit);
+        }
+    }
+}
+
+#[test]
+fn submodule_status_reads_linked_worktree_index() {
+    let (parent, _source) = repo_with_submodule();
+    let worktrees = TempDir::new().unwrap();
+    let linked = worktrees.path().join("linked");
+    git(
+        parent.path(),
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let request = RepoRequest {
+        repo_path: linked.to_str().unwrap().to_string(),
+    };
+    for status in [
+        handler().get_repo_status(&request).unwrap(),
+        gix_handler().get_repo_status(&request).unwrap(),
+    ] {
+        assert_eq!(status.submodules.len(), 1);
+        let module = &status.submodules[0];
+        assert_eq!(module.state, SubmoduleState::Uninitialised);
+        assert_eq!(module.expected_commit, module.parent_head_commit);
+        assert!(!module.initialised);
+    }
+}
+
+#[test]
+fn submodule_status_keeps_conflicts_known_only_to_the_index() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let parent = init_repo();
+    let head = git_stdout(parent.path(), &["rev-parse", "HEAD"]);
+    let mut command = Command::new("git")
+        .current_dir(parent.path())
+        .args(["update-index", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(command.stdin.take().unwrap(), "160000 {head} 2\tdeps/lib").unwrap();
+    assert!(command.wait().unwrap().success());
+    for status in [
+        handler().get_repo_status(&repo_request(&parent)).unwrap(),
+        gix_handler()
+            .get_repo_status(&repo_request(&parent))
+            .unwrap(),
+    ] {
+        assert_eq!(status.submodules[0].state, SubmoduleState::Conflict);
+        assert_eq!(status.submodules[0].path, "deps/lib");
+        assert!(
+            status
+                .conflicted_files
+                .iter()
+                .any(|file| file.path == "deps/lib")
+        );
+    }
 }
 
 #[test]

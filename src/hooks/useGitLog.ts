@@ -44,7 +44,7 @@ export function useGitLog(
     commitCountRef.current = 0;
   }, [repoPath, scope, topoOrder]);
 
-  const refresh = useCallback(async (options?: { force?: boolean }) => {
+  const refresh = useCallback(async (options?: { force?: boolean; throwOnError?: boolean }) => {
     if (!windowFocused && options?.force !== true) {
       pendingBlurredRefreshRef.current = true;
       return;
@@ -81,6 +81,7 @@ export function useGitLog(
       if (currentRepoRef.current === repoPath && currentScopeRef.current === scope && currentTopoOrderRef.current === topoOrder && refreshRequestId.current === myId) {
         setError(String(e));
       }
+      if (options?.throwOnError) throw e;
     } finally {
       if (currentRepoRef.current === repoPath && currentScopeRef.current === scope && currentTopoOrderRef.current === topoOrder && refreshRequestId.current === myId) {
         setLoading(false);
