@@ -1657,7 +1657,7 @@ pub fn run() {
             ai::commands::get_ai_commit_context_preview,
             ai::commands::get_ai_writing_context_preview,
             ai::commands::generate_ai_writing,
-            ai::commands::get_ai_conflict_eligibility,
+            ai::commands::get_ai_conflict_eligibilities,
             ai::commands::resolve_conflict_with_ai,
             ai::commands::regenerate_ai_conflict_regions,
             ai::commands::get_ai_conflict_context_preview,

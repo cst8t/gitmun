@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import React from "react";
 import type { FileStatusItem } from "../../types";
 import "../../i18n";
-import { getAiConflictEligibility, getNumstat } from "../../api/commands";
+import { getNumstat } from "../../api/commands";
 import { StagingView } from "./StagingView";
 
 const aiProgressListeners = vi.hoisted(() => new Set<(
@@ -19,7 +19,6 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 vi.mock("../../api/commands", () => ({
-  getAiConflictEligibility: vi.fn(async () => ({eligible: true, reason: null})),
   getCommitMessageRecovery: vi.fn(() => new Promise(() => {})),
   getNumstat: vi.fn(),
 }));
@@ -146,7 +145,7 @@ function baseProps(overrides: Partial<React.ComponentProps<typeof StagingView>> 
     onConflictAcceptTheirs: vi.fn(),
     onConflictAcceptOurs: vi.fn(),
     onConflictResolveWithAi: vi.fn(),
-    getAiConflictEligibility: path => getAiConflictEligibility("/repo", path),
+    getAiConflictEligibility: async paths => paths.map(filePath => ({filePath, eligible: true, reason: null})),
     onConflictResolveAllWithAi: vi.fn(),
     onCancelAiConflict: vi.fn(),
     onOpenMergeTool: vi.fn(),
@@ -260,16 +259,45 @@ describe("StagingView file tree", () => {
     await waitFor(() => expect(screen.getByText("AI Resolve")).toBeEnabled());
   });
 
+  it("requests only remaining conflicts when the list shrinks", async () => {
+    const files = Array.from({length: 100}, (_, index) => ({path: `note${index}.txt`, conflictType: "both_modified"}));
+    const inspect = vi.fn(async (paths: string[]) => paths.map(filePath => ({
+      filePath, eligible: true, reason: null, token: filePath,
+    })));
+    const props = baseProps({conflictedFiles: files, mergeInProgress: true, aiEnabled: true, aiConfigured: true, getAiConflictEligibility: inspect});
+    const view = render(<StagingView {...props} />);
+    await waitFor(() => expect(inspect).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole("button", {name: "AI Resolve All"})).toBeEnabled());
+    view.rerender(<StagingView {...props} conflictedFiles={files.slice(1)} />);
+    await waitFor(() => expect(inspect).toHaveBeenCalledTimes(2));
+    expect(inspect.mock.calls[1][0]).toHaveLength(99);
+    expect(inspect.mock.calls[1][0]).not.toContain(files[0].path);
+  });
+
+  it("ignores obsolete eligibility responses after the conflict list changes", async () => {
+    let finish!: (value: Array<{filePath: string; eligible: boolean; reason: string | null; token: string | null}>) => void;
+    const inspect = vi.fn()
+      .mockImplementationOnce(() => new Promise(resolve => {finish = resolve;}))
+      .mockResolvedValueOnce([{filePath: "second", eligible: true, reason: null, token: "new"}]);
+    const props = baseProps({conflictedFiles: [{path: "first", conflictType: "both_modified"}], mergeInProgress: true, aiEnabled: true, aiConfigured: true, getAiConflictEligibility: inspect});
+    const view = render(<StagingView {...props} />);
+    await waitFor(() => expect(inspect).toHaveBeenCalledTimes(1));
+    view.rerender(<StagingView {...props} conflictedFiles={[{path: "second", conflictType: "both_modified"}]} />);
+    await waitFor(() => expect(screen.getByText("second").closest(".staging__conflict-row")!.querySelector(".staging__conflict-btn--ai")!).toBeEnabled());
+    await act(async () => {finish([{filePath: "first", eligible: false, reason: "unknown", token: null}]);});
+    expect(screen.getByText("second").closest(".staging__conflict-row")!.querySelector(".staging__conflict-btn--ai")!).toBeEnabled();
+  });
+
   it("keeps an ineligible first conflict in the bulk review request", async () => {
     const onConflictResolveAllWithAi = vi.fn();
     const conflicts = [
       {path: "src/report.ts", conflictType: "both_modified"},
       {path: "src/summary.ts", conflictType: "both_modified"},
     ];
-    vi.mocked(getAiConflictEligibility)
-      .mockResolvedValueOnce({eligible: false, reason: "unsupportedFile"})
-      .mockResolvedValueOnce({eligible: true, reason: null});
     renderStagingView({
+      getAiConflictEligibility: async paths => paths.map((filePath, index) => ({
+        filePath, eligible: index !== 0, reason: index === 0 ? "unsupportedFile" : null,
+      })),
       conflictedFiles: conflicts,
       mergeInProgress: true,
       aiEnabled: true,

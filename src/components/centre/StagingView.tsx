@@ -79,7 +79,8 @@ type StagingViewProps = {
   conflictQueue?: readonly string[];
   resolvedConflicts?: ReadonlySet<string>;
   onConflictResolveWithAi: (path: string) => void;
-  getAiConflictEligibility?: (path: string) => Promise<{eligible: boolean; reason: string | null}>;
+  getAiConflictEligibility?: (paths: string[], signal: AbortSignal) =>
+    Promise<Array<{filePath: string; eligible: boolean; reason: string | null}>>;
   onConflictResolveAllWithAi: (paths: string[]) => void;
   onCancelAiConflict: () => void;
   onOpenMergeTool: (path: string) => void;
@@ -664,19 +665,18 @@ export function StagingView({
       setAiEligibility({});
       return;
     }
-    let cancelled = false;
-    Promise.all(conflictedFiles.map(async file => {
-      try {
-        return [file.path, await getAiConflictEligibility(file.path)] as const;
-      } catch {
-        return [file.path, {eligible: false, reason: "unknown"}] as const;
+    const controller = new AbortController();
+    setAiEligibility({});
+    getAiConflictEligibility(conflictedFiles.map(file => file.path), controller.signal).then(entries => {
+      if (!controller.signal.aborted) {
+        setAiEligibility(Object.fromEntries(entries.map(entry => [entry.filePath, entry])));
       }
-    })).then(entries => {
-      if (!cancelled) setAiEligibility(Object.fromEntries(entries));
+    }).catch(() => {
+      if (!controller.signal.aborted) setAiEligibility(Object.fromEntries(conflictedFiles.map(file => [
+        file.path, {eligible: false, reason: "unknown"},
+      ])));
     });
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [aiConfigured, conflictedFiles, getAiConflictEligibility, repoPath]);
 
   const eligibleConflictPaths = useMemo(

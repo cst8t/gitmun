@@ -140,7 +140,8 @@ type CentrePanelProps = {
   conflictQueue?: readonly string[];
   resolvedConflicts?: ReadonlySet<string>;
   onConflictResolveWithAi: (path: string) => void;
-  getAiConflictEligibility?: (path: string) => Promise<{eligible: boolean; reason: string | null}>;
+  getAiConflictEligibility?: (paths: string[], signal: AbortSignal) =>
+    Promise<Array<{filePath: string; eligible: boolean; reason: string | null}>>;
   onConflictResolveAllWithAi: (paths: string[]) => void;
   onCancelAiConflict: () => void;
   onOpenMergeTool: (path: string) => void;

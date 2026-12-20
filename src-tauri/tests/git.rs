@@ -675,6 +675,62 @@ fn manual_conflict_actions_handle_binary_and_missing_stage() {
 }
 
 #[test]
+fn manual_conflict_actions_follow_git_stages_during_replay() {
+    for args in [
+        ["rebase", "report-update"],
+        ["cherry-pick", "report-update"],
+        ["revert", "report-update"],
+    ] {
+        for ours in [true, false] {
+            let dir = repo_with_merge_tool_conflict("true");
+            let repo = dir.path();
+            git(repo, &["merge", "--abort"]);
+            let output = Command::new("git").current_dir(repo).args(args).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            let path = "report conflict.txt";
+            let stage = if ours { 2 } else { 3 };
+            let expected = git_stdout(repo, &["show", &format!(":{stage}:{path}")]);
+            let request = file_request(&dir, path);
+            if ours {
+                handler().conflict_accept_ours(&request).unwrap();
+            } else {
+                handler().conflict_accept_theirs(&request).unwrap();
+            }
+            assert_eq!(git_stdout(repo, &["show", &format!(":{path}")]), expected);
+        }
+    }
+}
+
+#[test]
+fn manual_conflict_actions_leave_a_locked_index_unmerged() {
+    let dir = repo_with_merge_tool_conflict("true");
+    let repo = dir.path();
+    let before = git_stdout(repo, &["ls-files", "-u"]);
+    write_file(repo, ".git/index.lock", "another writer");
+    let request = file_request(&dir, "report conflict.txt");
+    assert!(handler().conflict_mark_resolved(&request).is_err());
+    assert_eq!(git_stdout(repo, &["ls-files", "-u"]), before);
+    assert_eq!(read_file(repo, ".git/index.lock"), "another writer");
+}
+
+#[test]
+fn manual_conflict_actions_recheck_external_staging() {
+    let dir = repo_with_merge_tool_conflict("true");
+    let path = "report conflict.txt";
+    let request = file_request(&dir, path);
+    write_file(dir.path(), path, "external resolution");
+    git(dir.path(), &["add", "--", path]);
+    write_file(dir.path(), path, "new work");
+    let error = handler().conflict_accept_theirs(&request).unwrap_err();
+    assert!(error.to_string().contains("GITMUN_CONFLICT_NOT_UNMERGED"));
+    assert_eq!(read_file(dir.path(), path), "new work");
+    assert_eq!(
+        git_stdout(dir.path(), &["show", ":report conflict.txt"]),
+        "external resolution"
+    );
+}
+
+#[test]
 fn manual_conflict_actions_require_exact_unmerged_path() {
     for action in ["ours", "theirs", "resolved"] {
         let dir = repo_with_merge_tool_conflict("true");

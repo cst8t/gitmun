@@ -15,7 +15,11 @@ type Batch = {
 type Options = {
   repoPath: string | null;
   blocked: boolean;
-  refreshStatus: (options: {throwOnError: boolean}) => Promise<void>;
+  refreshStatus: (options: {
+    throwOnError: boolean;
+    silent?: boolean;
+    shouldPublish?: () => boolean;
+  }) => Promise<void>;
   startOperation: (kind: "conflict") => LongRunningOperation | null;
   finishOperation: (operation: LongRunningOperation) => void;
   showToast: (message: string, type?: ToastType) => void;
@@ -42,6 +46,8 @@ export function useConflictQueue({
   async function drain(repo: string, batch: Batch, operation: LongRunningOperation) {
     let generation: number | null = null;
     let lastRefresh = performance.now();
+    let intermediateRunning = false;
+    let revision = 0;
     try {
       while (batch.pending.length && current.current === batch) {
         const {path, side} = batch.pending[0];
@@ -54,6 +60,7 @@ export function useConflictQueue({
           const key = side === "mark" ? "stagedFiles" : side === "ours" ? "acceptedOurs" : "acceptedTheirs";
           showToast(t(`toast.${key}`, params));
           appendResultLog("success", t(`log.${key}`, params), result.backendUsed);
+          revision++;
           batch.pending.shift();
           setResolved(previous => new Set(previous).add(path));
         } catch (error) {
@@ -68,7 +75,21 @@ export function useConflictQueue({
           await new Promise(resolve => setTimeout(resolve, 16));
         }
         if (current.current !== batch) return null;
-        if (!batch.pending.length || performance.now() - lastRefresh >= 500) {
+        if (batch.pending.length) {
+          setQueue(batch.pending.map(item => item.path));
+          if (!intermediateRunning && performance.now() - lastRefresh >= 2000) {
+            lastRefresh = performance.now();
+            intermediateRunning = true;
+            const snapshot = revision;
+            void refreshStatus({
+              silent: true,
+              throwOnError: false,
+              shouldPublish: () => current.current === batch && revision === snapshot,
+            }).finally(() => {intermediateRunning = false;});
+          }
+        } else {
+          // Invalidate any outstanding snapshot before the final generation check.
+          revision++;
           const beforeRead = await api.repoChangeGeneration(repo).catch(() => null);
           if (current.current !== batch) return null;
           try {
@@ -80,7 +101,6 @@ export function useConflictQueue({
           generation = beforeRead;
           lastRefresh = performance.now();
         }
-        if (current.current === batch) setQueue(batch.pending.map(item => item.path));
       }
       return generation;
     } finally {

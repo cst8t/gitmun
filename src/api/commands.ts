@@ -112,7 +112,6 @@ export {
     getAiRepositoryPolicy,
     getAiUsageHistory,
     getAiConflictContextPreview,
-    getAiConflictEligibility,
     grantAiConsent,
     regenerateAiConflictRegions,
     resolveConflictWithAi,

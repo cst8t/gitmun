@@ -15,7 +15,7 @@ vi.mock("../utils/resultLog", () => ({appendResultLog: vi.fn()}));
 
 function setup() {
   const coveredIndex = {current: Promise.resolve<number | null>(null)};
-  const refreshStatus = vi.fn(async () => {});
+  const refreshStatus = vi.fn<Parameters<typeof useConflictQueue>[0]["refreshStatus"]>(async () => {});
   const finishOperation = vi.fn();
   const showToast = vi.fn();
   const hook = renderHook((repoPath: string) => useConflictQueue({
@@ -58,7 +58,7 @@ describe("manual conflict queue", () => {
     const clock = vi.spyOn(performance, "now").mockReturnValue(0);
     try {
       git.conflictAcceptOurs.mockImplementationOnce(async () => {
-        clock.mockReturnValue(501);
+        clock.mockReturnValue(2001);
         return {backendUsed: "git-cli"};
       });
       await act(async () => {
@@ -68,6 +68,56 @@ describe("manual conflict queue", () => {
       });
       expect(refreshStatus).toHaveBeenCalledTimes(2);
       expect(refreshStatus).toHaveBeenCalledBefore(git.conflictMarkResolved);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("continues writing while one intermediate read is in flight and invalidates its result", async () => {
+    const {result, coveredIndex, refreshStatus, finishOperation} = setup();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    let complete!: () => void;
+    const late = new Promise<void>(resolve => {complete = resolve;});
+    refreshStatus.mockImplementationOnce(() => late);
+    git.conflictAcceptOurs.mockImplementationOnce(async () => {
+      clock.mockReturnValue(2000);
+      return {backendUsed: "git-cli"};
+    });
+    git.conflictAcceptTheirs.mockImplementationOnce(async () => {
+      clock.mockReturnValue(5000);
+      return {backendUsed: "git-cli"};
+    });
+    try {
+      await act(async () => {
+        result.current.enqueue("a", "ours");
+        result.current.enqueue("b", "theirs");
+        result.current.enqueue("c", "mark");
+        expect(await coveredIndex.current).toBe(42);
+      });
+      expect(refreshStatus).toHaveBeenCalledTimes(2);
+      expect(refreshStatus).toHaveBeenLastCalledWith({throwOnError: true});
+      expect(finishOperation).toHaveBeenCalledOnce();
+      expect(refreshStatus.mock.calls[0][0].shouldPublish?.()).toBe(false);
+    } finally {
+      complete();
+      clock.mockRestore();
+    }
+  });
+
+  it("does not pause a short burst after the old half-second threshold", async () => {
+    const {result, coveredIndex, refreshStatus} = setup();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    git.conflictAcceptOurs.mockImplementationOnce(async () => {
+      clock.mockReturnValue(1590);
+      return {backendUsed: "git-cli"};
+    });
+    try {
+      await act(async () => {
+        result.current.enqueue("a", "ours");
+        result.current.enqueue("b", "mark");
+        await coveredIndex.current;
+      });
+      expect(refreshStatus).toHaveBeenCalledOnce();
     } finally {
       clock.mockRestore();
     }

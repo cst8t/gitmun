@@ -4,7 +4,7 @@ import type {
     AiCommitCandidatesResult,
     AiCommitWorkflow,
     AiConfigurationView,
-    AiConflictEligibility,
+    AiConflictEligibilityEntry,
     AiConflictProposalResult,
     AiConflictResolutionResult,
     AiConnectionTestResult,
@@ -200,13 +200,12 @@ export function undoAiConflictBatch(proposalIds: string[]): Promise<AiConflictBa
     return invoke<AiConflictBatchUndoResult>("undo_ai_conflict_batch", {proposalIds});
 }
 
-export function getAiConflictEligibility(
+export function getAiConflictEligibilities(
     repoPath: string,
-    filePath: string,
-): Promise<AiConflictEligibility> {
-    return invoke<AiConflictEligibility>("get_ai_conflict_eligibility", {
-        request: {repoPath, filePath},
-    });
+    filePaths: string[],
+    previous: AiConflictEligibilityEntry[],
+): Promise<AiConflictEligibilityEntry[]> {
+    return invoke("get_ai_conflict_eligibilities", {request: {repoPath, filePaths, previous}});
 }
 
 export function connectChatGpt(profileId: string, reconsent: boolean, callbackMessage: string, operationId: string): Promise<AiConfigurationView> {

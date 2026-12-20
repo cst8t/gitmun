@@ -102,23 +102,74 @@ impl CliGitHandler {
                 "GITMUN_CONFLICT_INVALID_PATH".into(),
             ));
         }
-        let entries = Self::run_git_bytes(
-            &[
-                "--literal-pathspecs",
-                "ls-files",
-                "--unmerged",
-                "-z",
-                "--",
-                path,
-            ],
-            Some(&repo_path),
-        )?;
-        let exact = entries.split(|byte| *byte == 0).any(|entry| {
-            entry
-                .iter()
-                .position(|byte| *byte == b'\t')
-                .is_some_and(|position| &entry[position + 1..] == path.as_bytes())
-        });
+        let exact = if ["GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+        {
+            None
+        } else {
+            resolve_git_dir(&repo_path)
+                .and_then(|dir| {
+                    gix::index::File::at(
+                        dir.join("index"),
+                        gix::hash::Kind::Sha1,
+                        false,
+                        Default::default(),
+                    )
+                    .ok()
+                })
+                .and_then(|index| {
+                    if index.is_sparse()
+                        || index.link().is_some()
+                        || index.checksum().is_none_or(|id| id.is_null())
+                    {
+                        return None;
+                    }
+                    use gix::index::entry::Stage;
+                    let stages: &[Stage] = match side {
+                        Some("--ours") => &[Stage::Ours],
+                        Some("--theirs") => &[Stage::Theirs],
+                        _ => &[Stage::Base, Stage::Ours, Stage::Theirs],
+                    };
+                    let path = gix::bstr::BStr::new(path.as_bytes());
+                    Some(
+                        stages
+                            .iter()
+                            .any(|stage| index.entry_by_path_and_stage(path, *stage).is_some()),
+                    )
+                })
+        };
+        let exact = match exact {
+            Some(exact) => exact,
+            None => {
+                let entries = Self::run_git_bytes(
+                    &[
+                        "--literal-pathspecs",
+                        "ls-files",
+                        "--unmerged",
+                        "-z",
+                        "--",
+                        path,
+                    ],
+                    Some(&repo_path),
+                )?;
+                entries.split(|byte| *byte == 0).any(|entry| {
+                    entry
+                        .iter()
+                        .position(|byte| *byte == b'\t')
+                        .is_some_and(|position| {
+                            let stage = entry[..position].split(|byte| *byte == b' ').next_back();
+                            let wanted = match side {
+                                Some("--ours") => Some(b"2".as_slice()),
+                                Some("--theirs") => Some(b"3".as_slice()),
+                                _ => None,
+                            };
+                            &entry[position + 1..] == path.as_bytes()
+                                && wanted.is_none_or(|wanted| stage == Some(wanted))
+                        })
+                })
+            }
+        };
         if !exact {
             return Err(GitError::InvalidInput(
                 "GITMUN_CONFLICT_NOT_UNMERGED".into(),
