@@ -519,6 +519,7 @@ export function ProjectView({
   const [showAiWriting, setShowAiWriting] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchSettingsKey, setSearchSettingsKey] = useState("AuthorDate:");
+  const [verificationRevision, setVerificationRevision] = useState(0);
   const [windowFocused, setWindowFocused] = useState(() => (
     typeof document === "undefined" ? true : document.hasFocus()
   ));
@@ -1072,6 +1073,7 @@ export function ProjectView({
   const pendingFocusRefreshRef = useRef(false);
   useEffect(() => {
     const setFocused = (focused: boolean) => {
+      if (focused && !windowFocusedRef.current) setVerificationRevision(value => value + 1);
       setWindowFocused(focused);
       windowFocusedRef.current = focused;
       if (focused && pendingFocusRefreshRef.current) {
@@ -1124,6 +1126,7 @@ export function ProjectView({
         pendingFocusRefreshRef.current = true;
         return;
       }
+      if (payload.requiresFullRefresh) setVerificationRevision(value => value + 1);
       refreshCoalescerRef.current.trigger();
     }).then(fn => { if (cancelled) fn(); else unlisten = fn; });
 
@@ -2497,7 +2500,10 @@ export function ProjectView({
     onFetch: () => { if (!pullLocked) void handleFetch(); },
     onPull: () => { if (!pullLocked) void handlePull(); },
     onOpenSettings: onSettingsClick,
-    onRefresh: refreshAll,
+    onRefresh: () => {
+      setVerificationRevision(value => value + 1);
+      return refreshAll();
+    },
   });
 
   return (
@@ -2820,6 +2826,7 @@ export function ProjectView({
                   shallow={status?.shallow ?? false}
                   activeTab={centreTab}
                   onTabChange={setCentreTab}
+                  verificationRevision={verificationRevision}
                   selectedCommitHash={selectedCommitHash}
                   onSelectCommit={setSelectedCommitHash}
                   onCreateTagAtCommit={handleCreateTagAtCommit}

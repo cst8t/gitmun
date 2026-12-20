@@ -82,6 +82,7 @@ type CentrePanelProps = {
   detachedHead: boolean;
   shallow: boolean;
   onTabChange: (tab: CentreTab) => void;
+  verificationRevision?: number;
   selectedCommitHash: string | null;
   onSelectCommit: (commitHash: string) => void;
   onCreateTagAtCommit?: (commitHash: string) => void;
@@ -543,6 +544,7 @@ export function CentrePanel(props: CentrePanelProps) {
           showCommitGraph={effectiveShowCommitGraph}
           detachedHead={props.detachedHead}
           shallow={props.shallow}
+          verificationRevision={props.verificationRevision}
           selectedCommitHash={props.selectedCommitHash}
           onSelectCommit={props.onSelectCommit}
           onCreateTagAtCommit={props.onCreateTagAtCommit}
