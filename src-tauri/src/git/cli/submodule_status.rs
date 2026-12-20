@@ -3,6 +3,53 @@ use std::path::Path;
 
 use super::{CliGitHandler, ConfiguredSubmodule, GitResult, SubmoduleStatus};
 
+#[derive(Default)]
+struct Gitlinks {
+    index_commits: HashMap<String, String>,
+    head_commits: HashMap<String, String>,
+    conflicted_paths: HashSet<String>,
+    gitlink_paths: HashSet<String>,
+}
+
+impl Gitlinks {
+    fn from_status(outcome: &gix::status::Outcome) -> Option<Self> {
+        use gix::index::entry::{Mode, Stage};
+
+        let index = &outcome.worktree_index;
+        if index.is_sparse() {
+            return None;
+        }
+        // Gix already materialised the HEAD tree for the staged diff.
+        let head = &outcome.tree_index.as_ref()?.tree_index;
+        let mut links = Self::default();
+        for entry in index.entries() {
+            let conflicted = entry.stage() != Stage::Unconflicted;
+            if !conflicted && entry.mode != Mode::COMMIT {
+                continue;
+            }
+            let path = String::from_utf8_lossy(entry.path(index)).into_owned();
+            if conflicted {
+                links.conflicted_paths.insert(path.clone());
+            }
+            if entry.mode == Mode::COMMIT {
+                links.gitlink_paths.insert(path.clone());
+                if !conflicted {
+                    links.index_commits.insert(path, entry.id.to_string());
+                }
+            }
+        }
+        for entry in head
+            .entries()
+            .iter()
+            .filter(|entry| entry.mode == Mode::COMMIT)
+        {
+            let path = String::from_utf8_lossy(entry.path(head)).into_owned();
+            links.head_commits.insert(path, entry.id.to_string());
+        }
+        Some(links)
+    }
+}
+
 impl CliGitHandler {
     pub(super) fn collect_configured_submodules(
         repo_path: &Path,
@@ -46,11 +93,7 @@ impl CliGitHandler {
         Ok(configured)
     }
 
-    pub(crate) fn collect_submodules_for_status(
-        repo_path: &Path,
-        dirty_submodule_paths: Option<&HashSet<String>>,
-    ) -> Vec<SubmoduleStatus> {
-        let mut configured = Self::collect_configured_submodules(repo_path).unwrap_or_default();
+    fn inspect_gitlinks(repo_path: &Path) -> Gitlinks {
         let index = Self::run_git_allow_exit_codes_without_optional_locks(
             &["-c", "submodule.recurse=false", "ls-files", "--stage", "-z"],
             Some(repo_path),
@@ -105,6 +148,28 @@ impl CliGitHandler {
                 }
             }
         }
+        Gitlinks {
+            index_commits,
+            head_commits,
+            conflicted_paths,
+            gitlink_paths,
+        }
+    }
+
+    pub(crate) fn collect_submodules_for_status(
+        repo_path: &Path,
+        dirty_submodule_paths: Option<&HashSet<String>>,
+        outcome: Option<&gix::status::Outcome>,
+    ) -> Vec<SubmoduleStatus> {
+        let mut configured = Self::collect_configured_submodules(repo_path).unwrap_or_default();
+        let Gitlinks {
+            index_commits,
+            head_commits,
+            conflicted_paths,
+            gitlink_paths,
+        } = outcome
+            .and_then(Gitlinks::from_status)
+            .unwrap_or_else(|| Self::inspect_gitlinks(repo_path));
         let known: HashSet<_> = configured.iter().map(|item| item.path.clone()).collect();
         for path in gitlink_paths
             .iter()

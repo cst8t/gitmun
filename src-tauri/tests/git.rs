@@ -1682,6 +1682,14 @@ fn discard_files_preserves_index_and_unselected_changes() {
     assert_eq!(read_file(repo, "untouched.txt"), "keep this change");
     assert!(!repo.join("untracked.txt").exists());
     assert_eq!(git_stdout(repo, &["write-tree"]), index_before);
+
+    write_file(repo, "partly-staged.txt", "another edit");
+    gix_handler()
+        .discard_file(&file_request(&dir, "partly-staged.txt"))
+        .expect("discard a single partially staged file");
+    assert_eq!(read_file(repo, "partly-staged.txt"), "staged");
+    assert_eq!(read_file(repo, "untouched.txt"), "keep this change");
+    assert_eq!(git_stdout(repo, &["write-tree"]), index_before);
 }
 
 #[test]
@@ -6467,5 +6475,251 @@ fn quick_pull_stops_when_dirty_submodule_cannot_be_stashed() {
     assert_eq!(
         read_file(&local.path().join("module"), "tracked.txt"),
         "dirty\n"
+    );
+}
+
+#[test]
+fn status_keeps_file_line_counts_with_dirty_and_staged_submodules() {
+    let (parent, _source) = repo_with_submodule();
+    let repo = parent.path();
+    let report = "report [é] notes.txt";
+    write_file(repo, report, "first\nsecond\nthird\n");
+    write_file(repo, "removed.txt", "remove me\n");
+    fs::write(repo.join("binary.dat"), [0, 1, 2]).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add ordinary files"]);
+    write_file(repo, report, "first\nstaged replacement\nthird\n");
+    git(repo, &["--literal-pathspecs", "add", report]);
+    write_file(repo, report, "first\nstaged replacement\nthird\nnew line\n");
+    fs::remove_file(repo.join("removed.txt")).unwrap();
+    fs::write(repo.join("binary.dat"), [0, 3, 4]).unwrap();
+    advance_submodule(repo, "new gitlink");
+    git(repo, &["add", "deps/lib"]);
+    write_file(&repo.join("deps/lib"), "local-notes.txt", "untracked\n");
+
+    for status in [
+        handler().get_repo_status(&repo_request(&parent)).unwrap(),
+        gix_handler()
+            .get_repo_status(&repo_request(&parent))
+            .unwrap(),
+    ] {
+        let changed = status
+            .changed_files
+            .iter()
+            .find(|file| file.path == report)
+            .unwrap();
+        assert_eq!((changed.additions, changed.deletions), (Some(1), Some(0)));
+        let staged = status
+            .staged_files
+            .iter()
+            .find(|file| file.path == report)
+            .unwrap();
+        assert_eq!((staged.additions, staged.deletions), (Some(1), Some(1)));
+        let deleted = status
+            .changed_files
+            .iter()
+            .find(|file| file.path == "removed.txt")
+            .unwrap();
+        assert_eq!((deleted.additions, deleted.deletions), (Some(0), Some(1)));
+        let binary = status
+            .changed_files
+            .iter()
+            .find(|file| file.path == "binary.dat")
+            .unwrap();
+        assert_eq!((binary.additions, binary.deletions), (Some(0), Some(0)));
+        let module = status
+            .submodules
+            .iter()
+            .find(|module| module.path == "deps/lib")
+            .unwrap();
+        assert!(module.dirty);
+        assert!(module.staged_gitlink);
+        assert!(
+            status
+                .staged_files
+                .iter()
+                .any(|file| file.path == "deps/lib" && file.kind == FileEntryKind::Submodule)
+        );
+        assert!(
+            status
+                .changed_files
+                .iter()
+                .all(|file| file.path != "deps/lib/local-notes.txt")
+        );
+    }
+}
+
+#[test]
+fn status_finds_head_and_index_gitlinks_when_gitmodules_is_missing() {
+    let (parent, _source) = repo_with_submodule();
+    let recorded = git_stdout(&parent.path().join("deps/lib"), &["rev-parse", "HEAD"]);
+    git(
+        parent.path(),
+        &["update-index", "--force-remove", "deps/lib"],
+    );
+    git(
+        parent.path(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{recorded},vendor/field notes [é]"),
+        ],
+    );
+    fs::remove_file(parent.path().join(".gitmodules")).unwrap();
+    git(parent.path(), &["add", "-u", ".gitmodules"]);
+    let cli = handler().get_repo_status(&repo_request(&parent)).unwrap();
+    let gix = gix_handler()
+        .get_repo_status(&repo_request(&parent))
+        .unwrap();
+    for status in [&cli, &gix] {
+        let old = status
+            .submodules
+            .iter()
+            .find(|module| module.path == "deps/lib")
+            .unwrap();
+        assert!(old.staged_gitlink);
+        assert_eq!(old.parent_head_commit.as_deref(), Some(recorded.as_str()));
+        assert_eq!(old.expected_commit, None);
+        let new = status
+            .submodules
+            .iter()
+            .find(|module| module.path == "vendor/field notes [é]")
+            .unwrap();
+        assert!(new.staged_gitlink);
+        assert_eq!(new.expected_commit.as_deref(), Some(recorded.as_str()));
+        assert_eq!(new.parent_head_commit, None);
+    }
+    let mut cli_modules: Vec<_> = cli
+        .submodules
+        .iter()
+        .map(|module| serde_json::to_value(module).unwrap())
+        .collect();
+    let mut gix_modules: Vec<_> = gix
+        .submodules
+        .iter()
+        .map(|module| serde_json::to_value(module).unwrap())
+        .collect();
+    cli_modules.sort_by_key(|module| module["path"].as_str().unwrap().to_owned());
+    gix_modules.sort_by_key(|module| module["path"].as_str().unwrap().to_owned());
+    assert_eq!(cli_modules, gix_modules);
+}
+
+#[cfg(unix)]
+#[test]
+fn status_keeps_line_counts_for_names_containing_tabs_and_newlines() {
+    let (parent, _source) = repo_with_submodule();
+    let repo = parent.path();
+    let paths = [" leading\tname.txt ", "report\nnew line.txt"];
+    for path in &paths {
+        write_file(repo, path, "before\n");
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add unusual files"]);
+    for path in &paths {
+        write_file(repo, path, "after\nmore\n");
+    }
+    write_file(&repo.join("deps/lib"), "lib.txt", "dirty module\n");
+    for status in [
+        handler().get_repo_status(&repo_request(&parent)).unwrap(),
+        gix_handler()
+            .get_repo_status(&repo_request(&parent))
+            .unwrap(),
+    ] {
+        for path in &paths {
+            let file = status
+                .changed_files
+                .iter()
+                .find(|file| file.path == *path)
+                .unwrap();
+            assert_eq!(
+                (file.additions, file.deletions),
+                (Some(2), Some(1)),
+                "{path:?}"
+            );
+        }
+        assert!(status.submodules[0].dirty);
+    }
+}
+
+#[test]
+fn status_keeps_line_counts_for_staged_rename_with_dirty_submodule() {
+    let (parent, _source) = repo_with_submodule();
+    let repo = parent.path();
+    write_file(repo, "old report.txt", "one\ntwo\nthree\nfour\n");
+    git(repo, &["add", "old report.txt"]);
+    git(repo, &["commit", "-m", "add report"]);
+    git(repo, &["mv", "old report.txt", "new report [é].txt"]);
+    write_file(&repo.join("deps/lib"), "lib.txt", "dirty module\n");
+    for status in [
+        handler().get_repo_status(&repo_request(&parent)).unwrap(),
+        gix_handler()
+            .get_repo_status(&repo_request(&parent))
+            .unwrap(),
+    ] {
+        let file = status
+            .staged_files
+            .iter()
+            .find(|file| file.path == "new report [é].txt")
+            .unwrap();
+        assert_eq!((file.additions, file.deletions), (Some(0), Some(0)));
+        assert!(status.submodules[0].dirty);
+    }
+}
+
+#[test]
+fn linked_worktree_status_reads_its_staged_gitlinks() {
+    let (parent, _source) = repo_with_submodule();
+    let recorded = git_stdout(&parent.path().join("deps/lib"), &["rev-parse", "HEAD"]);
+    let worktrees = TempDir::new().unwrap();
+    let linked = worktrees.path().join("linked");
+    git(
+        parent.path(),
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    git(&linked, &["update-index", "--force-remove", "deps/lib"]);
+    git(
+        &linked,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{recorded},vendor/field notes [é]"),
+        ],
+    );
+    let request = RepoRequest {
+        repo_path: linked.to_str().unwrap().to_string(),
+    };
+    let cli = handler().get_repo_status(&request).unwrap();
+    let gix = gix_handler().get_repo_status(&request).unwrap();
+    for status in [&cli, &gix] {
+        let old = status
+            .submodules
+            .iter()
+            .find(|module| module.path == "deps/lib")
+            .unwrap();
+        assert!(old.staged_gitlink);
+        assert_eq!(old.parent_head_commit.as_deref(), Some(recorded.as_str()));
+        assert_eq!(old.expected_commit, None);
+        let new = status
+            .submodules
+            .iter()
+            .find(|module| module.path == "vendor/field notes [é]")
+            .unwrap();
+        assert!(new.staged_gitlink);
+        assert_eq!(new.expected_commit.as_deref(), Some(recorded.as_str()));
+        assert_eq!(new.parent_head_commit, None);
+    }
+    assert_eq!(
+        serde_json::to_value(&cli.submodules).unwrap(),
+        serde_json::to_value(&gix.submodules).unwrap()
+    );
+    let parent_status = handler().get_repo_status(&repo_request(&parent)).unwrap();
+    assert!(!parent_status.submodules[0].staged_gitlink);
+    assert!(
+        parent_status
+            .submodules
+            .iter()
+            .all(|module| module.path != "vendor/field notes [é]")
     );
 }

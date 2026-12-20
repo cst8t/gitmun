@@ -909,6 +909,51 @@ impl CliGitHandler {
         cleaned
     }
 
+    fn hook_git_dir(repo_path: &Path) -> Option<PathBuf> {
+        let dot_git = repo_path.join(".git");
+        if std::env::var_os("GIT_DIR").is_none() {
+            resolve_git_dir(repo_path).and_then(|dir| {
+                let absolute_dir = if dir.is_absolute() {
+                    dir
+                } else {
+                    std::env::current_dir().ok()?.join(dir)
+                };
+                let dir = absolute_dir.canonicalize().ok()?;
+                if !dir.join("HEAD").is_file() {
+                    return None;
+                }
+                let common = if dir.join("commondir").is_file() {
+                    let common = fs::read_to_string(dir.join("commondir")).ok()?;
+                    dir.join(common.trim())
+                } else {
+                    dir.clone()
+                };
+                if !common.join("objects").is_dir() || !common.join("refs").is_dir() {
+                    return None;
+                }
+                if dot_git.is_dir() {
+                    if dir.parent()? != repo_path.canonicalize().ok()? {
+                        return None;
+                    }
+                } else {
+                    let backlink = fs::read_to_string(dir.join("gitdir")).ok()?;
+                    let backlink = PathBuf::from(backlink.trim());
+                    let backlink = if backlink.is_absolute() {
+                        backlink
+                    } else {
+                        dir.join(backlink)
+                    };
+                    if backlink.canonicalize().ok()? != dot_git.canonicalize().ok()? {
+                        return None;
+                    }
+                }
+                Some(absolute_dir)
+            })
+        } else {
+            None
+        }
+    }
+
     fn run_git_with_hook_progress(
         repo_path: &Path,
         args: &[String],
@@ -916,8 +961,14 @@ impl CliGitHandler {
     ) -> GitResult<HookCommandOutput> {
         const MAX_CAPTURED_OUTPUT_BYTES: usize = 1024 * 1024;
 
-        let git_dir = Self::run_git(&["rev-parse", "--absolute-git-dir"], Some(repo_path))?;
-        let trace = tempfile::NamedTempFile::new_in(Path::new(&git_dir))?;
+        let git_dir = match Self::hook_git_dir(repo_path) {
+            Some(dir) => dir,
+            None => PathBuf::from(Self::run_git(
+                &["rev-parse", "--absolute-git-dir"],
+                Some(repo_path),
+            )?),
+        };
+        let trace = tempfile::NamedTempFile::new_in(&git_dir)?;
         let mut command =
             crate::git_command_with_environment(&[("GIT_TRACE2_EVENT", trace.path().as_os_str())]);
         Self::configure_command(&mut command);
@@ -2980,6 +3031,14 @@ impl CliGitHandler {
         Some(command)
     }
 
+    fn broken_head_error() -> GitError {
+        GitError::InvalidInput(
+            "This repository has a broken HEAD ref - the clone was likely interrupted. \
+             Delete the directory and re-clone."
+                .to_string(),
+        )
+    }
+
     /// Returns an error if the repository's HEAD ref is broken (e.g. from an
     /// interrupted clone), or `None` if HEAD is valid or simply unborn (empty repo).
     pub fn check_head_broken(repo_path: &Path) -> Option<GitError> {
@@ -2987,27 +3046,38 @@ impl CliGitHandler {
             Err(GitError::CommandFailed { stderr, .. })
                 if stderr.contains("appears to be broken") =>
             {
-                Some(GitError::InvalidInput(
-                    "This repository has a broken HEAD ref - the clone was likely interrupted. \
-                     Delete the directory and re-clone."
-                        .to_string(),
-                ))
+                Some(Self::broken_head_error())
             }
             _ => None,
         }
     }
 
     fn has_head_commit(repo_path: &Path) -> GitResult<bool> {
-        if let Some(error) = Self::check_head_broken(repo_path) {
-            return Err(error);
-        }
-
-        let output = Self::run_git_allow_exit_codes(
-            &["rev-parse", "--verify", "--quiet", "HEAD"],
+        let verification = Self::run_git_allow_exit_codes(
+            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
             Some(repo_path),
             &[1],
-        )?;
-        Ok(!output.trim().is_empty())
+        );
+        if verification
+            .as_ref()
+            .is_ok_and(|output| !output.trim().is_empty())
+        {
+            return Ok(true);
+        }
+        match Self::run_git(&["rev-parse", "HEAD"], Some(repo_path)) {
+            Ok(_) => Err(Self::broken_head_error()),
+            Err(GitError::CommandFailed { stderr, .. })
+                if stderr.contains("appears to be broken") =>
+            {
+                Err(Self::broken_head_error())
+            }
+            Err(GitError::CommandFailed { stderr, .. })
+                if stderr.contains("ambiguous argument 'HEAD'") =>
+            {
+                verification.map(|_| false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn hook_failure(
@@ -4611,7 +4681,7 @@ impl GitOperationHandler for CliGitHandler {
         )?;
         let mut status = Self::parse_repo_status(&output);
         Self::refresh_unversioned_items(&mut status, &repo_path);
-        status.submodules = Self::collect_submodules_for_status(&repo_path, None);
+        status.submodules = Self::collect_submodules_for_status(&repo_path, None, None);
         Self::remove_submodule_file_entries(&mut status);
         status.current_branch = Self::detect_current_branch(&repo_path);
         status.detached_head = status
@@ -4644,34 +4714,7 @@ impl GitOperationHandler for CliGitHandler {
             status.revert_head = Self::detect_revert_head(&repo_path);
         }
 
-        // Gather numstat for unstaged changes
-        let unstaged_numstat =
-            Self::run_git_without_optional_locks(&["diff-files", "--numstat", "--ignore-submodules=dirty"], Some(&repo_path))
-                .unwrap_or_default();
-        let unstaged_stats = Self::parse_numstat(&unstaged_numstat);
-
-        // Gather numstat for staged changes
-        let staged_numstat = Self::run_git_without_optional_locks(
-            &["diff", "--cached", "--numstat"],
-            Some(&repo_path),
-        )
-        .unwrap_or_default();
-        let staged_stats = Self::parse_numstat(&staged_numstat);
-
-        for file in &mut status.changed_files {
-            if let Some((add, del)) = unstaged_stats.get(file.path.as_str()) {
-                file.additions = Some(*add);
-                file.deletions = Some(*del);
-            }
-        }
-
-        for file in &mut status.staged_files {
-            if let Some((add, del)) = staged_stats.get(file.path.as_str()) {
-                file.additions = Some(*add);
-                file.deletions = Some(*del);
-            }
-        }
-
+        Self::populate_line_counts(&repo_path, &mut status);
         Ok(status)
     }
 
@@ -7955,18 +7998,49 @@ impl CliGitHandler {
         }
     }
 
-    fn parse_numstat(output: &str) -> HashMap<&str, (u32, u32)> {
-        let mut stats = HashMap::new();
-        for line in output.lines().filter(|l| !l.trim().is_empty()) {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 3 {
+    pub(crate) fn populate_line_counts(repo_path: &Path, status: &mut RepoStatus) {
+        let unstaged = ["diff-files", "--numstat", "-z", "--ignore-submodules=dirty"];
+        let staged = ["diff", "--cached", "--numstat", "-z"];
+        for (files, args) in [
+            (&mut status.changed_files, unstaged),
+            (&mut status.staged_files, staged),
+        ] {
+            if !files.iter().any(|file| file.kind == FileEntryKind::File) {
                 continue;
             }
-            // Binary files show "-" for additions/deletions
-            let additions = parts[0].parse::<u32>().unwrap_or(0);
-            let deletions = parts[1].parse::<u32>().unwrap_or(0);
-            let path = parts[2].trim();
-            stats.insert(path, (additions, deletions));
+            let Ok(output) = Self::run_git_without_optional_locks(&args, Some(repo_path)) else {
+                continue;
+            };
+            let stats = Self::parse_numstat(&output);
+            for file in files {
+                if file.kind == FileEntryKind::File
+                    && let Some(&(additions, deletions)) = stats.get(file.path.as_str())
+                {
+                    file.additions = Some(additions);
+                    file.deletions = Some(deletions);
+                }
+            }
+        }
+    }
+
+    fn parse_numstat(output: &str) -> HashMap<&str, (u32, u32)> {
+        let mut stats = HashMap::new();
+        let mut records = output.split_terminator('\0');
+        while let Some(record) = records.next() {
+            let mut fields = record.splitn(3, '\t');
+            let (Some(added), Some(deleted), Some(mut path)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if path.is_empty() {
+                // With -z a rename or copy has separate source and destination records.
+                let (Some(_), Some(destination)) = (records.next(), records.next()) else {
+                    break;
+                };
+                path = destination;
+            }
+            stats.insert(path, (added.parse().unwrap_or(0), deleted.parse().unwrap_or(0)));
         }
         stats
     }
@@ -8147,6 +8221,20 @@ impl CliGitHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_git_dir_rejects_malformed_link() {
+        let parent = tempfile::tempdir().unwrap();
+        let worktree = parent.path().join("worktree");
+        let outside = parent.path().join("outside");
+        fs::create_dir(&worktree).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let link = worktree.join(".git");
+        fs::write(&link, format!("gitdir: {}\n", outside.display())).unwrap();
+        fs::write(outside.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(outside.join("gitdir"), link.to_string_lossy().as_bytes()).unwrap();
+        assert!(CliGitHandler::hook_git_dir(&worktree).is_none());
+    }
 
     fn repo_with_stale_index_entry() -> (tempfile::TempDir, PathBuf, Vec<u8>) {
         let repo = tempfile::TempDir::new().expect("create temporary repository");
@@ -8420,7 +8508,7 @@ UD deleted_by_them.rs\0\
 
     #[test]
     fn numstat_basic() {
-        let output = "5\t3\tsrc/main.rs\n10\t0\tsrc/lib.rs\n";
+        let output = "5\t3\tsrc/main.rs\x0010\t0\tsrc/lib.rs\0";
         let stats = CliGitHandler::parse_numstat(output);
         assert_eq!(stats.get("src/main.rs"), Some(&(5, 3)));
         assert_eq!(stats.get("src/lib.rs"), Some(&(10, 0)));
@@ -8429,7 +8517,7 @@ UD deleted_by_them.rs\0\
     #[test]
     fn numstat_binary_file() {
         // Binary files show "-" which parses as 0
-        let output = "-\t-\timage.png\n";
+        let output = "-\t-\timage.png\0";
         let stats = CliGitHandler::parse_numstat(output);
         assert_eq!(stats.get("image.png"), Some(&(0, 0)));
     }
