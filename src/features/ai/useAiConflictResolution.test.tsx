@@ -7,7 +7,7 @@ import {useAiConflictResolution} from "./useAiConflictResolution";
 
 const mocks = vi.hoisted(() => ({
   getAiConfiguration: vi.fn(),
-  getAiConflictEligibility: vi.fn(),
+  getAiConflictEligibilities: vi.fn(),
   getAiConflictContextPreview: vi.fn(),
   resolveConflictWithAi: vi.fn(),
   cancelAiOperation: vi.fn(),
@@ -22,7 +22,7 @@ vi.mock("./commands", () => ({
   cancelAiOperation: mocks.cancelAiOperation,
   getAiConfiguration: mocks.getAiConfiguration,
   getAiConflictContextPreview: mocks.getAiConflictContextPreview,
-  getAiConflictEligibility: mocks.getAiConflictEligibility,
+  getAiConflictEligibilities: mocks.getAiConflictEligibilities,
   grantAiConsent: vi.fn(),
   regenerateAiConflictRegions: vi.fn(),
   resolveConflictWithAi: mocks.resolveConflictWithAi,
@@ -54,13 +54,42 @@ describe("useAiConflictResolution", () => {
     await act(async () => {
       await result.current.resolveWithAi("conflicted.txt");
       await result.current.resolveAllWithAi(["conflicted.txt"]);
-      await expect(result.current.getConflictEligibility("conflicted.txt"))
-        .resolves.toEqual({eligible: false, reason: null});
+      await expect(result.current.getConflictEligibility(["conflicted.txt"], new AbortController().signal))
+        .resolves.toEqual([]);
     });
 
     expect(mocks.resolveConflictWithAi).not.toHaveBeenCalled();
-    expect(mocks.getAiConflictEligibility).not.toHaveBeenCalled();
+    expect(mocks.getAiConflictEligibilities).not.toHaveBeenCalled();
     expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it("drops obsolete queued inspections and reuses only current repository tokens", async () => {
+    mocks.getAiConfiguration.mockResolvedValue({enabled: true, configured: true});
+    const {result, rerender} = renderHook((settingsRevision: number) => useAiConflictResolution({
+      repoPath: "/repo", settingsRevision, showToast: vi.fn(), refreshStatus: vi.fn(async () => {}),
+    }), {initialProps: 0});
+    await waitFor(() => expect(result.current.configured).toBe(true));
+    const inspect = result.current.getConflictEligibility;
+    const entry = {filePath: "notes", eligible: true, reason: null, token: "current"};
+    let finish!: () => void;
+    mocks.getAiConflictEligibilities.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve([entry]);
+    })).mockResolvedValue([entry]);
+    const active = new AbortController();
+    const first = inspect(["notes"], active.signal);
+    const obsolete = new AbortController();
+    const second = inspect(["removed"], obsolete.signal);
+    obsolete.abort();
+    const third = inspect(["notes"], active.signal);
+    expect(mocks.getAiConflictEligibilities).toHaveBeenCalledOnce();
+    finish();
+    await Promise.all([first, second, third]);
+    expect(mocks.getAiConflictEligibilities).toHaveBeenCalledTimes(2);
+    expect(mocks.getAiConflictEligibilities).toHaveBeenLastCalledWith("/repo", ["notes"], [entry]);
+    rerender(1);
+    await act(async () => {await result.current.getConflictEligibility(["notes"], active.signal);});
+    expect(mocks.getAiConflictEligibilities).toHaveBeenLastCalledWith("/repo", ["notes"], []);
+    expect(mocks.resolveConflictWithAi).not.toHaveBeenCalled();
   });
 
   it("does not expose conflict actions when AI is disabled", async () => {

@@ -93,7 +93,7 @@ describe("recent repositories across windows", () => {
             .toEqual(["/other", "/old"]);
     });
 
-    it("queues forwarded requests in order when the repository is already open", async () => {
+    it("ignores standalone actions forwarded to the project window", async () => {
         mocks.startup.mockResolvedValueOnce({action: "log", path: "/repo"});
         render(<App/>);
         await waitFor(() => expect(screen.getByTestId("shell-action").textContent).toBe("log"));
@@ -102,13 +102,12 @@ describe("recent repositories across windows", () => {
             listener({event: "instance-shell-action", id: 1, payload: {action: "commit", path: "/repo"}});
             listener({event: "instance-shell-action", id: 2, payload: {action: "push", path: "/repo"}});
         });
-        for (const expected of ["commit", "push", "none"]) {
-            fireEvent.click(screen.getByText("Complete shell action"));
-            expect(screen.getByTestId("shell-action").textContent).toBe(expected);
-        }
+        fireEvent.click(screen.getByText("Complete shell action"));
+        expect(screen.getByTestId("shell-action").textContent).toBe("none");
     });
 
-    it.each(["commit", "log"] as const)("routes a %s shell action to the repository view", async (action) => {
+    it("routes the log shell action to the repository view", async () => {
+        const action = "log";
         mocks.startup.mockResolvedValueOnce({action, path: "/repo"});
         render(<App/>);
         await waitFor(() => expect(screen.getByTestId("shell-action").textContent).toBe(action));

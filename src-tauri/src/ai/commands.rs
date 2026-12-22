@@ -438,6 +438,32 @@ pub struct ResolveConflictWithAiRequest {
     pub operation_id: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictEligibilityBatchRequest {
+    pub repo_path: String,
+    pub file_paths: Vec<String>,
+    #[serde(default)]
+    pub previous: Vec<PreviousConflictEligibility>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviousConflictEligibility {
+    pub file_path: String,
+    pub token: Option<String>,
+    pub eligible: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictEligibilityItem {
+    pub file_path: String,
+    pub token: Option<String>,
+    pub eligible: bool,
+    pub reason: Option<&'static str>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiConflictResolutionResult {
@@ -485,13 +511,6 @@ pub struct RegenerateAiConflictRegionsRequest {
     pub region_ids: Vec<String>,
     #[serde(default)]
     pub operation_id: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AiConflictEligibility {
-    pub eligible: bool,
-    pub reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -3685,7 +3704,7 @@ fn read_bounded_file(path: &Path, maximum_bytes: usize) -> Result<Vec<u8>, AiErr
 fn unmerged_index_entries(repo_path: &str, file_path: &str) -> Result<Vec<u8>, AiError> {
     let output = git_output(
         repo_path,
-        &["ls-files", "-u", "-z", "--", file_path],
+        &["--literal-pathspecs", "ls-files", "-u", "-z", "--", file_path],
         MAX_GIT_METADATA_OUTPUT_BYTES,
     )?;
     if output.is_empty() {
@@ -3697,7 +3716,7 @@ fn unmerged_index_entries(repo_path: &str, file_path: &str) -> Result<Vec<u8>, A
 fn file_index_entries(repo_path: &str, file_path: &str) -> Result<Vec<u8>, AiError> {
     git_output(
         repo_path,
-        &["ls-files", "--stage", "-z", "--", file_path],
+        &["--literal-pathspecs", "ls-files", "--stage", "-z", "--", file_path],
         MAX_GIT_METADATA_OUTPUT_BYTES,
     )
 }
@@ -3706,7 +3725,7 @@ fn stage_conflict_file(repo_path: &str, file_path: &str) -> Result<Vec<u8>, AiEr
     let status = crate::git_command()
         .arg("-C")
         .arg(repo_path)
-        .args(["add", "--", file_path])
+        .args(["--literal-pathspecs", "add", "--", file_path])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3818,48 +3837,111 @@ fn proposal_id(original: &[u8]) -> String {
 }
 
 #[tauri::command]
-pub async fn get_ai_conflict_eligibility(
-    request: ResolveConflictWithAiRequest,
-    state: tauri::State<'_, AppState>,
-) -> Result<AiConflictEligibility, AiError> {
-    let settings = state.git_service.get_settings();
-    let configuration = match state.ai_extension.environment.resolve(&settings) {
-        Ok(configuration) => configuration,
-        Err(error) => {
-            return Ok(AiConflictEligibility {
-                eligible: false,
-                reason: Some(error.code),
-            });
-        }
-    };
-    let (_, exclusions) = repository_context_options(&state, &request.repo_path, &configuration);
-    if excluded_path(&request.file_path, &exclusions) {
-        return Ok(AiConflictEligibility {
-            eligible: false,
-            reason: Some("sensitivePath"),
-        });
-    }
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        prepare_conflict(
-            &request.repo_path,
-            &request.file_path,
-            MAX_COMMIT_TOTAL_CONTEXT_BYTES,
-        )
-        .map(|_| ())
+pub async fn get_ai_conflict_eligibilities(
+    request: ConflictEligibilityBatchRequest,
+    app: tauri::AppHandle,
+) -> Result<Vec<ConflictEligibilityItem>, AiError> {
+    use tauri::Manager;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let settings = state.git_service.get_settings();
+        let configuration = match state.ai_extension.environment.resolve(&settings) {
+            Ok(configuration) => configuration,
+            Err(error) => {
+                return request
+                    .file_paths
+                    .into_iter()
+                    .map(|file_path| ConflictEligibilityItem {
+                        file_path,
+                        token: None,
+                        eligible: false,
+                        reason: Some(error.code),
+                    })
+                    .collect();
+            }
+        };
+        let (_, exclusions) =
+            repository_context_options(&state, &request.repo_path, &configuration);
+        conflict_eligibilities(request, exclusions)
     })
     .await
     .map_err(|_| AiError::new("fileUnavailable"))
-    .and_then(|result| result);
-    Ok(match result {
-        Ok(()) => AiConflictEligibility {
-            eligible: true,
-            reason: None,
-        },
-        Err(error) => AiConflictEligibility {
-            eligible: false,
-            reason: Some(error.code),
-        },
-    })
+}
+
+fn conflict_eligibilities(
+    request: ConflictEligibilityBatchRequest,
+    exclusions: Vec<String>,
+) -> Vec<ConflictEligibilityItem> {
+    let index = git_output(
+        &request.repo_path,
+        &["ls-files", "-u", "-z"],
+        16 * 1024 * 1024,
+    );
+    let operation = repository_operation(&request.repo_path);
+    let mut paths = HashMap::<Vec<u8>, Vec<u8>>::new();
+    if let Ok(records) = &index {
+        for record in records.split(|byte| *byte == 0) {
+            if let Some(tab) = record.iter().position(|byte| *byte == b'\t') {
+                let stages = paths.entry(record[tab + 1..].to_vec()).or_default();
+                stages.extend_from_slice(record);
+                stages.push(0);
+            }
+        }
+    }
+    let previous: HashMap<_, _> = request
+        .previous
+        .into_iter()
+        .map(|item| (item.file_path.clone(), item))
+        .collect();
+    request
+        .file_paths
+        .into_iter()
+        .map(|file_path| {
+            let mut token = None;
+            let result = (|| -> Result<(), AiError> {
+                if excluded_path(&file_path, &exclusions) {
+                    return Err(AiError::new("sensitivePath"));
+                }
+                if let Err(error) = &index {
+                    return Err(error.clone());
+                }
+                let stages = paths
+                    .get(file_path.as_bytes())
+                    .ok_or_else(|| AiError::new("noUnmergedIndex"))?;
+                let operation = operation.as_ref().map_err(Clone::clone)?.unwrap_or("");
+                let path = safe_repository_file(&request.repo_path, &file_path)?;
+                let bytes = read_bounded_file(&path, MAX_COMMIT_TOTAL_CONTEXT_BYTES)?;
+                if bytes.contains(&0) {
+                    return Err(AiError::new("unsupportedFile"));
+                }
+                let mut hash = Sha256::new();
+                hash.update(b"gitmun-conflict-eligibility-v1");
+                hash.update(stages);
+                hash.update(operation.as_bytes());
+                hash.update([0]);
+                hash.update(&bytes);
+                let current_token = format!("{:x}", hash.finalize());
+                if previous.get(&file_path).is_some_and(|item| {
+                    item.eligible && item.token.as_deref() == Some(current_token.as_str())
+                }) {
+                    token = Some(current_token);
+                    return Ok(());
+                }
+                let content =
+                    String::from_utf8(bytes).map_err(|_| AiError::new("unsupportedFile"))?;
+                parse_conflict_regions(&content)?;
+                token = Some(current_token);
+                Ok(())
+            })();
+            ConflictEligibilityItem {
+                file_path,
+                token,
+                eligible: result.is_ok(),
+                reason: result.err().map(|error| error.code),
+            }
+        })
+        .collect()
 }
 
 async fn resolve_conflict_with_ai_inner(
@@ -4900,6 +4982,74 @@ mod tests {
         assert!(!is_sensitive_path("src/credentials.ts"));
         assert!(!is_sensitive_path(".htpasswd.txt"));
         assert!(!is_sensitive_path("terraform/modules/main.tf"));
+    }
+
+    #[test]
+    fn batch_conflict_eligibility_preserves_order_and_rechecks_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        run_git(repo, &["init", "-qb", "main"]);
+        run_git(repo, &["config", "user.name", "Test"]);
+        run_git(repo, &["config", "user.email", "test@example.com"]);
+        run_git(repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("note"), "base\n").unwrap();
+        run_git(repo, &["add", "."]);
+        run_git(repo, &["commit", "-qm", "base"]);
+        run_git(repo, &["checkout", "-qb", "other"]);
+        std::fs::write(repo.join("note"), "other\n").unwrap();
+        run_git(repo, &["commit", "-qam", "other"]);
+        run_git(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("note"), "main\n").unwrap();
+        run_git(repo, &["commit", "-qam", "main"]);
+        assert!(
+            !std::process::Command::new("git")
+                .current_dir(repo)
+                .args(["merge", "other"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let request = |previous| ConflictEligibilityBatchRequest {
+            repo_path: repo.to_string_lossy().into_owned(),
+            file_paths: vec!["missing".into(), "note".into()],
+            previous,
+        };
+        let first = conflict_eligibilities(request(vec![]), vec![]);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].reason, Some("noUnmergedIndex"));
+        assert!(first[1].eligible);
+        let previous = vec![PreviousConflictEligibility {
+            file_path: "note".into(),
+            token: first[1].token.clone(),
+            eligible: true,
+        }];
+        let unchanged = conflict_eligibilities(request(previous.clone()), vec![]);
+        assert_eq!(unchanged[1].token, first[1].token);
+        assert!(unchanged[1].token.is_some());
+        std::fs::write(repo.join("note"), [0, 1]).unwrap();
+        assert_eq!(
+            conflict_eligibilities(request(previous.clone()), vec![])[1].reason,
+            Some("unsupportedFile")
+        );
+        std::fs::write(
+            repo.join("note"),
+            vec![b'x'; MAX_COMMIT_TOTAL_CONTEXT_BYTES + 1],
+        )
+        .unwrap();
+        assert_eq!(
+            conflict_eligibilities(request(previous.clone()), vec![])[1].reason,
+            Some("contextTooLarge")
+        );
+        std::fs::write(repo.join("note"), "resolved\n").unwrap();
+        let second = conflict_eligibilities(request(previous), vec![]);
+        assert!(!second[1].eligible);
+        run_git(repo, &["add", "note"]);
+        assert_eq!(
+            conflict_eligibilities(request(vec![]), vec![])[1].reason,
+            Some("noUnmergedIndex")
+        );
+        let excluded = conflict_eligibilities(request(vec![]), vec!["note".into()]);
+        assert_eq!(excluded[1].reason, Some("sensitivePath"));
     }
 
     #[test]

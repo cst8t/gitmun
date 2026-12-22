@@ -265,6 +265,11 @@ export type AiConflictEligibility = {
     reason: string | null;
 };
 
+export type AiConflictEligibilityEntry = AiConflictEligibility & {
+    filePath: string;
+    token: string | null;
+};
+
 export type AiContextPreview = {
     provider: AiProvider;
     destinationAuthority: string;

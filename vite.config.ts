@@ -24,6 +24,7 @@ export default defineConfig(() => ({
         about: resolve(import.meta.dirname, "about.html"),
         settings: resolve(import.meta.dirname, "settings.html"),
         clone: resolve(import.meta.dirname, "clone.html"),
+        standalone: resolve(import.meta.dirname, "standalone.html"),
         resultLog: resolve(import.meta.dirname, "result-log.html")
       }
     }

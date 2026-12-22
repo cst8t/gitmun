@@ -39,7 +39,7 @@ type UpstreamDialogMode = "publish" | "repair" | "change";
 
 type UseRemoteOperationsOptions = {
   repoPath: string | null;
-  isMutationBlocked?: () => boolean;
+  isMutationBlocked?: (commitAndPushId?: number) => boolean;
   isBranchMutationBlocked?: () => boolean;
   currentBranchInfo: BranchInfo | null | undefined;
   remoteActionKind: RemoteActionKind;
@@ -47,9 +47,10 @@ type UseRemoteOperationsOptions = {
   forceWithLeaseAfterRebase: boolean;
   pushFollowTags: boolean;
   refreshAll: () => Promise<void>;
+  refreshAfterPush?: () => Promise<unknown>;
   showToast: (message: string, type?: ToastType) => void;
   onForcePushComplete: () => void;
-  onFetchAttemptComplete: (repoPath: string) => void;
+  onFetchAttemptComplete?: (repoPath: string) => void;
   pushChanges: (request: PushRequest) => Promise<PushResult | null>;
   pullWithStrategy: (strategy: PullStrategy, quickPull: boolean, analysis: PullAnalysis, onStage: (stage: string) => void) => Promise<PullResult | null>;
 };
@@ -83,6 +84,7 @@ export function useRemoteOperations({
   forceWithLeaseAfterRebase,
   pushFollowTags,
   refreshAll,
+  refreshAfterPush,
   showToast,
   onForcePushComplete,
   onFetchAttemptComplete,
@@ -125,7 +127,7 @@ export function useRemoteOperations({
       appendResultLog("error", t("log.fetchFailed", {message: String(error)}), "unknown");
       return false;
     } finally {
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
       setRemoteOp(null);
     }
   }, [isMutationBlocked, onFetchAttemptComplete, repoPath, remoteOp, refreshAll, showToast, t]);
@@ -150,7 +152,7 @@ export function useRemoteOperations({
     } finally {
       clearTimeout(timeoutId!);
       await fetchPromise.catch(() => undefined);
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
       setRemoteOp(null);
     }
   }, [isMutationBlocked, onFetchAttemptComplete, repoPath, remoteOp, refreshAll, t]);
@@ -167,7 +169,7 @@ export function useRemoteOperations({
       showToast(String(error), "error");
       appendResultLog("error", t("log.fetchRemoteFailed", {remote: remoteName, message: String(error)}), "unknown");
     } finally {
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
       setRemoteOp(null);
     }
   }, [isMutationBlocked, onFetchAttemptComplete, repoPath, remoteOp, refreshAll, showToast, t]);
@@ -202,7 +204,7 @@ export function useRemoteOperations({
       showToast(code ? t(`quickPull.errors.${code}`) : localiseMergeHookRollbackError(error, t), "error");
       appendResultLog("error", t("log.pullFailed", {message}), "unknown");
     } finally {
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
       setPullStage(null);
       setRemoteOp(null);
     }
@@ -246,7 +248,7 @@ export function useRemoteOperations({
     } finally {
       setPullStage(null);
       setRemoteOp(null);
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
     }
   }, [isMutationBlocked, repoPath, runPullWithStrategy, showToast, t, setRemoteOp, onFetchAttemptComplete, refreshAll]);
 
@@ -275,8 +277,9 @@ export function useRemoteOperations({
     request: PushRequest,
     successToast: string,
     failurePrefix: string,
+    commitAndPushId?: number,
   ) => {
-    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
+    if (!repoPath || remoteOpRef.current || isMutationBlocked?.(commitAndPushId)) return;
     setRemoteOp("push");
     try {
       const result = await pushChanges(request);
@@ -291,13 +294,17 @@ export function useRemoteOperations({
           appendResultLog("error", message, result.backendUsed, undefined, display.logDetails ?? result.output);
         } else {
           handlePushFailure(result);
+          await refreshAll().catch(() => undefined);
         }
         return;
       }
       showToast(successToast);
       appendResultLog("success", request.branchName ? successToast : result.message, result.backendUsed);
       if (request.forceWithLease && forceWithLeaseAfterRebase) onForcePushComplete();
-      if (!request.branchName) await refreshAll();
+      if (!request.branchName) {
+        if (commitAndPushId !== undefined && refreshAfterPush) await refreshAfterPush();
+        else await refreshAll();
+      }
     } catch (error) {
       const message = request.branchName
         ? localiseBranchRemoteError(error, request.branchName, t)
@@ -308,10 +315,10 @@ export function useRemoteOperations({
       if (request.branchName) await refreshAll().catch(() => undefined);
       setRemoteOp(null);
     }
-  }, [tGitAdvice, forceWithLeaseAfterRebase, isMutationBlocked, handlePushFailure, onForcePushComplete, pushChanges, refreshAll, remoteOp, repoPath, showToast, t]);
+  }, [tGitAdvice, forceWithLeaseAfterRebase, isMutationBlocked, handlePushFailure, onForcePushComplete, pushChanges, refreshAll, refreshAfterPush, remoteOp, repoPath, showToast, t]);
 
-  const push = useCallback(async (mode?: "force-with-lease" | "normal") => {
-    if (!repoPath || remoteOpRef.current || isMutationBlocked?.()) return;
+  const push = useCallback(async (mode?: "force-with-lease" | "normal", commitAndPushId?: number) => {
+    if (!repoPath || remoteOpRef.current || isMutationBlocked?.(commitAndPushId)) return;
     if (remoteActionKind === "publish") {
       setPushRejectionAnalysis(null);
       if (currentBranchInfo) setUpstreamDialog({mode: "publish", repoPath, branch: currentBranchInfo});
@@ -330,6 +337,7 @@ export function useRemoteOperations({
       buildPushRequestForCurrentBranch(repoPath, currentBranchInfo, mode === "force-with-lease" || (mode !== "normal" && forceWithLeaseAfterRebase), pushFollowTags),
       t("toast.pushComplete"),
       t("toast.pushFailed"),
+      commitAndPushId,
     );
   }, [isMutationBlocked, currentBranchInfo, forceWithLeaseAfterRebase, pushFollowTags, remoteActionKind, remoteActionTitle, remoteOp, repoPath, runPushRequest, showToast, t]);
 
@@ -419,7 +427,7 @@ export function useRemoteOperations({
       appendResultLog("error", message, "unknown", undefined, rawMessage);
     } finally {
       await refreshAll().catch(() => undefined);
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
       setRemoteOp(null);
       finishBranchOperation();
     }

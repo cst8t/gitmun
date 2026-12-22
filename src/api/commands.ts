@@ -1,4 +1,5 @@
-import {Channel, invoke} from "@tauri-apps/api/core";
+import i18n from "../i18n";
+import {Channel, invoke as tauriInvoke} from "@tauri-apps/api/core";
 import type {
     BranchInfo,
     CommitDetails,
@@ -112,7 +113,6 @@ export {
     getAiRepositoryPolicy,
     getAiUsageHistory,
     getAiConflictContextPreview,
-    getAiConflictEligibility,
     grantAiConsent,
     regenerateAiConflictRegions,
     resolveConflictWithAi,
@@ -125,6 +125,17 @@ export {
     undoAiConflictBatch,
     undoAiConflictProposal,
 } from "../features/ai";
+
+async function invoke<T>(...args: Parameters<typeof tauriInvoke>): Promise<T> {
+    try {
+        return await tauriInvoke<T>(...args);
+    } catch (error) {
+        if (error === "shell.repositoryBusy" || error === "Invalid input: shell.repositoryBusy") {
+            throw i18n.t("repositoryBusy", {ns: "shell"});
+        }
+        throw error;
+    }
+}
 
 export function getRepoStatus(repoPath: string): Promise<RepoStatus> {
     return invoke<RepoStatus>("get_repo_status", {request: {repoPath}});
@@ -291,6 +302,10 @@ export function unstageHunk(repoPath: string, filePath: string, hunkIndex: numbe
 
 export function discardFile(repoPath: string, filePath: string): Promise<OperationResult> {
     return invoke<OperationResult>("discard_file", {request: {repoPath, filePath}});
+}
+
+export function discardFiles(repoPath: string, files: string[]): Promise<OperationResult> {
+    return invoke<OperationResult>("discard_files", {request: {repoPath, files}});
 }
 
 export function submoduleInit(request: SubmoduleActionRequest): Promise<OperationResult> {
@@ -480,6 +495,10 @@ export type ResetMode = "soft" | "mixed" | "hard";
 
 export function resetTo(repoPath: string, target: string, mode: ResetMode): Promise<OperationResult> {
     return invoke<OperationResult>("reset", {request: {repoPath, target, mode}});
+}
+
+export function conflictMarkResolved(repoPath: string, filePath: string): Promise<OperationResult> {
+    return invoke<OperationResult>("conflict_mark_resolved", {request: {repoPath, filePath}});
 }
 
 export function conflictAcceptTheirs(repoPath: string, filePath: string): Promise<OperationResult> {
@@ -741,6 +760,12 @@ export function getSystemThemeHint(): Promise<string> {
 
 export function watchRepo(repoPath: string): Promise<void> {
     return invoke<void>("watch_repo", {repoPath});
+}
+
+export type RepoChange = {repoPath: string; generation: number; requiresFullRefresh: boolean; indexOnly: boolean};
+
+export function repoChangeGeneration(repoPath: string): Promise<number | null> {
+    return invoke<number | null>("repo_change_generation", {repoPath});
 }
 
 export function unwatchRepo(): Promise<void> {

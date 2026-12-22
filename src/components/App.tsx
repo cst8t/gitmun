@@ -78,6 +78,11 @@ export function App() {
         setDontShowAgain: setSuppressUpdatePrompt,
     } = useUpdateFlow();
 
+    const [handover] = useState(() => {
+        const query = new URLSearchParams(window.location.search);
+        const path = query.get("file");
+        return {repo: query.get("changes"), file: path ? {path, staged: query.get("staged") === "true"} : undefined};
+    });
     const [repoPath, setRepoPath] = useState<string | null>(null);
     const [shellReady, setShellReady] = useState(false);
     const [shellActions, setShellActions] = useState<ShellStartupAction[]>([]);
@@ -160,6 +165,13 @@ export function App() {
         storeRecentRepositories(removeRecentRepository(loadRecentRepositories(localStorage), path));
         void synchroniseRecentRepositories();
     }, [storeRecentRepositories, synchroniseRecentRepositories]);
+
+    useEffect(() => {
+        const appearance = window.matchMedia?.("(prefers-color-scheme: dark)");
+        const refresh = () => void invoke("refresh_system_theme");
+        appearance?.addEventListener("change", refresh);
+        return () => appearance?.removeEventListener("change", refresh);
+    }, []);
 
     useEffect(() => {
         const onStorage = (event: StorageEvent) => {
@@ -336,7 +348,7 @@ export function App() {
     }, [pushRecentRepo, showToast, t]);
 
     const handleShellAction = useCallback((action: ShellStartupAction) => {
-        if (["update", "commit", "push", "add", "log"].includes(action.action)) {
+        if (action.action === "log") {
             setShellActions(current => [...current, action]);
         } else if (action.action === "openRepo") {
             api.validateRepoPath(action.path).then((result) => {
@@ -418,7 +430,7 @@ export function App() {
         let unlisten: (() => void) | undefined;
         let cancelled = false;
         listen<ShellStartupAction>("instance-shell-action", event => {
-            setShellActions(current => [...current, event.payload]);
+            if (event.payload.action === "log") setShellActions(current => [...current, event.payload]);
         }).then(fn => {
             if (cancelled) return fn();
             unlisten = fn;
@@ -796,6 +808,7 @@ export function App() {
             <ProjectView
                 key={repoPath ?? "__no_repo__"}
                 repoPath={repoPath}
+                initialShellFile={repoPath === handover.repo ? handover.file : undefined}
                 shellAction={shellActions[0]?.path === repoPath ? shellActions[0] : undefined}
                 onShellActionComplete={() => setShellActions(current => current.slice(1))}
                 repoDisplayName={activeRepoDisplayName}

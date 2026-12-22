@@ -36,6 +36,12 @@ pub struct InstanceInfo {
     shell_ready: bool,
     #[serde(default)]
     repository: Option<std::path::PathBuf>,
+    #[serde(default)]
+    standalone: bool,
+    #[serde(default)]
+    credential: String,
+    #[serde(default)]
+    commit_repositories: Vec<std::path::PathBuf>,
 }
 
 impl InstanceInfo {
@@ -56,6 +62,14 @@ struct InstanceRegistry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 pub enum CoordinatorCommand {
+    StandaloneAction {
+        credential: String,
+        action: crate::shell::cli::ShellStartupAction,
+    },
+    RepositoryUpdated {
+        credential: String,
+        path: String,
+    },
     ShellAction {
         action: crate::shell::cli::ShellStartupAction,
     },
@@ -89,6 +103,9 @@ struct CoordinatorHandle {
     instance_id: String,
     registry_path: std::path::PathBuf,
     port: u16,
+    credential: String,
+    standalone: bool,
+    repository: Option<std::path::PathBuf>,
 }
 
 static COORDINATOR: std::sync::OnceLock<Mutex<CoordinatorHandle>> = std::sync::OnceLock::new();
@@ -118,7 +135,21 @@ fn read_registry(path: &std::path::Path) -> InstanceRegistry {
 fn write_registry(path: &std::path::Path, reg: &InstanceRegistry) -> Result<(), String> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let json = serde_json::to_string(reg).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, &json).map_err(|e| e.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    file.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -156,6 +187,17 @@ where
 }
 
 pub fn init(app_handle: &tauri::AppHandle) -> Result<(), String> {
+    init_inner(app_handle, None)
+}
+
+pub fn init_standalone(app_handle: &tauri::AppHandle, repo: &str) -> Result<(), String> {
+    init_inner(app_handle, Some(std::path::PathBuf::from(repo)))
+}
+
+fn init_inner(
+    app_handle: &tauri::AppHandle,
+    repository: Option<std::path::PathBuf>,
+) -> Result<(), String> {
     let config_dir = app_handle
         .path()
         .app_config_dir()
@@ -174,10 +216,16 @@ pub fn init(app_handle: &tauri::AppHandle) -> Result<(), String> {
         .map_err(|e| format!("local addr: {e}"))?
         .port();
 
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|e| format!("coordinator credentials: {e}"))?;
+    let credential = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let handle = CoordinatorHandle {
         instance_id: instance_id.clone(),
         registry_path,
         port,
+        credential,
+        standalone: repository.is_some(),
+        repository,
     };
 
     COORDINATOR
@@ -195,6 +243,19 @@ pub fn init(app_handle: &tauri::AppHandle) -> Result<(), String> {
     prune_stale();
 
     Ok(())
+}
+
+pub fn main_window_closed() {
+    let Ok(id) = with_handle(|handle| Ok(handle.instance_id.clone())) else {
+        return;
+    };
+    mutate_registry(|registry| {
+        if let Some(info) = registry.instances.get_mut(&id) {
+            info.standalone = true;
+            info.shell_ready = false;
+            info.repository = None;
+        }
+    });
 }
 
 pub fn deregister() {
@@ -216,7 +277,8 @@ fn heartbeat_loop(handle: CoordinatorHandle) {
 
 fn register_self(handle: &CoordinatorHandle) -> Result<(), String> {
     let now = now_millis();
-    mutate_registry(|reg| {
+    with_registry_lock(&handle.registry_path, || {
+        let mut reg = read_registry(&handle.registry_path);
         let is_new = !reg.instances.contains_key(&handle.instance_id);
         let previous = reg.instances.get(&handle.instance_id);
         let last_focused = previous.map(|info| info.last_focused).unwrap_or(now);
@@ -235,12 +297,19 @@ fn register_self(handle: &CoordinatorHandle) -> Result<(), String> {
                 last_focused: if is_new { now } else { last_focused },
                 started_at,
                 shell_ready: previous.is_some_and(|info| info.shell_ready),
-                repository: previous.and_then(|info| info.repository.clone()),
+                repository: previous
+                    .and_then(|info| info.repository.clone())
+                    .or_else(|| handle.repository.clone()),
+                standalone: handle.standalone || previous.is_some_and(|info| info.standalone),
+                credential: handle.credential.clone(),
+                commit_repositories: previous
+                    .map(|info| info.commit_repositories.clone())
+                    .unwrap_or_default(),
                 sub_windows,
             },
         );
-    });
-    Ok(())
+        write_registry(&handle.registry_path, &reg)
+    })
 }
 
 fn prune_stale() {
@@ -325,36 +394,43 @@ fn handle_connection(mut stream: TcpStream, app: tauri::AppHandle) {
         }
     };
 
+    let standalone = matches!(&cmd, CoordinatorCommand::StandaloneAction { credential, .. } if valid_credential(credential));
     let (ok, msg) = process_command(cmd, &app);
     respond(&mut stream, if ok { 200 } else { 500 }, &msg);
+    drop(stream);
+    if standalone
+        && !crate::standalone::busy()
+        && app.webview_windows().is_empty()
+        && with_handle(|handle| Ok(!handle.standalone)).unwrap_or(false)
+    {
+        app.exit(0);
+    }
 }
 
 fn process_command(cmd: CoordinatorCommand, app: &tauri::AppHandle) -> (bool, String) {
     match cmd {
+        CoordinatorCommand::StandaloneAction { credential, action } => {
+            if !valid_credential(&credential) || !valid_standalone_action(&action) {
+                return (false, "invalid standalone action".into());
+            }
+            let ok = crate::standalone::dispatch(app, action);
+            (ok, if ok { "ok" } else { "action failed" }.into())
+        }
+        CoordinatorCommand::RepositoryUpdated { credential, path } => {
+            if !valid_credential(&credential) {
+                return (false, "invalid credential".into());
+            }
+            drop(app.emit("shell-refresh", path));
+            (true, "ok".into())
+        }
         CoordinatorCommand::ShellAction { action } => {
             use crate::shell::ContextAction;
-            let valid_action = matches!(
-                action.action,
-                ContextAction::Update
-                    | ContextAction::Commit
-                    | ContextAction::Push
-                    | ContextAction::Add
-                    | ContextAction::Log
-            );
+            let valid_action = matches!(action.action, ContextAction::Log);
             let root = std::path::Path::new(&action.path);
             let valid_root = root.is_absolute()
-                && crate::shell::cli::repository_root(root).is_ok_and(|resolved| resolved == root);
-            let valid_paths = match (&action.action, &action.paths) {
-                (ContextAction::Add, Some(paths)) if !paths.is_empty() => {
-                    // Staging checks every worktree again before writing the index.
-                    paths
-                        .iter()
-                        .all(|path| std::path::Path::new(path).is_absolute())
-                }
-                (ContextAction::Add, _) => false,
-                (_, None) => true,
-                _ => false,
-            };
+                && crate::shell::cli::repository_root(root)
+                    .is_ok_and(|resolved| dunce::simplified(&resolved) == dunce::simplified(root));
+            let valid_paths = action.paths.is_none();
             if !valid_action || !valid_root || !valid_paths {
                 return (false, "invalid shell action".into());
             }
@@ -428,10 +504,203 @@ fn process_command(cmd: CoordinatorCommand, app: &tauri::AppHandle) -> (bool, St
             }
         }
         CoordinatorCommand::SettingsUpdated => {
-            drop(app.emit("instance-settings-updated", ()));
+            let handle = app.clone();
+            drop(app.run_on_main_thread(move || {
+                if let Some(mode) = handle
+                    .state::<crate::AppState>()
+                    .git_service
+                    .reload_theme_mode()
+                {
+                    crate::window_manager::refresh_window_themes(&handle, &mode);
+                }
+                drop(handle.emit("instance-settings-updated", ()));
+            }));
             (true, "ok".into())
         }
         CoordinatorCommand::Ping => (true, "pong".into()),
+    }
+}
+
+fn valid_credential(credential: &str) -> bool {
+    !credential.is_empty()
+        && with_handle(|handle| Ok(handle.credential == credential)).unwrap_or(false)
+}
+
+fn valid_standalone_action(action: &crate::shell::cli::ShellStartupAction) -> bool {
+    use crate::shell::ContextAction;
+    if !matches!(
+        action.action,
+        ContextAction::Update | ContextAction::Commit | ContextAction::Push | ContextAction::Add
+    ) {
+        return false;
+    }
+    let root = std::path::Path::new(&action.path);
+    if !root.is_absolute()
+        || !crate::shell::cli::repository_root(root)
+            .is_ok_and(|resolved| dunce::simplified(&resolved) == dunce::simplified(root))
+    {
+        return false;
+    }
+    match (&action.action, &action.paths) {
+        (ContextAction::Add, Some(paths)) => {
+            !paths.is_empty()
+                && paths
+                    .iter()
+                    .all(|path| std::path::Path::new(path).is_absolute())
+        }
+        (ContextAction::Add, None) => false,
+        (_, None) => true,
+        _ => false,
+    }
+}
+
+/// Claim a Changes window for this repository or forward to its current owner.
+/// `None` means this process holds the claim and should open the window itself.
+pub fn forward_standalone(
+    action: &crate::shell::cli::ShellStartupAction,
+) -> Option<Result<bool, String>> {
+    use crate::shell::ContextAction;
+    let handle = match with_handle(|handle| Ok(handle.clone())) {
+        Ok(handle) => handle,
+        Err(error) => return Some(Err(error)),
+    };
+    let cutoff = now_millis().saturating_sub(STALE_SECS * 1000);
+    let repository = std::path::PathBuf::from(&action.path);
+    let target = if action.action == ContextAction::Commit {
+        match claim_commit(
+            &handle,
+            &repository,
+            cutoff,
+            action.routing != Some(crate::shell::WindowRouting::NewWindow),
+        ) {
+            Ok(owner) => owner,
+            Err(error) => return Some(Err(error)),
+        }
+    } else {
+        if action.routing == Some(crate::shell::WindowRouting::NewWindow) {
+            return None;
+        }
+        let registry = read_registry(&handle.registry_path);
+        registry
+            .instances
+            .values()
+            .filter(|info| {
+                info.instance_id != handle.instance_id
+                    && !info.standalone
+                    && info.shell_ready
+                    && !info.credential.is_empty()
+                    && info.last_seen_at() >= cutoff
+            })
+            .max_by_key(|info| {
+                (
+                    info.repository.as_deref() == Some(repository.as_path()),
+                    info.last_focused,
+                )
+            })
+            .cloned()
+    };
+    let target = target?;
+    if target.instance_id == handle.instance_id {
+        return None;
+    }
+    Some(send_command_with_timeout(
+        target.port,
+        &CoordinatorCommand::StandaloneAction {
+            credential: target.credential,
+            action: action.clone(),
+        },
+        None,
+    ))
+}
+
+fn claim_commit(
+    handle: &CoordinatorHandle,
+    repository: &std::path::Path,
+    cutoff: u64,
+    reuse: bool,
+) -> Result<Option<InstanceInfo>, String> {
+    with_registry_lock(&handle.registry_path, || {
+        let registry_text =
+            std::fs::read_to_string(&handle.registry_path).map_err(|error| error.to_string())?;
+        let mut registry: InstanceRegistry =
+            serde_json::from_str(&registry_text).map_err(|error| error.to_string())?;
+        let owner = registry
+            .instances
+            .values()
+            .find(|info| {
+                info.last_seen_at() >= cutoff
+                    && info
+                        .commit_repositories
+                        .iter()
+                        .any(|path| path == repository)
+            })
+            .cloned();
+        if owner.is_none() {
+            let target_id = if reuse {
+                registry
+                    .instances
+                    .values()
+                    .filter(|info| {
+                        info.instance_id != handle.instance_id
+                            && !info.standalone
+                            && info.shell_ready
+                            && !info.credential.is_empty()
+                            && info.last_seen_at() >= cutoff
+                    })
+                    .max_by_key(|info| {
+                        (
+                            info.repository.as_deref() == Some(repository),
+                            info.last_focused,
+                        )
+                    })
+                    .map(|info| info.instance_id.clone())
+            } else {
+                None
+            }
+            .unwrap_or_else(|| handle.instance_id.clone());
+            let target = registry
+                .instances
+                .get_mut(&target_id)
+                .ok_or("coordinator missing")?;
+            target.commit_repositories.push(repository.to_path_buf());
+            let target = target.clone();
+            write_registry(&handle.registry_path, &registry)?;
+            return Ok(Some(target));
+        }
+        Ok(owner)
+    })
+}
+
+/// Release the per-working-tree Changes window claim after the window closes.
+pub fn release_standalone_commit(repo: &str) {
+    let repository = std::path::Path::new(repo);
+    mutate_registry(|registry| {
+        let own_id = with_handle(|handle| Ok(handle.instance_id.clone())).unwrap_or_default();
+        if let Some(info) = registry.instances.get_mut(&own_id) {
+            info.commit_repositories.retain(|path| path != repository);
+        }
+    });
+}
+
+pub fn broadcast_refresh(app: &tauri::AppHandle, path: &str) {
+    drop(app.emit("shell-refresh", path));
+    let Ok(handle) = with_handle(|handle| Ok(handle.clone())) else {
+        return;
+    };
+    let cutoff = now_millis().saturating_sub(STALE_SECS * 1000);
+    for info in read_registry(&handle.registry_path).instances.values() {
+        if info.instance_id != handle.instance_id
+            && info.last_seen_at() >= cutoff
+            && !info.credential.is_empty()
+        {
+            drop(send_command(
+                info.port,
+                &CoordinatorCommand::RepositoryUpdated {
+                    credential: info.credential.clone(),
+                    path: path.to_string(),
+                },
+            ));
+        }
     }
 }
 
@@ -520,7 +789,9 @@ pub fn find_recent_instance(repository: Option<&std::path::Path>) -> Option<Inst
 
     reg.instances
         .values()
-        .filter(|info| info.instance_id != own_id && info.last_seen_at() >= cutoff)
+        .filter(|info| {
+            info.instance_id != own_id && !info.standalone && info.last_seen_at() >= cutoff
+        })
         .filter(|info| repository.is_none() || info.shell_ready)
         .max_by_key(|info| {
             (
@@ -532,6 +803,20 @@ pub fn find_recent_instance(repository: Option<&std::path::Path>) -> Option<Inst
 }
 
 pub fn send_command(target_port: u16, cmd: &CoordinatorCommand) -> Result<(), String> {
+    send_command_with_timeout(target_port, cmd, Some(Duration::from_secs(2))).and_then(|success| {
+        if success {
+            Ok(())
+        } else {
+            Err("Coordinator command failed".into())
+        }
+    })
+}
+
+fn send_command_with_timeout(
+    target_port: u16,
+    cmd: &CoordinatorCommand,
+    timeout: Option<Duration>,
+) -> Result<bool, String> {
     let json = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
     let req = format!(
         "POST / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -547,23 +832,28 @@ pub fn send_command(target_port: u16, cmd: &CoordinatorCommand) -> Result<(), St
         Duration::from_secs(2),
     )
     .map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    stream.set_read_timeout(timeout).ok();
     stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
     stream
         .write_all(req.as_bytes())
         .map_err(|e| e.to_string())?;
 
-    let mut buf = [0u8; 2048];
-    let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
-    let raw = String::from_utf8_lossy(&buf[..n]);
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let raw = String::from_utf8_lossy(&buf);
     let status_ok = raw.starts_with("HTTP/1.1 200");
     let body = raw
         .find("\r\n\r\n")
         .map(|idx| raw[idx + 4..].trim())
         .unwrap_or_default();
     let reply = serde_json::from_str::<CoordinatorReply>(body).ok();
-    if status_ok && reply.as_ref().is_none_or(|r| r.ok) {
-        Ok(())
+    if status_ok && reply.as_ref().is_some_and(|r| r.ok) {
+        Ok(true)
+    } else if reply
+        .as_ref()
+        .is_some_and(|r| !r.ok && r.message == "action failed")
+    {
+        Ok(false)
     } else {
         Err(reply
             .map(|r| r.message)
@@ -600,4 +890,114 @@ pub fn spawn_new_instance_open_repo(path: &str) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("spawn: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handle(path: &std::path::Path, id: &str) -> CoordinatorHandle {
+        CoordinatorHandle {
+            instance_id: id.into(),
+            registry_path: path.to_path_buf(),
+            port: 0,
+            credential: "secret".into(),
+            standalone: true,
+            repository: None,
+        }
+    }
+
+    #[test]
+    fn concurrent_commit_claims_have_one_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.json");
+        let first = handle(&path, "first");
+        let second = handle(&path, "second");
+        register_self(&first).unwrap();
+        register_self(&second).unwrap();
+        let workers = [first, second].map(|handle| {
+            std::thread::spawn(move || {
+                let owner = claim_commit(&handle, std::path::Path::new("/repo"), 0, false)
+                    .unwrap()
+                    .unwrap();
+                owner.instance_id
+            })
+        });
+        let [first, second] = workers.map(|worker| worker.join().unwrap());
+        assert_eq!(first, second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_replacement_is_private_even_with_an_existing_public_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_registry(
+            &path,
+            &InstanceRegistry {
+                instances: HashMap::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn send_command_reads_a_fragmented_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            stream.read(&mut request).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"ok\":")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            stream.write_all(b"true,\"message\":\"ok\"}").unwrap();
+        });
+        assert!(send_command(port, &CoordinatorCommand::Ping).is_ok());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn standalone_action_failure_is_distinct_from_transport_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            stream.read(&mut request).unwrap();
+            stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\n\r\n{\"ok\":false,\"message\":\"action failed\"}").unwrap();
+        });
+        assert_eq!(
+            send_command_with_timeout(
+                port,
+                &CoordinatorCommand::Ping,
+                Some(Duration::from_secs(2))
+            ),
+            Ok(false)
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn coordinator_credentials_reject_missing_and_wrong_values() {
+        let dir = tempfile::tempdir().unwrap();
+        COORDINATOR
+            .set(Mutex::new(handle(
+                &dir.path().join("registry.json"),
+                "test",
+            )))
+            .unwrap();
+        assert!(!valid_credential(""));
+        assert!(!valid_credential("incorrect"));
+        assert!(valid_credential("secret"));
+    }
 }

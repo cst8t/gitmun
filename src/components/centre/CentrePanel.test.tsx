@@ -259,18 +259,21 @@ describe("CentrePanel operation feedback", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
-  it("shows inline feedback after 500ms", () => {
+  it.each([
+    ["stage", "Staging changes", "Gitmun is staging 42 files."],
+    ["revert", "Reverting changes", "Gitmun is reverting 42 files."],
+  ] as const)("shows inline feedback for %s after 500ms", (kind, title, message) => {
     renderCentrePanel({
       activeTab: "changes",
-      operationLock: { id: 1, kind: "stage", count: 42, startedAt: 0 },
+      operationLock: { id: 1, kind, count: 42, startedAt: 0 },
     });
 
     act(() => {
       vi.advanceTimersByTime(500);
     });
 
-    expect(screen.getByTestId("inline-operation")).toHaveTextContent("Staging changes");
-    expect(screen.getByTestId("inline-operation")).toHaveTextContent("Gitmun is staging 42 files.");
+    expect(screen.getByTestId("inline-operation")).toHaveTextContent(title);
+    expect(screen.getByTestId("inline-operation")).toHaveTextContent(message);
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
@@ -354,6 +357,12 @@ describe("CentrePanel operation feedback", () => {
 });
 
 describe("CentrePanel tab persistence", () => {
+  it("shows only Changes in the standalone window", () => {
+    renderCentrePanel({activeTab: "changes", standaloneChanges: true});
+    expect(screen.getByTestId("staging-view")).toBeVisible();
+    expect(screen.queryByRole("button", {name: "Log"})).not.toBeInTheDocument();
+    expect(screen.queryByTestId("log-view")).not.toBeInTheDocument();
+  });
   it("keeps both views mounted and hides the log when Changes is active", () => {
     renderCentrePanel({ activeTab: "changes" });
 

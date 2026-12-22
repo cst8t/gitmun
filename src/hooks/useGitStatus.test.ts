@@ -6,8 +6,10 @@ import { useGitStatus } from "./useGitStatus";
 vi.mock("../api/commands", () => ({
   getRepoStatus: vi.fn(),
 }));
+vi.mock("@tauri-apps/api/core", () => ({invoke: vi.fn()}));
 
 import { getRepoStatus } from "../api/commands";
+import {invoke} from "@tauri-apps/api/core";
 const mockGetRepoStatus = vi.mocked(getRepoStatus);
 
 function makeStatus(overrides = {}) {
@@ -38,6 +40,42 @@ beforeEach(() => {
 });
 
 describe("useGitStatus", () => {
+  test("only exposes an index snapshot when status was read against the same index", async () => {
+    mockGetRepoStatus.mockResolvedValue(makeStatus());
+    vi.mocked(invoke).mockResolvedValueOnce("before").mockResolvedValueOnce("after");
+    const {result} = renderHook(() => useGitStatus("/repo", true));
+    await waitFor(() => expect(result.current.error).toContain("shell.indexChanged"));
+    expect(result.current.indexSnapshot).toBeNull();
+    expect(result.current.status).toBeNull();
+
+    vi.mocked(invoke).mockResolvedValueOnce("stable").mockResolvedValueOnce("stable");
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.indexSnapshot).toBe("stable");
+    expect(result.current.status).not.toBeNull();
+  });
+
+  test("an obsolete conflict snapshot cannot overwrite a newer write or final read", async () => {
+    mockGetRepoStatus.mockResolvedValue(makeStatus());
+    const {result} = renderHook(() => useGitStatus("/repo"));
+    await waitFor(() => expect(result.current.status?.currentBranch).toBe("main"));
+    mockGetRepoStatus.mockResolvedValueOnce(makeStatus({currentBranch: "obsolete"}));
+    await act(async () => {
+      await result.current.refresh({silent: true, shouldPublish: () => false});
+    });
+    expect(result.current.status?.currentBranch).toBe("main");
+
+    let finish!: (value: ReturnType<typeof makeStatus>) => void;
+    mockGetRepoStatus.mockReturnValueOnce(new Promise(resolve => {finish = resolve;}));
+    const intermediate = result.current.refresh({silent: true, shouldPublish: () => true});
+    mockGetRepoStatus.mockResolvedValueOnce(makeStatus({currentBranch: "final"}));
+    await act(async () => {await result.current.refresh({throwOnError: true});});
+    await act(async () => {
+      finish(makeStatus({currentBranch: "late"}));
+      await intermediate;
+    });
+    expect(result.current.status?.currentBranch).toBe("final");
+  });
+
   test("fetches status on mount", async () => {
     mockGetRepoStatus.mockResolvedValue(makeStatus({ currentBranch: "main" }));
     const { result } = renderHook(() => useGitStatus("/repo"));

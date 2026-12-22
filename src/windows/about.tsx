@@ -2,6 +2,8 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { AboutWindow } from "../components/about/AboutWindow";
+import { applyThemeMode } from "../utils/theme";
+import type { Settings } from "../types";
 import "../styles/tokens.css";
 import "../styles/animations.css";
 import "../styles/global.css";
@@ -51,5 +53,15 @@ if (root) {
       <AboutWindow />
     </AboutErrorBoundary>,
   );
-  setTimeout(() => void invoke("show_window", { label: "about" }), 0);
+  setTimeout(() => void showAboutWindow(), 0);
+}
+
+async function showAboutWindow() {
+  try {
+    const settings = await invoke<Settings>("get_settings");
+    await applyThemeMode(settings.themeMode);
+  } catch {
+    // Keep the theme injected before the page loaded.
+  }
+  await invoke("show_window", { label: "about" });
 }

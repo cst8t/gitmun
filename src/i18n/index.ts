@@ -13,6 +13,7 @@ import identity from "./locales/en/identity.json";
 import projectView from "./locales/en/projectView.json";
 import resultLog from "./locales/en/resultLog.json";
 import settings from "./locales/en/settings.json";
+import shell from "./locales/en/shell.json";
 import sidebar from "./locales/en/sidebar.json";
 import titlebar from "./locales/en/titlebar.json";
 import update from "./locales/en/update.json";
@@ -31,6 +32,7 @@ export const namespaces = [
   "projectView",
   "resultLog",
   "settings",
+  "shell",
   "sidebar",
   "titlebar",
   "update",
@@ -59,6 +61,7 @@ i18n
         projectView,
         resultLog,
         settings,
+        shell,
         sidebar,
         titlebar,
         update,

@@ -29,6 +29,8 @@ pub async fn switch_branch(
     app: tauri::AppHandle,
 ) -> Result<GitHookAttemptResult<OperationResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>()
             .git_service
             .switch_branch_with_progress(
@@ -46,6 +48,7 @@ pub fn set_branch_upstream(
     request: SetBranchUpstreamRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .set_branch_upstream(request)
@@ -59,6 +62,8 @@ pub async fn create_branch(
     app: tauri::AppHandle,
 ) -> Result<GitHookAttemptResult<OperationResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>()
             .git_service
             .create_branch_with_progress(
@@ -76,6 +81,7 @@ pub fn delete_branch(
     request: DeleteBranchRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .delete_branch(request)
@@ -87,6 +93,7 @@ pub fn rename_branch(
     request: RenameBranchRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .rename_branch(request)
@@ -108,6 +115,7 @@ pub fn delete_tag(
     request: DeleteTagRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .delete_tag(request)
@@ -119,6 +127,7 @@ pub fn create_tag(
     request: CreateTagRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .create_tag(request)
@@ -133,6 +142,8 @@ pub async fn push_tag(
     app: tauri::AppHandle,
 ) -> Result<GitHookAttemptResult<OperationResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>().git_service.push_tag_with_progress(
             request,
             skip_hooks,
@@ -152,6 +163,8 @@ pub async fn delete_remote_tag(
     app: tauri::AppHandle,
 ) -> Result<GitHookAttemptResult<OperationResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>()
             .git_service
             .delete_remote_tag_with_progress(
@@ -173,6 +186,8 @@ pub async fn delete_remote_branch(
     app: tauri::AppHandle,
 ) -> Result<GitHookAttemptResult<OperationResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
         app.state::<AppState>()
             .git_service
             .delete_remote_branch_with_progress(
@@ -204,6 +219,7 @@ pub fn add_remote(
     request: AddRemoteRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .add_remote(request)
@@ -215,6 +231,7 @@ pub fn remove_remote(
     request: RemoveRemoteRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .remove_remote(request)
@@ -226,6 +243,7 @@ pub fn rename_remote(
     request: RenameRemoteRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .rename_remote(request)
@@ -237,6 +255,7 @@ pub fn set_remote_url(
     request: SetRemoteUrlRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .set_remote_url(request)
@@ -248,6 +267,7 @@ pub fn prune_remote(
     request: PruneRemoteRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<OperationResult, String> {
+    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
     state
         .git_service
         .prune_remote(request)

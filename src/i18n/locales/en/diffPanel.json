@@ -54,6 +54,7 @@
   },
   "toolbar": {
     "inline": "Inline",
+    "newFileNoDiff": "New file has no previous version to compare",
     "openDiff": "Double-click to open diff",
     "selectFileFirst": "Select a file first",
     "split": "Split",
