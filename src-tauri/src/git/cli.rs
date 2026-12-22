@@ -1030,9 +1030,10 @@ impl CliGitHandler {
             )?),
         };
         let trace = tempfile::NamedTempFile::new_in(&git_dir)?;
-        let mut environment = vec![("GIT_TRACE2_EVENT", trace.path().as_os_str())];
+        let trace_path = dunce::simplified(trace.path());
+        let mut environment = vec![("GIT_TRACE2_EVENT", trace_path.as_os_str())];
         if let Some(index) = index {
-            environment.push(("GIT_INDEX_FILE", index.as_os_str()));
+            environment.push(("GIT_INDEX_FILE", dunce::simplified(index).as_os_str()));
         }
         let mut command = crate::git_command_with_environment(&environment);
         Self::configure_command(&mut command);
