@@ -219,6 +219,18 @@ impl GitService {
             .unwrap_or_else(|_| Settings::default())
     }
 
+    pub(crate) fn reload_theme_mode(&self) -> Option<ThemeMode> {
+        let path = self.config_path.read().ok()?.clone()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let mode = toml::from_str::<Settings>(&text).ok()?.theme_mode;
+        let mut settings = self.settings.write().ok()?;
+        if settings.theme_mode == mode {
+            return None;
+        }
+        settings.theme_mode = mode.clone();
+        Some(mode)
+    }
+
     fn update_settings(&self, update: impl FnOnce(&mut Settings)) -> Settings {
         if let Ok(mut settings) = self.settings.write() {
             update(&mut settings);
@@ -956,6 +968,29 @@ impl GitService {
 #[cfg(test)]
 mod tests {
     use super::GitService;
+
+    #[test]
+    fn reload_theme_mode_only_updates_the_local_theme_without_writing() {
+        use super::ThemeMode;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let service = GitService::new();
+        service.initialise_config(path.clone());
+        service.set_theme_mode(ThemeMode::Light);
+        let other = GitService::new();
+        other.initialise_config(path.clone());
+        other.set_show_result_log(!service.get_settings().show_result_log);
+        other.set_theme_mode(ThemeMode::Dark);
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(service.reload_theme_mode(), Some(ThemeMode::Dark));
+        assert_eq!(service.get_settings().theme_mode, ThemeMode::Dark);
+        assert_ne!(
+            service.get_settings().show_result_log,
+            other.get_settings().show_result_log
+        );
+        assert_eq!(service.reload_theme_mode(), None);
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+    }
 
     #[test]
     fn chatgpt_callbacks_update_the_original_profile_without_changing_selection() {

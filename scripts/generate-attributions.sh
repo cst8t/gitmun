@@ -20,6 +20,19 @@ cat > public/ATTRIBUTIONS.html << 'EOF'
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Third-Party Attributions</title>
+  <script>
+    (() => {
+      const { dataset } = document.documentElement;
+      if (dataset.theme) return;
+      let mode;
+      try {
+        mode = localStorage.getItem("gitmun.themeMode");
+      } catch {}
+      dataset.theme = mode === "Light" ? "light"
+        : mode === "Dark" ? "dark"
+        : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    })();
+  </script>
   <style>
     :root {
       --bg: #ffffff;

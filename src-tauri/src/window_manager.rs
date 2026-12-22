@@ -1,9 +1,19 @@
 use crate::git::types::ThemeMode;
 use tauri::webview::NewWindowResponse;
-use tauri::{Manager, Theme, window::Color};
+use tauri::{Manager, Theme};
 use tauri_plugin_shell::ShellExt;
 
 fn resolve_system_theme(app: &tauri::AppHandle) -> Theme {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("FLATPAK_ID").is_some() {
+        if let Some(theme) = query_portal_color_scheme() {
+            return if theme == "light" {
+                Theme::Light
+            } else {
+                Theme::Dark
+            };
+        }
+    }
     if let Some(window) = app.get_webview_window("main") {
         if let Ok(theme) = window.theme() {
             return theme;
@@ -12,35 +22,49 @@ fn resolve_system_theme(app: &tauri::AppHandle) -> Theme {
     Theme::Dark
 }
 
-pub(crate) fn background_colour_for_theme_mode(
-    app: &tauri::AppHandle,
-    theme_mode: &ThemeMode,
-) -> Color {
-    let system_theme = resolve_system_theme(app);
-    crate::theme::background_colour_for_theme_mode(app, theme_mode, system_theme)
+fn apply_window_theme(window: &tauri::WebviewWindow, theme_mode: &ThemeMode) {
+    #[cfg(target_os = "windows")]
+    {
+        drop(window.set_theme(match theme_mode {
+            ThemeMode::Light => Some(Theme::Light),
+            ThemeMode::Dark => Some(Theme::Dark),
+            ThemeMode::System => None,
+        }));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, theme_mode);
+    }
 }
 
-fn initial_theme_injection_script(
-    system_theme: &str,
-    text_scale: f64,
-    theme_css: &str,
-    light_background: &str,
-    dark_background: &str,
-) -> String {
+pub(crate) fn refresh_window_themes(app: &tauri::AppHandle, mode: &ThemeMode) {
+    let windows = app.webview_windows();
+    // Clear forced themes before reading the main window's system appearance.
+    for window in windows.values() {
+        apply_window_theme(window, mode);
+    }
+    let theme = crate::theme::theme_for_mode(app, mode, resolve_system_theme(app));
+    let background = crate::theme::background_colour(&theme);
+    let script = theme_script(&theme);
+    for window in windows.values() {
+        drop(window.set_background_color(Some(background)));
+        drop(window.eval(&script));
+    }
+}
+
+#[tauri::command]
+pub fn refresh_system_theme(app: tauri::AppHandle, state: tauri::State<'_, crate::AppState>) {
+    if state.git_service.get_settings().theme_mode == ThemeMode::System {
+        refresh_window_themes(&app, &ThemeMode::System);
+    }
+}
+
+fn theme_script(theme: &crate::theme::ThemeDefinition) -> String {
     r#"
       (() => {
-        try {
-          const storedMode = localStorage.getItem("gitmun.themeMode");
-          const systemTheme = "__GITMUN_SYSTEM_THEME__";
-          const theme = storedMode === "Light"
-            ? "light"
-            : storedMode === "Dark"
-              ? "dark"
-              : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : systemTheme);
-          const background = theme === "dark" ? "__GITMUN_DARK_BACKGROUND__" : "__GITMUN_LIGHT_BACKGROUND__";
           const html = document.documentElement;
-          html.dataset.theme = theme;
-          html.style.background = background;
+          if (!html) return;
+          html.dataset.theme = "__GITMUN_THEME__";
           "__GITMUN_THEME_CSS__".split(";").forEach((declaration) => {
             if (!declaration) return;
             const separator = declaration.indexOf(":");
@@ -50,20 +74,23 @@ fn initial_theme_injection_script(
               declaration.slice(separator + 1)
             );
           });
-          html.style.setProperty("--text-scale", "__GITMUN_TEXT_SCALE__");
-          if (document.body) {
-            document.body.style.background = background;
-          } else {
-            document.addEventListener(
-              "DOMContentLoaded",
-              () => {
-                if (document.body) document.body.style.background = background;
-              },
-              { once: true }
-            );
-          }
-        } catch (_) {}
+      })();
+    "#
+    .replace("__GITMUN_THEME__", &js_string_value(&theme.mode))
+    .replace(
+        "__GITMUN_THEME_CSS__",
+        &js_string_value(&crate::theme::css_variables(theme)),
+    )
+}
 
+fn initial_theme_injection_script(
+    theme: &crate::theme::ThemeDefinition,
+    text_scale: f64,
+) -> String {
+    theme_script(theme)
+        + &r#"
+      (() => {
+        document.documentElement?.style.setProperty("--text-scale", "__GITMUN_TEXT_SCALE__");
         try {
           const handler = (event) => {
             if (
@@ -79,11 +106,7 @@ fn initial_theme_injection_script(
         } catch (_) {}
       })();
     "#
-    .replace("__GITMUN_DARK_BACKGROUND__", dark_background)
-    .replace("__GITMUN_LIGHT_BACKGROUND__", light_background)
-    .replace("__GITMUN_SYSTEM_THEME__", system_theme)
-    .replace("__GITMUN_THEME_CSS__", &js_string_value(theme_css))
-    .replace("__GITMUN_TEXT_SCALE__", &settings_text_scale(text_scale))
+        .replace("__GITMUN_TEXT_SCALE__", &settings_text_scale(text_scale))
 }
 
 fn settings_text_scale(text_scale: f64) -> String {
@@ -151,37 +174,13 @@ pub async fn open_sub_window(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<(), String> {
     let settings = state.git_service.get_settings();
-    let background_colour = background_colour_for_theme_mode(&app, &settings.theme_mode);
-    let system_theme = {
-        #[cfg(target_os = "linux")]
-        if std::env::var_os("FLATPAK_ID").is_some() {
-            query_portal_color_scheme().unwrap_or_else(|| match resolve_system_theme(&app) {
-                Theme::Light => "light",
-                _ => "dark",
-            })
-        } else {
-            match resolve_system_theme(&app) {
-                Theme::Light => "light",
-                _ => "dark",
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        match resolve_system_theme(&app) {
-            Theme::Light => "light",
-            _ => "dark",
-        }
-    };
-    let resolved_theme = match settings.theme_mode {
-        ThemeMode::Light => "light",
-        ThemeMode::Dark => "dark",
-        ThemeMode::System => system_theme,
-    };
-    let theme_css = crate::theme::css_variables_for_theme_name(&app, resolved_theme);
-    let light_background = crate::theme::background_value_for_theme_name(&app, "light");
-    let dark_background = crate::theme::background_value_for_theme_name(&app, "dark");
+    let theme =
+        crate::theme::theme_for_mode(&app, &settings.theme_mode, resolve_system_theme(&app));
+    let background_colour = crate::theme::background_colour(&theme);
 
     if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.set_background_color(Some(background_colour));
+        drop(existing.set_background_color(Some(background_colour)));
+        apply_window_theme(&existing, &settings.theme_mode);
         #[cfg(target_os = "linux")]
         crate::configure_linux_webkit_text_input(&existing);
         let _ = existing.show();
@@ -215,11 +214,8 @@ pub async fn open_sub_window(
             .visible(show_immediately)
             .background_color(background_colour)
             .initialization_script(initial_theme_injection_script(
-                system_theme,
+                &theme,
                 settings.ui_text_scale,
-                &theme_css,
-                &light_background,
-                &dark_background,
             ));
 
     if label == "attributions" {
@@ -246,12 +242,13 @@ pub async fn open_sub_window(
         builder = builder.position(x, y);
     }
 
-    let _window = builder.build().map_err(|e| e.to_string())?;
+    let window = builder.build().map_err(|e| e.to_string())?;
+    apply_window_theme(&window, &settings.theme_mode);
 
     #[cfg(target_os = "linux")]
     {
-        let window_for_resize = _window.clone();
-        _window
+        let window_for_resize = window.clone();
+        window
             .run_on_main_thread(move || {
                 use gtk::prelude::GtkWindowExt;
 
@@ -262,7 +259,7 @@ pub async fn open_sub_window(
                 }
             })
             .map_err(|e| e.to_string())?;
-        crate::configure_linux_webkit_text_input(&_window);
+        crate::configure_linux_webkit_text_input(&window);
     }
 
     crate::instance_coordinator::register_sub_window(&label);
@@ -277,7 +274,7 @@ pub async fn open_sub_window(
             "if (window.location.href === 'about:blank') {{ window.location.href = 'http://tauri.localhost/{}'; }}",
             path
         );
-        let _ = _window.eval(&navigate_js);
+        drop(window.eval(&navigate_js));
     }
 
     Ok(())
@@ -295,10 +292,13 @@ pub fn show_window(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<(), String> {
     let settings = state.git_service.get_settings();
-    let background_colour = background_colour_for_theme_mode(&app, &settings.theme_mode);
+    let theme =
+        crate::theme::theme_for_mode(&app, &settings.theme_mode, resolve_system_theme(&app));
+    let background_colour = crate::theme::background_colour(&theme);
 
     if let Some(window) = app.get_webview_window(&label) {
-        let _ = window.set_background_color(Some(background_colour));
+        drop(window.set_background_color(Some(background_colour)));
+        apply_window_theme(&window, &settings.theme_mode);
 
         window.show().map_err(|e| e.to_string())?;
 
@@ -350,12 +350,6 @@ fn query_portal_color_scheme() -> Option<&'static str> {
 
 #[tauri::command]
 pub fn get_system_theme_hint(app: tauri::AppHandle) -> String {
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("FLATPAK_ID").is_some() {
-        if let Some(theme) = query_portal_color_scheme() {
-            return theme.to_string();
-        }
-    }
     match resolve_system_theme(&app) {
         Theme::Light => "light".to_string(),
         _ => "dark".to_string(),

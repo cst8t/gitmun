@@ -1577,11 +1577,7 @@ pub fn run() {
                     .ai_extension
                     .load_structured_output_modes(&settings.extensions.ai.structured_output_modes);
                 if let Some(main_window) = app.get_webview_window("main") {
-                    let background_colour = window_manager::background_colour_for_theme_mode(
-                        &app.handle(),
-                        &settings.theme_mode,
-                    );
-                    let _ = main_window.set_background_color(Some(background_colour));
+                    window_manager::refresh_window_themes(app.handle(), &settings.theme_mode);
 
                     #[cfg(target_os = "linux")]
                     configure_linux_webkit_text_input(&main_window);
@@ -1611,6 +1607,12 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
+                if let tauri::WindowEvent::ThemeChanged(_) = event {
+                    window_manager::refresh_system_theme(
+                        window.app_handle().clone(),
+                        window.state(),
+                    );
+                }
                 if let tauri::WindowEvent::Focused(true) = event {
                     instance_coordinator::notify_focused();
                 }
@@ -1855,6 +1857,7 @@ pub fn run() {
             window_manager::open_sub_window,
             window_manager::show_window,
             window_manager::get_system_theme_hint,
+            window_manager::refresh_system_theme,
             get_startup_action,
             instance_coordinator::register_shell_target,
             open_clone_window,

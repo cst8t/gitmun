@@ -428,7 +428,17 @@ fn process_command(cmd: CoordinatorCommand, app: &tauri::AppHandle) -> (bool, St
             }
         }
         CoordinatorCommand::SettingsUpdated => {
-            drop(app.emit("instance-settings-updated", ()));
+            let handle = app.clone();
+            drop(app.run_on_main_thread(move || {
+                if let Some(mode) = handle
+                    .state::<crate::AppState>()
+                    .git_service
+                    .reload_theme_mode()
+                {
+                    crate::window_manager::refresh_window_themes(&handle, &mode);
+                }
+                drop(handle.emit("instance-settings-updated", ()));
+            }));
             (true, "ok".into())
         }
         CoordinatorCommand::Ping => (true, "pong".into()),
