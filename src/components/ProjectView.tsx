@@ -1222,7 +1222,7 @@ export function ProjectView(props: ProjectViewProps) {
     setHookRejection(null);
   }, []);
 
-  const runCommitRequest = useCallback(async (message: string, amend: boolean) => {
+  const runCommitRequest = useCallback(async (message: string, amend: boolean, pushAfterCommit = false) => {
     if (!repoPath) return false;
     if (standaloneChanges && (!indexSnapshot || mergeInProgress || conflictedFiles.length > 0)) {
       showToast(t("indexChanged", {ns: "shell"}), "error");
@@ -1269,11 +1269,12 @@ export function ProjectView(props: ProjectViewProps) {
           });
         };
         setHookProgress({operation: "commit", startedAt: Date.now(), phase: "running", hookName: null, output: "", outputTruncated: false, expanded: false});
-        const attempt = standaloneChanges
-          ? await invoke<Awaited<ReturnType<typeof api.commitChanges>>>("shell_commit_changes", {
-            request: {repoPath, message, amend, skipHooks}, expectedSnapshot: indexSnapshot, onProgress: progress,
+        type CommitOutcome = [Awaited<ReturnType<typeof api.commitChanges>>, string | null];
+        const [attempt, pushSnapshot]: CommitOutcome = standaloneChanges
+          ? await invoke<CommitOutcome>("shell_commit_changes", {
+            request: {repoPath, message, amend, skipHooks}, expectedSnapshot: indexSnapshot, pushAfterCommit, onProgress: progress,
           })
-          : await api.commitChanges(repoPath, message, amend, progress, skipHooks);
+          : [await api.commitChanges(repoPath, message, amend, progress, skipHooks), null];
         if (attempt.status === "committed") {
           const { result } = attempt;
           showToast(amend ? t("toast.amendedCommit") : t("toast.commitCreated"));
@@ -1288,7 +1289,7 @@ export function ProjectView(props: ProjectViewProps) {
             appendResultLog("info", t("log.commitHooksSkipped"), result.backendUsed);
           }
           await refreshAll();
-          return true;
+          return {pushSnapshot};
         }
 
         setHookProgress(current => current ? {...current, phase: "awaitingDecision", hookName: attempt.hookName, output: attempt.output ?? capturedOutput, outputTruncated: Boolean(attempt.outputTruncated), expanded: true} : current);
@@ -1337,7 +1338,7 @@ export function ProjectView(props: ProjectViewProps) {
       if (committed && standaloneChanges) {
         setTimeout(() => { void import("@tauri-apps/api/window").then(({getCurrentWindow}) => getCurrentWindow().close()); }, 0);
       }
-      return committed;
+      return Boolean(committed);
     } finally {
       finishOperation(operation);
     }
@@ -1350,16 +1351,20 @@ export function ProjectView(props: ProjectViewProps) {
     }
 
     try {
-      const committed = await runCommitRequest(message, amend);
+      const committed = await runCommitRequest(message, amend, true);
       if (!committed) {
         return false;
       }
       if (standaloneChanges && repoPath) {
+        if (!committed.pushSnapshot) {
+          showToast(t("pushUnverified", {ns: "shell"}), "error");
+          return true;
+        }
         try {
-          await invoke("shell_push", {repoPath, expectedBranch: currentBranch});
+          await invoke("shell_push", {repoPath, expectedSnapshot: committed.pushSnapshot});
           setTimeout(() => { void import("@tauri-apps/api/window").then(({getCurrentWindow}) => getCurrentWindow().close()); }, 0);
         } catch (error) {
-          setStandalonePushPending(currentBranch);
+          setStandalonePushPending(committed.pushSnapshot);
           showToast(`${t("commitCreatedPushFailed", {ns: "shell"})} ${shellError(error)}`, "error");
         }
       } else {
@@ -1369,7 +1374,7 @@ export function ProjectView(props: ProjectViewProps) {
     } finally {
       finishOperation(operation);
     }
-  }, [finishOperation, handlePush, runCommitRequest, startOperation, standaloneChanges, repoPath, currentBranch, showToast, t, shellError]);
+  }, [finishOperation, handlePush, runCommitRequest, startOperation, standaloneChanges, repoPath, showToast, t, shellError]);
 
   const handleStash = useCallback(() => {
     if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
@@ -2689,7 +2694,7 @@ export function ProjectView(props: ProjectViewProps) {
             if (standaloneRetryingRef.current) return;
             standaloneRetryingRef.current = true;
             setStandaloneRetrying(true);
-            void invoke("shell_push", {repoPath, expectedBranch: standalonePushPending}).then(async () => {
+            void invoke("shell_push", {repoPath, expectedSnapshot: standalonePushPending}).then(async () => {
               standaloneRetryingRef.current = false;
               const {getCurrentWindow} = await import("@tauri-apps/api/window");
               await getCurrentWindow().close();

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::commands::repo::stage_shell_paths_blocking;
+use crate::git::cli::CliGitHandler;
 use crate::git::handler::GitService;
 use crate::git::types::{
     CommitAttemptResult, CommitProgressEvent, CommitRequest, FetchRequest, GitHookAttemptResult,
@@ -29,16 +30,30 @@ pub fn lock_repository(repo_path: &str) -> Result<File, String> {
 
 pub fn index_snapshot(repo_path: &str) -> Result<String, String> {
     let root = crate::shell::cli::repository_root(Path::new(repo_path))?;
-    let output = crate::configured_git_command()
-        .args(["ls-files", "--stage", "-z"])
-        .current_dir(&root)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-    }
     let mut digest = Sha256::new();
-    digest.update(&output.stdout);
+    // An intent-to-add entry and a staged empty file have identical stage records.
+    for args in [
+        &["ls-files", "--stage", "-z"][..],
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            "-z",
+        ],
+    ] {
+        let output = crate::configured_git_command()
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        digest.update(output.stdout);
+        digest.update([0]);
+    }
     for args in [
         ["symbolic-ref", "-q", "HEAD"],
         ["rev-parse", "--verify", "HEAD"],
@@ -54,12 +69,64 @@ pub fn index_snapshot(repo_path: &str) -> Result<String, String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+struct PushDestination {
+    branch: String,
+    remote: String,
+    target: String,
+    urls: Vec<u8>,
+}
+
+impl PushDestination {
+    fn read(root: &Path, branch: String) -> Result<Self, String> {
+        let (remote, target) = CliGitHandler::tracked_push_destination(root, &branch)
+            .map_err(|_| "shell.noUpstream")?;
+        let urls = crate::configured_git_command()
+            .args(["remote", "get-url", "--push", "--all", "--", &remote])
+            .current_dir(root)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !urls.status.success() {
+            return Err("shell.noUpstream".into());
+        }
+        Ok(Self {
+            branch,
+            remote,
+            target,
+            urls: urls.stdout,
+        })
+    }
+
+    fn snapshot(&self, root: &Path) -> Result<(String, String), String> {
+        let output = crate::configured_git_command()
+            .args([
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}", self.branch),
+            ])
+            .current_dir(root)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err("shell.pushChanged".into());
+        }
+        let commit = String::from_utf8(output.stdout).map_err(|_| "shell.pushChanged")?;
+        let mut digest = Sha256::new();
+        for value in [&self.branch, &self.remote, &self.target, &commit] {
+            digest.update(value.as_bytes());
+            digest.update([0]);
+        }
+        digest.update(&self.urls);
+        Ok((commit.trim().to_owned(), format!("{:x}", digest.finalize())))
+    }
+}
+
 pub fn commit(
     service: &GitService,
     request: &CommitRequest,
     expected_snapshot: &str,
+    push_after_commit: bool,
     on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
-) -> Result<CommitAttemptResult, String> {
+) -> Result<(CommitAttemptResult, Option<String>), String> {
     let _operation = lock_repository(&request.repo_path)?;
     let root = Path::new(&request.repo_path);
     let git_dir = crate::git::cli::resolve_git_dir(root).ok_or("shell.invalidRepository")?;
@@ -91,16 +158,32 @@ pub fn commit(
     if index_snapshot(&request.repo_path)? != expected_snapshot {
         return Err("shell.indexChanged".into());
     }
+    let destination = if push_after_commit {
+        Some(PushDestination::read(
+            root,
+            current_branch(service, &request.repo_path)?,
+        )?)
+    } else {
+        None
+    };
     std::fs::copy(&index, &locked).map_err(|error| error.to_string())?;
     let attempt = service
         .commit_reviewed_index(request, &locked, on_progress)
         .map_err(|error| error.to_string())?;
     if matches!(attempt, CommitAttemptResult::Committed { .. }) {
+        // A failure to read the new tip must never turn a completed commit into a retry.
+        let push_snapshot = destination.and_then(|destination| {
+            destination
+                .snapshot(root)
+                .ok()
+                .map(|(_, snapshot)| snapshot)
+        });
         locked
             .persist(&index)
             .map_err(|error| format!("shell.indexPublishFailed: {}", error.error))?;
+        return Ok((attempt, push_snapshot));
     }
-    Ok(attempt)
+    Ok((attempt, None))
 }
 
 fn current_branch(service: &GitService, repo_path: &str) -> Result<String, String> {
@@ -122,27 +205,32 @@ fn current_branch(service: &GitService, repo_path: &str) -> Result<String, Strin
 pub fn push(
     service: &GitService,
     repo_path: &str,
-    expected_branch: Option<&str>,
+    expected_snapshot: Option<&str>,
 ) -> Result<String, String> {
     let branch = current_branch(service, repo_path)?;
-    if expected_branch.is_some_and(|expected| expected != branch) {
-        return Err("shell.branchChanged".into());
+    let mut request = PushRequest {
+        repo_path: repo_path.to_owned(),
+        branch_name: Some(branch.clone()),
+        remote: None,
+        remote_branch: None,
+        set_upstream: false,
+        force_with_lease: false,
+        push_follow_tags: service.get_settings().push_follow_tags,
+    };
+    let result = if let Some(expected) = expected_snapshot {
+        let root = Path::new(repo_path);
+        let destination = PushDestination::read(root, branch)?;
+        let (commit, snapshot) = destination.snapshot(root)?;
+        if snapshot != expected {
+            return Err("shell.pushChanged".into());
+        }
+        request.remote = Some(destination.remote);
+        request.remote_branch = Some(destination.target);
+        CliGitHandler::new().push_with_source(&request, false, Arc::new(|_| {}), Some(&commit))
+    } else {
+        service.push_changes_with_progress(request, false, Arc::new(|_| {}))
     }
-    let result = service
-        .push_changes_with_progress(
-            PushRequest {
-                repo_path: repo_path.to_owned(),
-                branch_name: Some(branch),
-                remote: None,
-                remote_branch: None,
-                set_upstream: false,
-                force_with_lease: false,
-                push_follow_tags: service.get_settings().push_follow_tags,
-            },
-            false,
-            Arc::new(|_| {}),
-        )
-        .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?;
     match result {
         GitHookAttemptResult::Completed {
             result,
@@ -322,7 +410,8 @@ mod tests {
             amend: None,
             skip_hooks: false,
         };
-        let attempt = |snapshot: &str| commit(&service, &request, snapshot, Arc::new(|_| {}));
+        let attempt =
+            |snapshot: &str| commit(&service, &request, snapshot, false, Arc::new(|_| {}));
         let old = index_snapshot(&request.repo_path).unwrap();
         std::fs::write(root.join("first.txt"), "reviewed").unwrap();
         git(&root, &["add", "first.txt"]);
@@ -335,7 +424,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&lock).unwrap(), "foreign");
         std::fs::remove_file(&lock).unwrap();
         assert!(matches!(
-            attempt(&snapshot).unwrap(),
+            attempt(&snapshot).unwrap().0,
             CommitAttemptResult::Committed { .. }
         ));
         assert!(!lock.exists());
@@ -368,13 +457,77 @@ git add hook.txt
             skip_hooks: false,
         };
         let snapshot = index_snapshot(&request.repo_path).unwrap();
-        let result = commit(&GitService::new(), &request, &snapshot, Arc::new(|_| {})).unwrap();
+        let result = commit(
+            &GitService::new(),
+            &request,
+            &snapshot,
+            false,
+            Arc::new(|_| {}),
+        )
+        .unwrap();
         assert!(
-            matches!(result, CommitAttemptResult::Committed { .. }),
+            matches!(result.0, CommitAttemptResult::Committed { .. }),
             "{result:?}"
         );
         assert_eq!(git(&root, &["status", "--porcelain"]), "?? competing.txt");
         assert_eq!(git(&root, &["show", "HEAD:hook.txt"]), "hook.txt");
+    }
+
+    #[test]
+    fn staging_an_empty_intent_to_add_file_invalidates_review() {
+        let (_temp, root, _) = repository();
+        let path = root.to_str().unwrap();
+        std::fs::write(root.join("empty.txt"), "").unwrap();
+        git(&root, &["add", "-N", "empty.txt"]);
+        let before = index_snapshot(path).unwrap();
+        git(&root, &["add", "empty.txt"]);
+        assert_ne!(before, index_snapshot(path).unwrap());
+    }
+
+    #[test]
+    fn reviewed_push_requires_the_same_tip_upstream_and_push_url() {
+        let (_temp, root, remote) = repository();
+        let service = GitService::new();
+        let path = root.to_str().unwrap();
+        let original = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["push", "origin", "main:other"]);
+        std::fs::write(root.join("first.txt"), "reviewed").unwrap();
+        git(&root, &["add", "first.txt"]);
+        let request = CommitRequest {
+            repo_path: path.into(),
+            message: "Reviewed".into(),
+            amend: None,
+            skip_hooks: false,
+        };
+        let (_, snapshot) = commit(
+            &service,
+            &request,
+            &index_snapshot(path).unwrap(),
+            true,
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        let snapshot = snapshot.unwrap();
+        let retry = || push(&service, path, Some(&snapshot));
+        git(&remote, &["config", "receive.hideRefs", "refs/heads/main"]);
+        assert!(retry().is_err());
+        git(&remote, &["config", "--unset", "receive.hideRefs"]);
+        git(&root, &["checkout", "-b", "second"]);
+        git(&root, &["branch", "--set-upstream-to=origin/main"]);
+        assert_eq!(retry().unwrap_err(), "shell.pushChanged");
+        git(&root, &["checkout", "main"]);
+        git(&root, &["branch", "--set-upstream-to=origin/other"]);
+        assert_eq!(retry().unwrap_err(), "shell.pushChanged");
+        git(&root, &["branch", "--set-upstream-to=origin/main"]);
+        git(&root, &["config", "remote.origin.pushurl", "another.git"]);
+        assert_eq!(retry().unwrap_err(), "shell.pushChanged");
+        git(&root, &["config", "--unset", "remote.origin.pushurl"]);
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), original);
+        let reviewed = git(&root, &["rev-parse", "HEAD"]);
+        retry().unwrap();
+        git(&root, &["commit", "--allow-empty", "-m", "Later"]);
+        assert_eq!(retry().unwrap_err(), "shell.pushChanged");
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), reviewed);
     }
 
     #[test]
@@ -407,14 +560,10 @@ git add hook.txt
     }
 
     #[test]
-    fn push_rejects_a_changed_branch_missing_upstream_and_detached_head() {
+    fn push_rejects_missing_upstream_and_detached_head() {
         let (_temp, root, _) = repository();
         let service = GitService::new();
         let path = root.to_str().unwrap();
-        assert_eq!(
-            push(&service, path, Some("other")).unwrap_err(),
-            "shell.branchChanged"
-        );
         git(&root, &["branch", "--unset-upstream"]);
         assert_eq!(push(&service, path, None).unwrap_err(), "shell.noUpstream");
         git(&root, &["checkout", "--detach"]);

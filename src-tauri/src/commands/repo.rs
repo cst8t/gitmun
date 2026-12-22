@@ -3564,7 +3564,7 @@ pub async fn shell_index_snapshot(repo_path: String) -> Result<String, String> {
 #[tauri::command]
 pub async fn shell_push(
     repo_path: String,
-    expected_branch: String,
+    expected_snapshot: String,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -3572,7 +3572,7 @@ pub async fn shell_push(
         crate::shell::operations::push(
             &app.state::<AppState>().git_service,
             &repo_path,
-            Some(&expected_branch),
+            Some(&expected_snapshot),
         )
         .map(|_| ())
     })
@@ -3584,14 +3584,16 @@ pub async fn shell_push(
 pub async fn shell_commit_changes(
     request: CommitRequest,
     expected_snapshot: String,
+    push_after_commit: bool,
     on_progress: tauri::ipc::Channel<CommitProgressEvent>,
     app: tauri::AppHandle,
-) -> Result<CommitAttemptResult, String> {
+) -> Result<(CommitAttemptResult, Option<String>), String> {
     tauri::async_runtime::spawn_blocking(move || {
         crate::shell::operations::commit(
             &app.state::<AppState>().git_service,
             &request,
             &expected_snapshot,
+            push_after_commit,
             Arc::new(move |event| drop(on_progress.send(event))),
         )
     })

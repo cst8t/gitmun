@@ -1,5 +1,7 @@
 {
   "commitCreatedPushFailed": "The commit was created, but the push failed.",
+  "pushChanged": "The branch, commit or upstream changed. Review the changes in Gitmun before pushing.",
+  "pushUnverified": "Commit created. Gitmun could not verify the new commit for pushing. Review it in Gitmun before pushing.",
   "retryPush": "Retry Push",
   "commitTitle": "Gitmun - Commit",
   "openInGitmun": "Open in Gitmun",

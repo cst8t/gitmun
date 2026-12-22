@@ -3691,28 +3691,36 @@ impl CliGitHandler {
         })
     }
 
+    pub(crate) fn tracked_push_destination(
+        repo_path: &Path,
+        branch: &str,
+    ) -> GitResult<(String, String)> {
+        let remote = Self::run_git(
+            &["config", "--get", &format!("branch.{branch}.remote")],
+            Some(repo_path),
+        )
+        .map_err(|_| GitError::InvalidInput("GITMUN_BRANCH_NO_UPSTREAM".to_string()))?;
+        let merge = Self::run_git(
+            &["config", "--get", &format!("branch.{branch}.merge")],
+            Some(repo_path),
+        )
+        .map_err(|_| GitError::InvalidInput("GITMUN_BRANCH_NO_UPSTREAM".to_string()))?;
+        let target = merge
+            .trim()
+            .strip_prefix("refs/heads/")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| GitError::InvalidInput("GITMUN_BRANCH_NO_UPSTREAM".to_string()))?;
+        Ok((remote.trim().to_string(), target.to_string()))
+    }
+
     fn push_destination(
         repo_path: &Path,
         request: &PushRequest,
         branch: &str,
     ) -> GitResult<(Option<String>, Option<String>)> {
         if request.branch_name.is_some() && request.remote.is_none() {
-            let remote = Self::run_git(
-                &["config", "--get", &format!("branch.{branch}.remote")],
-                Some(repo_path),
-            )
-            .map_err(|_| GitError::InvalidInput("GITMUN_BRANCH_NO_UPSTREAM".to_string()))?;
-            let merge = Self::run_git(
-                &["config", "--get", &format!("branch.{branch}.merge")],
-                Some(repo_path),
-            )
-            .map_err(|_| GitError::InvalidInput("GITMUN_BRANCH_NO_UPSTREAM".to_string()))?;
-            let target = merge
-                .trim()
-                .strip_prefix("refs/heads/")
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| GitError::InvalidInput("GITMUN_BRANCH_NO_UPSTREAM".to_string()))?;
-            return Ok((Some(remote.trim().to_string()), Some(target.to_string())));
+            let (remote, target) = Self::tracked_push_destination(repo_path, branch)?;
+            return Ok((Some(remote), Some(target)));
         }
         Ok((request.remote.clone(), request.remote_branch.clone()))
     }
@@ -3722,6 +3730,16 @@ impl CliGitHandler {
         request: &PushRequest,
         skip_hooks: bool,
         on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
+    ) -> GitResult<GitHookAttemptResult<PushResult>> {
+        self.push_with_source(request, skip_hooks, on_progress, None)
+    }
+
+    pub(crate) fn push_with_source(
+        &self,
+        request: &PushRequest,
+        skip_hooks: bool,
+        on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
+        commit: Option<&str>,
     ) -> GitResult<GitHookAttemptResult<PushResult>> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
         let current_branch = Self::selected_push_branch(&repo_path, request)?;
@@ -3759,10 +3777,9 @@ impl CliGitHandler {
         if request.set_upstream {
             args.push("--set-upstream".to_string());
         }
+        let source = commit.map_or_else(|| format!("refs/heads/{current_branch}"), str::to_owned);
         let refspec = match (remote, target_remote_branch.as_deref()) {
-            (Some(_), Some(target_branch)) => Some(format!(
-                "refs/heads/{current_branch}:refs/heads/{target_branch}"
-            )),
+            (Some(_), Some(target_branch)) => Some(format!("{source}:refs/heads/{target_branch}")),
             _ => None,
         };
         if let Some(remote_name) = remote {
