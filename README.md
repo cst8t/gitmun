@@ -98,6 +98,10 @@ gitmun completions bash
 
 `gitmun <path>` is the shorthand for opening a repository. `clone` accepts an optional repository URL or SSH path, an optional destination, and `--start` to begin cloning after the window opens. Use `--to` to set only the destination, or `--parent` to suggest a repository-named subdirectory as the URL is entered. `--parent` cannot be combined with an exact destination or `--start`. `init` defaults to the current directory when no path is supplied. Use `--help` for the full command reference.
 
+The terminal and file manager run `push`, `update` and `add` immediately without opening a project or asking for confirmation. Push uses the current branch's tracked upstream and never forces. Update fetches and fast-forwards only. If history has diverged, open Gitmun to choose how to integrate the changes.
+
+`gitmun commit .` opens a standalone Changes window. Stage or revert changes there, then commit the staged files. Select a file and choose **Open in Gitmun** to review its diff in the full application.
+
 ### Experimental Local Copy
 
 Local Copy is disabled by default. Enable **Local Copy** under **Settings > Application > Experimental**, or set `enableLocalCopy = true` in `config.toml`. The command remains available for testing but is omitted from normal help and generated completions:

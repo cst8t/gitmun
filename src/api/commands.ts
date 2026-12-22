@@ -1,4 +1,5 @@
-import {Channel, invoke} from "@tauri-apps/api/core";
+import i18n from "../i18n";
+import {Channel, invoke as tauriInvoke} from "@tauri-apps/api/core";
 import type {
     BranchInfo,
     CommitDetails,
@@ -124,6 +125,17 @@ export {
     undoAiConflictBatch,
     undoAiConflictProposal,
 } from "../features/ai";
+
+async function invoke<T>(...args: Parameters<typeof tauriInvoke>): Promise<T> {
+    try {
+        return await tauriInvoke<T>(...args);
+    } catch (error) {
+        if (error === "shell.repositoryBusy" || error === "Invalid input: shell.repositoryBusy") {
+            throw i18n.t("repositoryBusy", {ns: "shell"});
+        }
+        throw error;
+    }
+}
 
 export function getRepoStatus(repoPath: string): Promise<RepoStatus> {
     return invoke<RepoStatus>("get_repo_status", {request: {repoPath}});

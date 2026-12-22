@@ -357,6 +357,12 @@ describe("CentrePanel operation feedback", () => {
 });
 
 describe("CentrePanel tab persistence", () => {
+  it("shows only Changes in the standalone window", () => {
+    renderCentrePanel({activeTab: "changes", standaloneChanges: true});
+    expect(screen.getByTestId("staging-view")).toBeVisible();
+    expect(screen.queryByRole("button", {name: "Log"})).not.toBeInTheDocument();
+    expect(screen.queryByTestId("log-view")).not.toBeInTheDocument();
+  });
   it("keeps both views mounted and hides the log when Changes is active", () => {
     renderCentrePanel({ activeTab: "changes" });
 

@@ -9,6 +9,7 @@ export function useGitLog(
   scope: CommitLogScope = "currentCheckout",
   windowFocused = true,
   topoOrder = false,
+  pageSize = PAGE_SIZE,
 ) {
   const [commits, setCommits] = useState<CommitHistoryItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -29,7 +30,7 @@ export function useGitLog(
   const loadMoreRequestId = useRef(0);
   const pendingBlurredRefreshRef = useRef(false);
   // Cursor: hash of the last commit in the current list. The Rust side starts
-  // the next walk from that commit's parents - O(PAGE_SIZE) per page.
+  // the next walk from that commit's parents - O(pageSize) per page.
   const cursorRef = useRef<string | undefined>(undefined);
   // Count of displayed commits, kept in a ref so loadMore doesn't go stale.
   const commitCountRef = useRef(0);
@@ -42,7 +43,7 @@ export function useGitLog(
     setLoadMoreError(null);
     cursorRef.current = undefined;
     commitCountRef.current = 0;
-  }, [repoPath, scope, topoOrder]);
+  }, [repoPath, scope, topoOrder, pageSize]);
 
   const refresh = useCallback(async (options?: { force?: boolean; throwOnError?: boolean }) => {
     if (!windowFocused && options?.force !== true) {
@@ -58,7 +59,7 @@ export function useGitLog(
       return;
     }
     const myId = ++refreshRequestId.current;
-    const requestedLimit = Math.max(PAGE_SIZE, commitCountRef.current);
+    const requestedLimit = Math.max(pageSize, commitCountRef.current);
     setLoading(true);
     setError(null);
     setLoadMoreError(null);
@@ -87,9 +88,9 @@ export function useGitLog(
         setLoading(false);
       }
     }
-  }, [repoPath, scope, topoOrder, windowFocused]);
+  }, [repoPath, scope, topoOrder, windowFocused, pageSize]);
 
-  useEffect(() => { refresh(); }, [repoPath, scope, topoOrder]);
+  useEffect(() => { refresh(); }, [repoPath, scope, topoOrder, pageSize]);
 
   useEffect(() => {
     if (!windowFocused || !pendingBlurredRefreshRef.current) return;
@@ -106,7 +107,7 @@ export function useGitLog(
     setLoadMoreError(null);
     try {
       const offset = commitCountRef.current; // CLI fallback uses --skip
-      const page = await getCommitHistory(repoPath, PAGE_SIZE, afterHash, offset, scope, topoOrder);
+      const page = await getCommitHistory(repoPath, pageSize, afterHash, offset, scope, topoOrder);
       if (
         currentRepoRef.current === repoPath
         && currentScopeRef.current === scope
@@ -123,7 +124,7 @@ export function useGitLog(
           commitsRef.current = nextCommits;
           setCommits(nextCommits);
         }
-        setHasMore(page.length === PAGE_SIZE && appendedCount > 0);
+        setHasMore(page.length === pageSize && appendedCount > 0);
         if (appendedCount > 0) {
           cursorRef.current = page[page.length - 1]?.hash;
           commitCountRef.current += appendedCount;
@@ -138,7 +139,7 @@ export function useGitLog(
         setLoadingMore(false);
       }
     }
-  }, [repoPath, scope, topoOrder, loadingMore, hasMore]);
+  }, [repoPath, scope, topoOrder, loadingMore, hasMore, pageSize]);
 
-  return { commits, loading, loadingMore, loadMoreError, hasMore, error, pageSize: PAGE_SIZE, refresh, loadMore };
+  return { commits, loading, loadingMore, loadMoreError, hasMore, error, pageSize, refresh, loadMore };
 }

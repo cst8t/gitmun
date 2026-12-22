@@ -753,6 +753,15 @@ impl GitService {
             .commit_changes_with_progress(&request, on_progress)
     }
 
+    pub(crate) fn commit_reviewed_index(
+        &self,
+        request: &CommitRequest,
+        index: &std::path::Path,
+        on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
+    ) -> GitResult<CommitAttemptResult> {
+        self.cli_handler.commit_with_index(request, on_progress, Some(index))
+    }
+
     pub fn push_changes_with_progress(
         &self,
         request: PushRequest,

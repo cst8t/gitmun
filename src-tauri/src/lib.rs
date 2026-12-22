@@ -5,6 +5,7 @@ mod config_file;
 pub mod git;
 mod instance_coordinator;
 pub mod shell;
+mod standalone;
 mod theme;
 mod window_manager;
 
@@ -36,7 +37,7 @@ struct RepoWatch {
     generation: Arc<AtomicU64>,
 }
 
-struct FsWatcherState(Mutex<Option<RepoWatch>>);
+struct FsWatcherState(Mutex<std::collections::HashMap<String, RepoWatch>>);
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -162,8 +163,8 @@ fn forward_reuse_window_action(action: &ShellStartupAction) -> bool {
         ContextAction::Update
         | ContextAction::Commit
         | ContextAction::Push
-        | ContextAction::Add
-        | ContextAction::Log => instance_coordinator::CoordinatorCommand::ShellAction {
+        | ContextAction::Add => return false,
+        ContextAction::Log => instance_coordinator::CoordinatorCommand::ShellAction {
             action: action.clone(),
         },
         ContextAction::OpenRepo => instance_coordinator::CoordinatorCommand::OpenRepo {
@@ -1312,12 +1313,13 @@ fn requires_full_refresh(relative: &Path) -> bool {
 
 #[tauri::command]
 fn repo_change_generation(
+    window: tauri::WebviewWindow,
     repo_path: String,
     watcher: tauri::State<'_, FsWatcherState>,
 ) -> Option<u64> {
     let guard = watcher.0.lock().ok()?;
     let watch = guard
-        .as_ref()
+        .get(window.label())
         .filter(|watch| watch.repo_path == repo_path)?;
     Some(watch.generation.load(Ordering::Acquire))
 }
@@ -1325,17 +1327,18 @@ fn repo_change_generation(
 #[tauri::command]
 fn watch_repo(
     repo_path: String,
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     watcher: tauri::State<'_, FsWatcherState>,
 ) -> Result<(), String> {
+    let label = window.label().to_owned();
     let active = start_repo_watch(repo_path, move |change| {
-        drop(app.emit("git-fs-changed", change));
+        drop(window.emit_to(window.label(), "git-fs-changed", change));
     })?;
     let mut guard = watcher
         .0
         .lock()
         .map_err(|_| "GITMUN_WATCH_UNAVAILABLE".to_string())?;
-    *guard = Some(active);
+    guard.insert(label, active);
     Ok(())
 }
 
@@ -1420,9 +1423,9 @@ fn start_repo_watch(
 
 /// Stop watching the currently watched repository.
 #[tauri::command]
-fn unwatch_repo(watcher: tauri::State<'_, FsWatcherState>) {
+fn unwatch_repo(window: tauri::Window, watcher: tauri::State<'_, FsWatcherState>) {
     if let Ok(mut guard) = watcher.0.lock()
-        && let Some(active) = guard.take()
+        && let Some(active) = guard.remove(window.label())
     {
         drop(active.watcher);
     }
@@ -1526,6 +1529,16 @@ pub fn run() {
             std::process::exit(2);
         }
     };
+    let mut context = tauri::generate_context!();
+    let standalone_action = startup_action
+        .as_ref()
+        .filter(|action| standalone::handles(&action.action))
+        .cloned();
+    if standalone_action.is_some() {
+        context.config_mut().app.windows.clear();
+    } else if let Some(action) = &startup_action {
+        standalone::apply_handover(&mut context, action);
+    }
     let startup_action_for_setup = startup_action.clone();
 
     #[cfg(target_os = "linux")]
@@ -1551,11 +1564,13 @@ pub fn run() {
         .manage(Arc::new(git::commit_search::CommitSearchManager::default()))
         .manage(Arc::new(commands::signing_keys::GpgKeyListingManager::default()))
         .manage(LocalCopyOperation(Mutex::new(None)))
-        .manage(FsWatcherState(Mutex::new(None)))
+        .manage(FsWatcherState(Mutex::default()))
         .manage(StartupState(Mutex::new(startup_action)))
         .manage(PendingCloneWindowOptions(Mutex::new(None)))
         .setup(move |app| {
-            register_msix_application_restart();
+            if standalone_action.is_none() {
+                register_msix_application_restart();
+            }
 
             #[cfg(windows)]
             initialise_bundled_git_path(app);
@@ -1594,7 +1609,13 @@ pub fn run() {
                     .set_try_platform_first(settings.try_platform_first);
             }
 
-            instance_coordinator::init(&app.handle())?;
+            if let Some(action) = standalone_action {
+                instance_coordinator::init_standalone(app.handle(), &action.path)?;
+                let handle = app.handle().clone();
+                std::thread::spawn(move || standalone::launch(handle, action));
+                return Ok(());
+            }
+            instance_coordinator::init(app.handle())?;
 
             if let Some(action) = startup_action_for_setup.as_ref() {
                 if forward_reuse_window_action(action) {
@@ -1617,10 +1638,13 @@ pub fn run() {
                     instance_coordinator::notify_focused();
                 }
                 if let tauri::WindowEvent::Destroyed = event {
-                    instance_coordinator::deregister();
+                    instance_coordinator::main_window_closed();
                 }
             }
             if let tauri::WindowEvent::Destroyed = event {
+                if let Ok(mut watchers) = window.state::<FsWatcherState>().0.lock() {
+                    watchers.remove(window.label());
+                }
                 window
                     .state::<Arc<git::commit_search::CommitSearchManager>>()
                     .cancel_window(window.label());
@@ -1796,7 +1820,6 @@ pub fn run() {
             commands::repo::get_repo_status,
             commands::repo::get_numstat,
             commands::repo::stage_files,
-            commands::repo::stage_shell_paths,
             commands::repo::commit_changes,
             commands::repo::get_commit_message_recovery,
             commands::repo::get_diff,
@@ -1859,13 +1882,25 @@ pub fn run() {
             window_manager::get_system_theme_hint,
             window_manager::refresh_system_theme,
             get_startup_action,
+            commands::repo::shell_index_snapshot,
+            commands::repo::shell_push,
+            commands::repo::shell_commit_changes,
+            standalone::open_shell_changes,
+            standalone::shell_refresh,
             instance_coordinator::register_shell_target,
             open_clone_window,
             open_repo_in_new_window,
             take_pending_clone_window_options,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run tauri application");
+        .build(context)
+        .expect("failed to run tauri application")
+        .run(|_, event| match event {
+            tauri::RunEvent::ExitRequested {
+                api, code: None, ..
+            } if standalone::busy() => api.prevent_exit(),
+            tauri::RunEvent::Exit => instance_coordinator::deregister(),
+            _ => {}
+        });
 }
 
 #[cfg(test)]

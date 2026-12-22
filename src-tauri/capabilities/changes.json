@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "changes",
+  "description": "Allow the Changes window to finish closing after its operation guard accepts a close request.",
+  "windows": ["changes-*"],
+  "permissions": ["core:window:allow-destroy"]
+}

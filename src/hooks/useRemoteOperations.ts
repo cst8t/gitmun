@@ -50,7 +50,7 @@ type UseRemoteOperationsOptions = {
   refreshAfterPush?: () => Promise<unknown>;
   showToast: (message: string, type?: ToastType) => void;
   onForcePushComplete: () => void;
-  onFetchAttemptComplete: (repoPath: string) => void;
+  onFetchAttemptComplete?: (repoPath: string) => void;
   pushChanges: (request: PushRequest) => Promise<PushResult | null>;
   pullWithStrategy: (strategy: PullStrategy, quickPull: boolean, analysis: PullAnalysis, onStage: (stage: string) => void) => Promise<PullResult | null>;
 };
@@ -127,7 +127,7 @@ export function useRemoteOperations({
       appendResultLog("error", t("log.fetchFailed", {message: String(error)}), "unknown");
       return false;
     } finally {
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
       setRemoteOp(null);
     }
   }, [isMutationBlocked, onFetchAttemptComplete, repoPath, remoteOp, refreshAll, showToast, t]);
@@ -152,7 +152,7 @@ export function useRemoteOperations({
     } finally {
       clearTimeout(timeoutId!);
       await fetchPromise.catch(() => undefined);
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
       setRemoteOp(null);
     }
   }, [isMutationBlocked, onFetchAttemptComplete, repoPath, remoteOp, refreshAll, t]);
@@ -169,7 +169,7 @@ export function useRemoteOperations({
       showToast(String(error), "error");
       appendResultLog("error", t("log.fetchRemoteFailed", {remote: remoteName, message: String(error)}), "unknown");
     } finally {
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
       setRemoteOp(null);
     }
   }, [isMutationBlocked, onFetchAttemptComplete, repoPath, remoteOp, refreshAll, showToast, t]);
@@ -204,7 +204,7 @@ export function useRemoteOperations({
       showToast(code ? t(`quickPull.errors.${code}`) : localiseMergeHookRollbackError(error, t), "error");
       appendResultLog("error", t("log.pullFailed", {message}), "unknown");
     } finally {
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
       setPullStage(null);
       setRemoteOp(null);
     }
@@ -248,7 +248,7 @@ export function useRemoteOperations({
     } finally {
       setPullStage(null);
       setRemoteOp(null);
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
     }
   }, [isMutationBlocked, repoPath, runPullWithStrategy, showToast, t, setRemoteOp, onFetchAttemptComplete, refreshAll]);
 
@@ -427,7 +427,7 @@ export function useRemoteOperations({
       appendResultLog("error", message, "unknown", undefined, rawMessage);
     } finally {
       await refreshAll().catch(() => undefined);
-      onFetchAttemptComplete(repoPath);
+      onFetchAttemptComplete?.(repoPath);
       setRemoteOp(null);
       finishBranchOperation();
     }
