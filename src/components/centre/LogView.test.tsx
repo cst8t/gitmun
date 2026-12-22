@@ -941,6 +941,68 @@ describe("LogView commit selection", () => {
     expect(loadMore).not.toHaveBeenCalled();
   });
 
+  it("deduplicates recreated history during and after verification until explicit refresh", async () => {
+    const item = commit(1, {signatureStatus: "signed"});
+    const first = deferred<Awaited<ReturnType<typeof verifyCommits>>>();
+    mockVerifyCommits.mockReturnValueOnce(first.promise).mockResolvedValue([]);
+    const props = {repoPath: "/repo", commits: [item]};
+    const {rerenderLog} = renderLog(props);
+    rerenderLog({...props, commits: [{...item}]});
+    await act(async () => first.resolve([{hash: item.hash, status: "verified", signer: "Test", fingerprint: null}]));
+    rerenderLog({...props, commits: [{...item}]});
+    expect(mockVerifyCommits).toHaveBeenCalledOnce();
+    expect(screen.getByText("Verified")).toBeInTheDocument();
+    await act(async () => rerenderLog({...props, verificationRevision: 1}));
+    rerenderLog({...props, verificationRevision: 1, commits: [{...item}]});
+    expect(mockVerifyCommits).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("Verified")).not.toBeInTheDocument();
+  });
+
+  it("prioritises newly visible and selected commits ahead of the background queue", async () => {
+    const commits = Array.from({length: 80}, (_, i) => commit(i + 1, {signatureStatus: "signed"}));
+    const first = deferred<Awaited<ReturnType<typeof verifyCommits>>>();
+    mockVerifyCommits.mockReturnValueOnce(first.promise).mockResolvedValue([]);
+    const props = {repoPath: "/repo", commits};
+    const {rerenderLog} = renderLog(props);
+    rerenderLog({...props, selectedCommitHash: commits[72].hash});
+    act(() => virtuosoRange.current?.({startIndex: 50, endIndex: 59}));
+    await act(async () => first.resolve([]));
+    expect(mockVerifyCommits.mock.calls[1][1]).toEqual([commits[72].hash, ...commits.slice(50, 60).map(c => c.hash)]);
+    act(() => virtuosoRange.current?.({startIndex: 0, endIndex: 19}));
+    expect(mockVerifyCommits.mock.calls.flatMap(call => call[1])).toHaveLength(80);
+  });
+
+  it("rechecks off-screen signatures only when visible after a trust change", async () => {
+    const commits = Array.from({length: 40}, (_, i) => commit(i + 1, {signatureStatus: "signed"}));
+    const props = {repoPath: "/repo", commits};
+    const {rerenderLog} = renderLog(props);
+    await waitFor(() => expect(mockVerifyCommits).toHaveBeenCalledTimes(2));
+    await act(async () => rerenderLog({...props, verificationRevision: 1}));
+    await act(async () => rerenderLog({...props, commits: [...commits], verificationRevision: 1}));
+    expect(mockVerifyCommits).toHaveBeenCalledTimes(3);
+    await act(async () => {virtuosoRange.current?.({startIndex: 20, endIndex: 39});});
+    expect(mockVerifyCommits).toHaveBeenCalledTimes(4);
+    expect(mockVerifyCommits.mock.calls[3][1]).toEqual(commits.slice(20).map(item => item.hash));
+  });
+
+  it("drops background checks when a history view closes", async () => {
+    const commits = Array.from({length: 40}, (_, i) => commit(i + 1, {signatureStatus: "signed"}));
+    const first = deferred<Awaited<ReturnType<typeof verifyCommits>>>();
+    mockVerifyCommits.mockReturnValueOnce(first.promise);
+    const {unmount} = renderLog({repoPath: "/repo", commits});
+    expect(mockVerifyCommits).toHaveBeenCalledOnce();
+    unmount();
+    await act(async () => first.resolve([]));
+    expect(mockVerifyCommits).toHaveBeenCalledOnce();
+  });
+
+  it("does not launch verification for unsigned history on refresh", () => {
+    const props = {repoPath: "/repo", commits: [commit(1, {signatureStatus: "none"})]};
+    const {rerenderLog} = renderLog(props);
+    rerenderLog({...props, verificationRevision: 1});
+    expect(mockVerifyCommits).not.toHaveBeenCalled();
+  });
+
   it("upgrades signed commits after verification", async () => {
     const signedCommit = commit(1, { signatureStatus: "signed" });
     mockVerifyCommits.mockResolvedValue([
@@ -1120,8 +1182,8 @@ describe("LogView commit selection", () => {
 
     await waitFor(() => expect(mockVerifyCommits).toHaveBeenCalledTimes(2));
     expect(mockVerifyCommits).toHaveBeenLastCalledWith("/repo", [signedCommit.hash]);
-    expect(screen.getByText("Verified")).toBeInTheDocument();
-    expect(screen.queryByText("Signed")).not.toBeInTheDocument();
+    expect(screen.queryByText("Verified")).not.toBeInTheDocument();
+    expect(screen.getByText("Signed")).toBeInTheDocument();
 
     await act(async () => {
       secondVerification.resolve([
@@ -1283,7 +1345,7 @@ describe("LogView commit selection", () => {
     expect(await screen.findByText("Verified")).toBeInTheDocument();
   });
 
-  it("keeps verified visible when a revalidation request rejects", async () => {
+  it("withdraws verified status when trust revalidation fails", async () => {
     const signedCommit = commit(1, { signatureStatus: "signed" });
     mockVerifyCommits
       .mockResolvedValueOnce([
@@ -1306,8 +1368,8 @@ describe("LogView commit selection", () => {
     });
 
     await waitFor(() => expect(mockVerifyCommits).toHaveBeenCalledTimes(2));
-    expect(screen.getByText("Verified")).toBeInTheDocument();
-    expect(screen.queryByText("Signed")).not.toBeInTheDocument();
+    expect(screen.queryByText("Verified")).not.toBeInTheDocument();
+    expect(screen.getByText("Signed")).toBeInTheDocument();
   });
 
   it("replaces a verified signature with a newer warning result", async () => {
@@ -1665,7 +1727,7 @@ describe("LogView commit selection", () => {
     expect(screen.queryByText("Bad signature")).not.toBeInTheDocument();
   });
 
-  it("keeps an earlier concrete verification result when a queued recheck returns nothing", async () => {
+  it("ignores a superseded success when the current check returns nothing", async () => {
     const signedCommit = commit(1, { signatureStatus: "signed" });
     const firstVerification = deferred<Awaited<ReturnType<typeof verifyCommits>>>();
     mockVerifyCommits
@@ -1694,8 +1756,8 @@ describe("LogView commit selection", () => {
     });
 
     await waitFor(() => expect(mockVerifyCommits).toHaveBeenCalledTimes(2));
-    expect(await screen.findByText("Verified")).toBeInTheDocument();
-    expect(screen.queryByText("Signed")).not.toBeInTheDocument();
+    expect(screen.queryByText("Verified")).not.toBeInTheDocument();
+    expect(screen.getByText("Signed")).toBeInTheDocument();
   });
 
   it("toggles multiple commits with Ctrl-click", () => {

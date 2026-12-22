@@ -21,7 +21,11 @@ export function useGitStatus(repoPath: string | null, trackIndex = false) {
     setError(null);
   }, [repoPath]);
 
-  const refresh = useCallback(async (options?: { silent?: boolean; throwOnError?: boolean }) => {
+  const refresh = useCallback(async (options?: {
+    silent?: boolean;
+    throwOnError?: boolean;
+    shouldPublish?: () => boolean;
+  }) => {
     const silent = options?.silent === true;
     if (!repoPath) {
       setStatus(null);
@@ -30,28 +34,30 @@ export function useGitStatus(repoPath: string | null, trackIndex = false) {
     if (silent && isRunningRef.current) return;
     const myId = ++fetchId.current;
     if (trackIndex && !silent) setIndexSnapshot(null);
+    const isCurrent = () => currentRepoRef.current === repoPath && fetchId.current === myId;
     if (!silent) setLoading(true);
-    setError(null);
+    if (!options?.shouldPublish) setError(null);
     isRunningRef.current = true;
     try {
       const before = trackIndex ? await invoke<string>("shell_index_snapshot", {repoPath}) : null;
       const s = await getRepoStatus(repoPath);
       const after = trackIndex ? await invoke<string>("shell_index_snapshot", {repoPath}) : null;
       if (trackIndex && before !== after) throw new Error("shell.indexChanged");
-      if (currentRepoRef.current === repoPath && fetchId.current === myId) {
+      if (isCurrent() && (options?.shouldPublish?.() ?? true)) {
+        setError(null);
         setStatus(s);
         setIndexSnapshot(after);
       }
     } catch (e) {
-      if (currentRepoRef.current === repoPath && fetchId.current === myId) {
+      if (isCurrent() && !options?.shouldPublish) {
         setIndexSnapshot(null);
         setError(String(e));
       }
       if (options?.throwOnError) throw e;
     } finally {
-      isRunningRef.current = false;
-      if (currentRepoRef.current === repoPath && fetchId.current === myId && !silent) {
-        setLoading(false);
+      if (isCurrent()) {
+        isRunningRef.current = false;
+        if (!silent) setLoading(false);
       }
     }
   }, [repoPath, trackIndex]);

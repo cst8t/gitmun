@@ -54,6 +54,28 @@ describe("useGitStatus", () => {
     expect(result.current.status).not.toBeNull();
   });
 
+  test("an obsolete conflict snapshot cannot overwrite a newer write or final read", async () => {
+    mockGetRepoStatus.mockResolvedValue(makeStatus());
+    const {result} = renderHook(() => useGitStatus("/repo"));
+    await waitFor(() => expect(result.current.status?.currentBranch).toBe("main"));
+    mockGetRepoStatus.mockResolvedValueOnce(makeStatus({currentBranch: "obsolete"}));
+    await act(async () => {
+      await result.current.refresh({silent: true, shouldPublish: () => false});
+    });
+    expect(result.current.status?.currentBranch).toBe("main");
+
+    let finish!: (value: ReturnType<typeof makeStatus>) => void;
+    mockGetRepoStatus.mockReturnValueOnce(new Promise(resolve => {finish = resolve;}));
+    const intermediate = result.current.refresh({silent: true, shouldPublish: () => true});
+    mockGetRepoStatus.mockResolvedValueOnce(makeStatus({currentBranch: "final"}));
+    await act(async () => {await result.current.refresh({throwOnError: true});});
+    await act(async () => {
+      finish(makeStatus({currentBranch: "late"}));
+      await intermediate;
+    });
+    expect(result.current.status?.currentBranch).toBe("final");
+  });
+
   test("fetches status on mount", async () => {
     mockGetRepoStatus.mockResolvedValue(makeStatus({ currentBranch: "main" }));
     const { result } = renderHook(() => useGitStatus("/repo"));

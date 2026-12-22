@@ -3246,15 +3246,36 @@ pub fn unstage_hunk(
 }
 
 #[tauri::command]
-pub fn discard_file(
+pub async fn discard_file(
     request: FileRequest,
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
-    state
-        .git_service
-        .discard_file(request)
-        .map_err(|error| error.to_string())
+    discard_files(
+        StageFilesRequest {
+            repo_path: request.repo_path,
+            files: vec![request.file_path],
+        },
+        app,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn discard_files(
+    request: StageFilesRequest,
+    app: tauri::AppHandle,
+) -> Result<OperationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>().git_service.discard_files(request)
+    })
+    .await
+    .map_err(|_| "GITMUN_DISCARD_FAILED".to_string())?
+    .map_err(|error| match error {
+        crate::git::error::GitError::InvalidInput(_) => "GITMUN_DISCARD_UNSAFE".to_string(),
+        _ => "GITMUN_DISCARD_FAILED".to_string(),
+    })
 }
 
 #[tauri::command]

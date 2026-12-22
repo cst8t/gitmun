@@ -688,46 +688,6 @@ impl GixGitHandler {
         })
     }
 
-    fn parse_numstat(output: &str) -> HashMap<String, (u32, u32)> {
-        let mut stats = HashMap::new();
-        for line in output.lines().filter(|line| !line.trim().is_empty()) {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 3 {
-                continue;
-            }
-            let additions = parts[0].parse::<u32>().unwrap_or(0);
-            let deletions = parts[1].parse::<u32>().unwrap_or(0);
-            let path = parts[2].trim();
-            stats.insert(path.to_string(), (additions, deletions));
-        }
-        stats
-    }
-
-    fn collect_numstat(repo_path: &Path, staged: bool) -> HashMap<String, (u32, u32)> {
-        let mut command = crate::configured_git_command();
-        command.env("GIT_OPTIONAL_LOCKS", "0");
-        if staged {
-            command
-                .arg("-c")
-                .arg("core.quotepath=false")
-                .args(["diff", "--cached"]);
-        } else {
-            command
-                .arg("-c")
-                .arg("core.quotepath=false")
-                .arg("diff-files");
-        }
-        command.arg("--numstat").current_dir(repo_path);
-
-        let output = match command.output() {
-            Ok(output) if output.status.success() => output,
-            _ => return HashMap::new(),
-        };
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Self::parse_numstat(&stdout)
-    }
-
     fn detect_rebase_onto(git_dir: &Path) -> Option<String> {
         for dir_name in ["rebase-merge", "rebase-apply"] {
             let onto_path = git_dir.join(dir_name).join("onto");
@@ -754,22 +714,10 @@ impl GixGitHandler {
     fn collect_repo_status_with_gix(repo: &gix::Repository) -> GitResult<RepoStatus> {
         let mut changed_by_path: HashMap<String, &'static str> = HashMap::new();
         let mut staged_by_path: HashMap<String, &'static str> = HashMap::new();
-        let mut unversioned_paths: HashSet<String> = HashSet::new();
+        let mut unversioned_paths = Vec::new();
         let mut dirty_submodule_paths: HashSet<String> = HashSet::new();
         let mut gix_conflicted_files = Vec::new();
         let repo_path = repo.workdir().unwrap_or(repo.path());
-        let tracked_paths = Self::tracked_paths_with_ancestors(
-            repo.index()
-                .map(|index| {
-                    index
-                        .entries()
-                        .iter()
-                        .map(|entry| Self::bstr_to_string(entry.path(&index)))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-        );
-
         // The high-level status API selects Windows directory caching from
         // core.fscache. Leave that choice to gix and the user's configuration.
         let mut status_iter = repo
@@ -819,12 +767,7 @@ impl GixGitHandler {
                         &worktree_item
                     {
                         if matches!(entry.status, gix::dir::entry::Status::Untracked) {
-                            let path = Self::bstr_to_string(entry.rela_path.as_ref());
-                            unversioned_paths.insert(Self::collapse_unversioned_path(
-                                repo_path,
-                                &path,
-                                &tracked_paths,
-                            ));
+                            unversioned_paths.push(Self::bstr_to_string(entry.rela_path.as_ref()));
                             continue;
                         }
                     }
@@ -866,29 +809,21 @@ impl GixGitHandler {
             .collect();
         staged_files.sort_by(|left, right| left.path.cmp(&right.path));
 
-        let unstaged_stats = (!changed_files.is_empty())
-            .then(|| Self::collect_numstat(repo_path, false))
-            .unwrap_or_default();
-        let staged_stats = (!staged_files.is_empty())
-            .then(|| Self::collect_numstat(repo_path, true))
-            .unwrap_or_default();
-
-        for file in &mut changed_files {
-            if let Some((additions, deletions)) = unstaged_stats.get(&file.path) {
-                file.additions = Some(*additions);
-                file.deletions = Some(*deletions);
-            }
-        }
-
-        for file in &mut staged_files {
-            if let Some((additions, deletions)) = staged_stats.get(&file.path) {
-                file.additions = Some(*additions);
-                file.deletions = Some(*deletions);
-            }
-        }
-
-        let mut unversioned_files: Vec<String> = unversioned_paths.into_iter().collect();
+        let outcome = status_iter.into_outcome();
+        let tracked_paths = if unversioned_paths.iter().any(|path| path.contains('/')) {
+            let index = outcome.as_ref().map(|status| &status.worktree_index);
+            Self::tracked_paths_with_ancestors(index.into_iter().flat_map(|index| {
+                index.entries().iter().map(|entry| Self::bstr_to_string(entry.path(index)))
+            }))
+        } else {
+            HashSet::new()
+        };
+        let mut unversioned_files: Vec<_> = unversioned_paths
+            .iter()
+            .map(|path| Self::collapse_unversioned_path(repo_path, path, &tracked_paths))
+            .collect();
         unversioned_files.sort();
+        unversioned_files.dedup();
         gix_conflicted_files.sort_by(|left, right| left.path.cmp(&right.path));
 
         // Detect merge state via filesystem (same approach as CLI handler)
@@ -935,6 +870,7 @@ impl GixGitHandler {
             submodules: CliGitHandler::collect_submodules_for_status(
                 repo_path,
                 Some(&dirty_submodule_paths),
+                outcome.as_ref(),
             ),
             current_branch: Self::current_branch(repo),
             detached_head: matches!(repo.head_name(), Ok(None)),
@@ -954,6 +890,7 @@ impl GixGitHandler {
         };
         CliGitHandler::refresh_unversioned_items(&mut status, repo_path);
         CliGitHandler::remove_submodule_file_entries(&mut status);
+        CliGitHandler::populate_line_counts(repo_path, &mut status);
         Ok(status)
     }
 }
@@ -1278,10 +1215,10 @@ impl GitOperationHandler for GixGitHandler {
             .map(Self::with_cli_fallback_backend)
     }
 
-    fn discard_file(&self, request: &FileRequest) -> GitResult<OperationResult> {
+    fn discard_files(&self, request: &StageFilesRequest) -> GitResult<OperationResult> {
         self.validate_repo_with_gix(&request.repo_path)?;
         self.cli_fallback
-            .discard_file(request)
+            .discard_files(request)
             .map(Self::with_cli_fallback_backend)
     }
 
@@ -1549,6 +1486,10 @@ impl GitOperationHandler for GixGitHandler {
 
     fn conflict_accept_ours(&self, request: &FileRequest) -> GitResult<OperationResult> {
         self.cli_fallback.conflict_accept_ours(request)
+    }
+
+    fn conflict_mark_resolved(&self, request: &FileRequest) -> GitResult<OperationResult> {
+        self.cli_fallback.conflict_mark_resolved(request)
     }
 
     fn open_merge_tool(&self, request: &FileRequest) -> GitResult<OperationResult> {

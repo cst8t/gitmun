@@ -167,6 +167,13 @@ export function App() {
     }, [storeRecentRepositories, synchroniseRecentRepositories]);
 
     useEffect(() => {
+        const appearance = window.matchMedia?.("(prefers-color-scheme: dark)");
+        const refresh = () => void invoke("refresh_system_theme");
+        appearance?.addEventListener("change", refresh);
+        return () => appearance?.removeEventListener("change", refresh);
+    }, []);
+
+    useEffect(() => {
         const onStorage = (event: StorageEvent) => {
             if (event.storageArea !== localStorage || (event.key !== RECENT_REPOSITORIES_STORAGE_KEY && event.key !== null)) return;
             const current = loadRecentRepositories(localStorage);

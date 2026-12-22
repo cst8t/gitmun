@@ -259,18 +259,21 @@ describe("CentrePanel operation feedback", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
-  it("shows inline feedback after 500ms", () => {
+  it.each([
+    ["stage", "Staging changes", "Gitmun is staging 42 files."],
+    ["revert", "Reverting changes", "Gitmun is reverting 42 files."],
+  ] as const)("shows inline feedback for %s after 500ms", (kind, title, message) => {
     renderCentrePanel({
       activeTab: "changes",
-      operationLock: { id: 1, kind: "stage", count: 42, startedAt: 0 },
+      operationLock: { id: 1, kind, count: 42, startedAt: 0 },
     });
 
     act(() => {
       vi.advanceTimersByTime(500);
     });
 
-    expect(screen.getByTestId("inline-operation")).toHaveTextContent("Staging changes");
-    expect(screen.getByTestId("inline-operation")).toHaveTextContent("Gitmun is staging 42 files.");
+    expect(screen.getByTestId("inline-operation")).toHaveTextContent(title);
+    expect(screen.getByTestId("inline-operation")).toHaveTextContent(message);
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 

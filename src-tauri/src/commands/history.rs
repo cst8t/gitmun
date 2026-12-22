@@ -980,27 +980,54 @@ pub fn reset(
 }
 
 #[tauri::command]
-pub fn conflict_accept_theirs(
+pub async fn conflict_accept_theirs(
     request: FileRequest,
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
-    state
-        .git_service
-        .conflict_accept_theirs(request)
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>()
+            .git_service
+            .conflict_accept_theirs(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-pub fn conflict_accept_ours(
+pub async fn conflict_accept_ours(
     request: FileRequest,
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
-    state
-        .git_service
-        .conflict_accept_ours(request)
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>()
+            .git_service
+            .conflict_accept_ours(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn conflict_mark_resolved(
+    request: FileRequest,
+    app: tauri::AppHandle,
+) -> Result<OperationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>()
+            .git_service
+            .conflict_mark_resolved(request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

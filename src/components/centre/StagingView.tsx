@@ -20,6 +20,7 @@ import type {
 } from "../../types";
 import { getNumstat, openSettingsWindow } from "../../api/commands";
 import { buildFileTree, descendantFilePaths, type FileTreeDirectoryNode, type VisibleFileTreeRow, visibleFileTreeRows } from "../../utils/fileTree";
+import { isNewFileStatus } from "../../utils/fileStatus";
 import { ChevDownIcon, ChevRightIcon, FolderIcon } from "../icons";
 
 type StagingViewProps = {
@@ -75,8 +76,12 @@ type StagingViewProps = {
   onCommit: (message: string, amend: boolean, action: CommitPrimaryAction) => boolean | Promise<boolean>;
   onConflictAcceptTheirs: (path: string) => void;
   onConflictAcceptOurs: (path: string) => void;
+  onConflictMarkResolved?: (path: string) => void;
+  conflictQueue?: readonly string[];
+  resolvedConflicts?: ReadonlySet<string>;
   onConflictResolveWithAi: (path: string) => void;
-  getAiConflictEligibility?: (path: string) => Promise<{eligible: boolean; reason: string | null}>;
+  getAiConflictEligibility?: (paths: string[], signal: AbortSignal) =>
+    Promise<Array<{filePath: string; eligible: boolean; reason: string | null}>>;
   onConflictResolveAllWithAi: (paths: string[]) => void;
   onCancelAiConflict: () => void;
   onOpenMergeTool: (path: string) => void;
@@ -635,7 +640,7 @@ export function StagingView({
   onSubmoduleFetch, onSubmodulePull, onSubmoduleOpen, onStageFile, onStageFiles, onUnstageFile, onUnstageFiles,
   onDiscardFile, onDiscardFiles, onDiscardAll, onExternalDiff, onStageAll, onUnstageAll,
   selectedCommitAction, commitMessageRecommendedLength, allowCommitAndPush, onSelectCommitAction, onCommit,
-  onConflictAcceptTheirs, onConflictAcceptOurs, onConflictResolveWithAi, getAiConflictEligibility,
+  onConflictAcceptTheirs, onConflictAcceptOurs, onConflictMarkResolved, conflictQueue = [], resolvedConflicts, onConflictResolveWithAi, getAiConflictEligibility,
   onConflictResolveAllWithAi, onCancelAiConflict, onOpenMergeTool,
   stagingOperation, inlineOperation, commitProgress, hookRejection, onHookRejectionClose, onHookRejectionBypass, isCommitting, lastCommitMessage, rowStriping, aiEnabled, aiConfigured, aiResolvingPath,
   aiConflictOperationId, aiConflictBatchProgress, aiConflictBatchFailure,
@@ -661,19 +666,18 @@ export function StagingView({
       setAiEligibility({});
       return;
     }
-    let cancelled = false;
-    Promise.all(conflictedFiles.map(async file => {
-      try {
-        return [file.path, await getAiConflictEligibility(file.path)] as const;
-      } catch {
-        return [file.path, {eligible: false, reason: "unknown"}] as const;
+    const controller = new AbortController();
+    setAiEligibility({});
+    getAiConflictEligibility(conflictedFiles.map(file => file.path), controller.signal).then(entries => {
+      if (!controller.signal.aborted) {
+        setAiEligibility(Object.fromEntries(entries.map(entry => [entry.filePath, entry])));
       }
-    })).then(entries => {
-      if (!cancelled) setAiEligibility(Object.fromEntries(entries));
+    }).catch(() => {
+      if (!controller.signal.aborted) setAiEligibility(Object.fromEntries(conflictedFiles.map(file => [
+        file.path, {eligible: false, reason: "unknown"},
+      ])));
     });
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [aiConfigured, conflictedFiles, getAiConflictEligibility, repoPath]);
 
   const eligibleConflictPaths = useMemo(
@@ -900,6 +904,9 @@ export function StagingView({
 
     const f = row.node.file;
     const isSubmoduleGitlink = f.kind === "submodule";
+    const hasNoPreviousVersion = isStaged
+      ? isNewFileStatus(f.status)
+      : f.status.toLowerCase() === "new";
     return (
       <div key={`${section}:${f.path}`} className="staging__row-anim">
         <FileRow
@@ -914,7 +921,7 @@ export function StagingView({
           depth={row.depth}
           onToggleChecked={() => isStaged ? toggleStaged(f.path) : toggleUnstaged(f.path)}
           onSelect={() => onFileSelect(f.path, isStaged)}
-          onDoubleClick={isSubmoduleGitlink ? undefined : () => {
+          onDoubleClick={isSubmoduleGitlink || hasNoPreviousVersion ? undefined : () => {
             if (!aiResolvingPath) onExternalDiff(f.path, isStaged);
           }}
           onStage={isStaged ? undefined : () => onStageFile(f.path)}
@@ -1024,7 +1031,7 @@ export function StagingView({
                   type="button"
                   title={t("staging.generateAllAiTitle")}
                   onClick={() => onConflictResolveAllWithAi(conflictedFiles.map(file => file.path))}
-                  disabled={aiEligibilityPending || eligibleConflictPaths.length === 0 || aiResolvingPath !== null}
+                  disabled={aiEligibilityPending || eligibleConflictPaths.length === 0 || aiResolvingPath !== null || submoduleBusy}
                 >
                   {t("staging.generateAllAi")}
                 </button>
@@ -1098,26 +1105,29 @@ export function StagingView({
   const renderConflictRow = (file: ConflictFileItem, index: number) => {
     const rowStripe = striped(index);
     const resolvingWithAi = aiResolvingPath === file.path;
+    const queueIndex = conflictQueue.indexOf(file.path);
+    const resolved = resolvedConflicts?.has(file.path);
+    const conflictBusy = resolved || aiResolvingPath !== null || (submoduleBusy && conflictQueue.length === 0);
     return (
       <div className="staging__list-row">
         <div className="staging__row-anim">
           <div
             className={`staging__conflict-row${rowStripe ? ` staging__conflict-row--striped-${rowStripe.toLowerCase()}` : ""} ${selectedFile === file.path ? "staging__conflict-row--selected" : ""}${resolvingWithAi ? " staging__conflict-row--ai-resolving" : ""}`}
-            aria-busy={resolvingWithAi || undefined}
+            aria-busy={resolvingWithAi || queueIndex >= 0 || undefined}
             onClick={() => onFileSelect(file.path, false)}
             onDoubleClick={() => {
-              if (!aiResolvingPath) onOpenMergeTool(file.path);
+              if (!aiResolvingPath && !submoduleBusy) onOpenMergeTool(file.path);
             }}
           >
             <span className="staging__conflict-badge">C</span>
             <span className="staging__conflict-path">{file.path}</span>
-            <span className="staging__conflict-type">{file.conflictType.replace(/_/g, " ")}</span>
+            <span className="staging__conflict-type">{resolved ? t("staging.conflictResolved") : queueIndex === 0 ? t("staging.conflictResolving") : queueIndex > 0 ? t("staging.conflictQueued") : file.conflictType.replace(/_/g, " ")}</span>
             <div className="staging__conflict-actions" onClick={e => e.stopPropagation()}>
               <button
                 className="staging__conflict-btn staging__conflict-btn--open"
                 title={t("staging.openInMergeTool")}
                 onClick={() => onOpenMergeTool(file.path)}
-                disabled={aiResolvingPath !== null}
+                disabled={aiResolvingPath !== null || submoduleBusy}
               >
                 {t("actions.open", {ns: "common"})}
               </button>
@@ -1125,7 +1135,7 @@ export function StagingView({
                 className="staging__conflict-btn staging__conflict-btn--ours"
                 title={t("staging.acceptOurs")}
                 onClick={() => onConflictAcceptOurs(file.path)}
-                disabled={aiResolvingPath !== null}
+                disabled={conflictBusy || queueIndex >= 0}
               >
                 {t("staging.ours")}
               </button>
@@ -1133,7 +1143,7 @@ export function StagingView({
                 className="staging__conflict-btn staging__conflict-btn--theirs"
                 title={t("staging.acceptTheirs")}
                 onClick={() => onConflictAcceptTheirs(file.path)}
-                disabled={aiResolvingPath !== null}
+                disabled={conflictBusy || queueIndex >= 0}
               >
                 {t("staging.theirs")}
               </button>
@@ -1147,7 +1157,7 @@ export function StagingView({
                         ? t(`aiErrors.${aiEligibility[file.path].reason}`)
                         : t("staging.resolveWithAiTitle")}
                     onClick={() => onConflictResolveWithAi(file.path)}
-                    disabled={aiResolvingPath !== null || aiEligibility[file.path]?.eligible !== true}
+                    disabled={aiResolvingPath !== null || submoduleBusy || aiEligibility[file.path]?.eligible !== true}
                   >
                     {resolvingWithAi
                       ? t("staging.aiResolving")
@@ -1158,6 +1168,7 @@ export function StagingView({
                     className="staging__conflict-btn staging__conflict-btn--ai"
                     title={t("staging.configureAiTitle")}
                     onClick={() => void openSettingsWindow()}
+                    disabled={submoduleBusy}
                   >
                     {t("staging.configureAi")}
                   </button>
@@ -1166,8 +1177,8 @@ export function StagingView({
               <button
                 className="staging__conflict-btn staging__conflict-btn--resolve"
                 title={t("staging.markResolved")}
-                onClick={() => onStageFile(file.path)}
-                disabled={aiResolvingPath !== null}
+                onClick={() => (onConflictMarkResolved ?? onStageFile)(file.path)}
+                disabled={conflictBusy || queueIndex >= 0}
               >
                 {t("staging.resolve")}
               </button>

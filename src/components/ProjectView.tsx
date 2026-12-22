@@ -33,6 +33,7 @@ import { RenameBranchDialog } from "./sidebar/RenameBranchDialog";
 import { StashPushDialog } from "./sidebar/StashPushDialog";
 import { UpstreamDialog } from "./sidebar/UpstreamDialog";
 import { ChevLeftIcon, ChevRightIcon, CloseIcon, FolderIcon, GitIcon } from "./icons";
+import { useConflictQueue } from "../hooks/useConflictQueue";
 import { useGitStatus } from "../hooks/useGitStatus";
 import { useGitBranches } from "../hooks/useGitBranches";
 import { useGitLog } from "../hooks/useGitLog";
@@ -83,8 +84,9 @@ import type { ResultLogEntry, ResultLogLevel } from "../utils/resultLog";
 import { appendResultLog } from "../utils/resultLog";
 import type { PlatformType } from "../hooks/usePlatform";
 import type { ToastType } from "../hooks/useToast";
-import { getRemoteActionState } from "../utils/remoteActionState";
+import { getRemoteActionState, splitUpstreamRef } from "../utils/remoteActionState";
 import { displayNameForRepoPath } from "../utils/repoDisplayName";
+import { isNewFileStatus } from "../utils/fileStatus";
 import {AiConflictProposalDialog, AiWritingDialog, useAiConflictResolution} from "../features/ai";
 
 // Tracks whether the no-diff-tool warning has already been shown this session
@@ -108,7 +110,7 @@ function readShowCommitGraphPreference(): boolean {
 }
 
 function isStagingOperationKind(kind: LongRunningOperationKind): kind is StagingOperationKind {
-  return kind === "discard" || kind === "stage" || kind === "stageAll" || kind === "unstage" || kind === "unstageAll";
+  return kind === "stage" || kind === "stageAll" || kind === "unstage" || kind === "unstageAll" || kind === "revert";
 }
 
 function deriveLocalBranchName(remoteBranchName: string): string | null {
@@ -139,6 +141,7 @@ function getFileName(path: string): string {
 }
 
 const BUNDLED_GIT_EXTERNAL_TOOL_ERROR = "GITMUN_BUNDLED_GIT_EXTERNAL_TOOL_UNSUPPORTED::";
+const DIFF_NO_PREVIOUS_VERSION = "GITMUN_ERROR_DIFF_NO_PREVIOUS_VERSION";
 const UNMERGED_BRANCH_DELETE_ERROR = "GITMUN_ERROR_UNMERGED_BRANCH_DELETE";
 const PATCH_EXPORT_NO_CHANGES = "GITMUN_ERROR_PATCH_EXPORT_NO_CHANGES";
 const PATCH_EXPORT_NO_COMMITS_SELECTED = "GITMUN_ERROR_PATCH_EXPORT_NO_COMMITS_SELECTED";
@@ -159,6 +162,7 @@ const PATCH_IMPORT_MESSAGE_CODES = [
 
 function localiseExternalToolError(error: unknown, t: TFunction<"projectView">): string {
   const message = String(error);
+  if (message.includes(DIFF_NO_PREVIOUS_VERSION)) return t("toast.diffNoPreviousVersion");
   const markerIndex = message.indexOf(BUNDLED_GIT_EXTERNAL_TOOL_ERROR);
   if (markerIndex === -1) {
     return message;
@@ -492,6 +496,7 @@ export function ProjectView(props: ProjectViewProps) {
   const hookDecisionRef = useRef<((skipHooks: boolean) => void) | null>(null);
 
   useEffect(() => () => {
+    operationLockRef.current = null;
     hookDecisionRef.current?.(false);
     hookDecisionRef.current = null;
   }, []);
@@ -511,6 +516,7 @@ export function ProjectView(props: ProjectViewProps) {
   const [showAiWriting, setShowAiWriting] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchSettingsKey, setSearchSettingsKey] = useState("AuthorDate:");
+  const [verificationRevision, setVerificationRevision] = useState(0);
   const [windowFocused, setWindowFocused] = useState(() => (
     typeof document === "undefined" ? true : document.hasFocus()
   ));
@@ -791,6 +797,35 @@ export function ProjectView(props: ProjectViewProps) {
     await Promise.all([refreshStatus(), refreshBranches(), refreshTags(), refreshRemotes(), refreshLog(), refreshStashes()]);
   }, [refreshStatus, refreshBranches, refreshTags, refreshRemotes, refreshLog, refreshStashes, commitSearch.refresh, standaloneChanges]);
 
+  // A watcher event may arrive while the reads covering its generation are still running.
+  const coveredIndex = useRef<Promise<number | null>>(Promise.resolve(null));
+  const coveredChanges = useRef<Promise<number | null>>(Promise.resolve(null));
+  const refreshAfterCommit = useCallback(async (pushPending = false) => {
+    if (!repoPath) return;
+    const refresh = async () => {
+      const generation = await api.repoChangeGeneration(repoPath).catch(() => null);
+      commitSearch.refresh();
+      if (generation === null) {
+        void Promise.all([refreshTags(), refreshRemotes(), refreshStashes()]);
+      }
+      const [, updatedBranches] = await Promise.all([
+        refreshStatus({throwOnError: true}),
+        refreshBranches({throwOnError: true}),
+        refreshLog({force: true, throwOnError: true}),
+      ]);
+      return {generation, branch: updatedBranches?.find(branch => branch.isCurrent && !branch.isRemote)};
+    };
+    const pending = refresh();
+    coveredChanges.current = pending.then(result => result.generation, () => null);
+    try {
+      return await pending;
+    } catch {
+      const warning = pushPending ? t("toast.commitPushRefreshFailed") : t("toast.commitRefreshFailed");
+      showToast(warning, "error");
+      appendResultLog("error", warning, "unknown");
+    }
+  }, [repoPath, commitSearch.refresh, refreshStatus, refreshBranches, refreshLog, refreshTags, refreshRemotes, refreshStashes, showToast, t]);
+
   const createHookProgressChannel = useCallback((operation: GitHookOperation) => {
     const progress = new Channel<GitHookProgressEvent>();
     setHookProgress({operation, startedAt: Date.now(), phase: "running", hookName: null, output: "", outputTruncated: false, expanded: false});
@@ -810,6 +845,7 @@ export function ProjectView(props: ProjectViewProps) {
   const runBlockingHookOperation = useCallback(async <T extends Pick<OperationResult, "backendUsed">,>(
     hookOperation: Exclude<GitHookOperation, "checkout">,
     operation: (progress: Channel<GitHookProgressEvent>, skipHooks: boolean) => Promise<GitHookAttemptResult<T>>,
+    refreshOnCompletion = true,
   ): Promise<T | null> => {
     let skipHooks = false;
     for (;;) {
@@ -821,7 +857,7 @@ export function ProjectView(props: ProjectViewProps) {
         throw error;
       }
       if (attempt.status === "completed") {
-        await refreshAll().catch(() => undefined);
+        if (refreshOnCompletion) await refreshAll().catch(() => undefined);
         if (attempt.hookWarning) {
           setHookProgress(current => ({
             operation: hookOperation,
@@ -920,7 +956,14 @@ export function ProjectView(props: ProjectViewProps) {
     cancelPushRejection: handlePushRejectionCancel,
   } = useRemoteOperations({
     repoPath,
-    isMutationBlocked: () => Boolean(quickPullRecoveryBusy || quickPullRecovery || operationLockRef.current || hunkActionBusy || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning),
+    isMutationBlocked: commitAndPushId => {
+      const lock = operationLockRef.current;
+      const blockedByLock = commitAndPushId === undefined
+        ? lock !== null
+        : lock?.kind !== "commitAndPush" || lock.id !== commitAndPushId;
+      return Boolean(blockedByLock || quickPullRecoveryBusy || quickPullRecovery || hunkActionBusy
+        || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning);
+    },
     isBranchMutationBlocked: () => Boolean(operationLockRef.current || hunkActionBusy || hookProgress?.phase === "running" || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning),
     currentBranchInfo,
     remoteActionKind: remoteActionState.kind,
@@ -931,7 +974,8 @@ export function ProjectView(props: ProjectViewProps) {
     showToast,
     onForcePushComplete: handleForcePushComplete,
     onFetchAttemptComplete,
-    pushChanges: request => runBlockingHookOperation("push", (progress, skipHooks) => api.pushChanges(request, progress, skipHooks)),
+    refreshAfterPush: refreshAfterCommit,
+    pushChanges: request => runBlockingHookOperation("push", (progress, skipHooks) => api.pushChanges(request, progress, skipHooks), false),
     pullWithStrategy: async (strategy, quickPull, analysis, onStage) => {
       const stageProgress = new Channel<string>();
       stageProgress.onmessage = onStage;
@@ -1030,6 +1074,7 @@ export function ProjectView(props: ProjectViewProps) {
   const pendingFocusRefreshRef = useRef(false);
   useEffect(() => {
     const setFocused = (focused: boolean) => {
+      if (focused && !windowFocusedRef.current) setVerificationRevision(value => value + 1);
       setWindowFocused(focused);
       windowFocusedRef.current = focused;
       if (focused && pendingFocusRefreshRef.current) {
@@ -1070,11 +1115,19 @@ export function ProjectView(props: ProjectViewProps) {
 
     api.watchRepo(repoPath).catch(() => {/* ignore - watcher is best-effort */});
 
-    listen("git-fs-changed", () => {
+    listen<api.RepoChange>("git-fs-changed", async ({payload}) => {
+      if (cancelled || payload.repoPath !== repoPath) return;
+      if (payload.indexOnly) {
+        const index = await coveredIndex.current;
+        if (index !== null && payload.generation <= index) return;
+      }
+      const covered = await coveredChanges.current;
+      if (cancelled || (!payload.requiresFullRefresh && covered !== null && payload.generation <= covered)) return;
       if (!windowFocusedRef.current) {
         pendingFocusRefreshRef.current = true;
         return;
       }
+      if (payload.requiresFullRefresh) setVerificationRevision(value => value + 1);
       refreshCoalescerRef.current.trigger();
     }).then(fn => { if (cancelled) fn(); else unlisten = fn; });
 
@@ -1121,6 +1174,12 @@ export function ProjectView(props: ProjectViewProps) {
     setOperationLock(null);
     if (standaloneChanges && repoPath) void invoke("shell_refresh", {repoPath}).catch(error => showToast(String(error), "error"));
   }, [standaloneChanges, repoPath, showToast]);
+
+  const {queue: conflictQueue, resolved: resolvedConflicts, enqueue} = useConflictQueue({
+    repoPath, refreshStatus, startOperation, finishOperation, showToast, coveredIndex,
+    blocked: Boolean(aiResolvingPath || pullLocked || hunkActionBusy || stashBusy),
+  });
+  const conflictBusy = operationLock?.kind === "conflict";
 
   useEffect(() => {
     if (shellAction?.action !== "log" || shellAction.path !== repoPath) return;
@@ -1288,8 +1347,8 @@ export function ProjectView(props: ProjectViewProps) {
           if (skipHooks) {
             appendResultLog("info", t("log.commitHooksSkipped"), result.backendUsed);
           }
-          await refreshAll();
-          return {pushSnapshot};
+          const refresh = await refreshAfterCommit(pushAfterCommit);
+          return {pushSnapshot, refresh};
         }
 
         setHookProgress(current => current ? {...current, phase: "awaitingDecision", hookName: attempt.hookName, output: attempt.output ?? capturedOutput, outputTruncated: Boolean(attempt.outputTruncated), expanded: true} : current);
@@ -1325,7 +1384,7 @@ export function ProjectView(props: ProjectViewProps) {
       setHookProgress(null);
       hookDecisionRef.current = null;
     }
-  }, [repoPath, rebaseInProgress, cherryPickInProgress, revertInProgress, refreshAll, refreshStatus, showToast, t, standaloneChanges, indexSnapshot, mergeInProgress, conflictedFiles.length, stagedFiles.length, shellError]);
+  }, [repoPath, rebaseInProgress, cherryPickInProgress, revertInProgress, refreshAfterCommit, refreshStatus, showToast, t, standaloneChanges, indexSnapshot, mergeInProgress, conflictedFiles.length, stagedFiles.length, shellError]);
 
   const handleCommit = useCallback(async (message: string, amend: boolean) => {
     const operation = startOperation("commit");
@@ -1367,17 +1426,29 @@ export function ProjectView(props: ProjectViewProps) {
           setStandalonePushPending(committed.pushSnapshot);
           showToast(`${t("commitCreatedPushFailed", {ns: "shell"})} ${shellError(error)}`, "error");
         }
-      } else {
-        await handlePush();
+        return true;
       }
+      if (!committed.refresh || operationLockRef.current !== operation) return true;
+      const branch = committed.refresh.branch;
+      if (!branch || branch.name !== currentBranchInfo?.name || branch.upstreamStatus !== "tracked"
+        || !branch.upstream || branch.upstream !== currentBranchInfo.upstream || !splitUpstreamRef(branch.upstream)) {
+        showToast(t("toast.commitPushTargetChanged"), "error");
+        return true;
+      }
+      await handlePush(undefined, operation.id);
       return true;
     } finally {
       finishOperation(operation);
     }
-  }, [finishOperation, handlePush, runCommitRequest, startOperation, standaloneChanges, repoPath, showToast, t, shellError]);
+  }, [currentBranchInfo, standaloneChanges, repoPath, shellError, finishOperation, handlePush, runCommitRequest, showToast, startOperation, t]);
+
+  const mutationBlocked = () => {
+    const kind = operationLockRef.current?.kind;
+    return kind === "conflict" || kind === "submodule" || isBranchRemoteOperationRunning();
+  };
 
   const handleStash = useCallback(() => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     if (!hasWorkingTreeChanges) {
       showToast(t("toast.noLocalChangesToStash"), "info");
@@ -1391,7 +1462,7 @@ export function ProjectView(props: ProjectViewProps) {
     includeUntracked: boolean;
     paths: string[];
   }) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     try {
       const result = await api.stash(repoPath, opts.message, opts.includeUntracked, opts.paths);
@@ -1419,7 +1490,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, refreshStatus, refreshStashes, showToast, t]);
 
   const handleStashApply = useCallback(async (stashIndex: number) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || stashBusy) return;
     setStashBusy(true);
     try {
@@ -1432,7 +1503,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, stashBusy, refreshStatus, showToast, t]);
 
   const handleStashPop = useCallback(async (stashIndex: number) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || stashBusy) return;
     setStashBusy(true);
     try {
@@ -1445,7 +1516,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, stashBusy, refreshStatus, refreshStashes, showToast, t]);
 
   const handleStashDrop = useCallback(async (stash: StashEntry) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || stashBusy) return;
     const confirmed = await ask(buildStashDropPrompt(stash, t), {
       title: t("ask.dropStash.title"), kind: "warning", okLabel: t("actions.drop"), cancelLabel: t("actions.cancel"),
@@ -1462,7 +1533,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, stashBusy, refreshStashes, showToast, t]);
 
   const handleHunkAction = useCallback(async (hunkIndex: number) => {
-    if (!repoPath || !selectedFile || hunkActionBusy || selectedSubmodule || operationLockRef.current || isBranchRemoteOperationRunning()) return;
+    if (!repoPath || !selectedFile || hunkActionBusy || selectedSubmodule || mutationBlocked()) return;
     setHunkActionBusy(true);
     try {
       if (selectedFileStaged) {
@@ -1486,13 +1557,18 @@ export function ProjectView(props: ProjectViewProps) {
     } catch (e) { showToast(localiseExternalToolError(e, t), "error"); }
   }, [repoPath, selectedCommitHash, showToast, t]);
 
+  const selectedFileIsNew = !!selectedFile && !selectedFileStaged
+    ? unversionedFiles.includes(selectedFile)
+    : !!selectedFile && status?.stagedFiles.some(file =>
+      file.path === selectedFile && isNewFileStatus(file.status),
+    );
   const handleCompareCurrentFile = useCallback(async () => {
-    if (!repoPath || !selectedFile || selectedSubmodule) return;
+    if (!repoPath || !selectedFile || selectedSubmodule || selectedFileIsNew) return;
     try {
       const result = await api.openWorkingTreeDiff(repoPath, selectedFile, selectedFileStaged);
       showToast(result.message || t("toast.openedDiffFor", { file: getFileName(selectedFile) }));
     } catch (e) { showToast(localiseExternalToolError(e, t), "error"); }
-  }, [repoPath, selectedFile, selectedFileStaged, showToast, t]);
+  }, [repoPath, selectedFile, selectedSubmodule, selectedFileStaged, selectedFileIsNew, showToast, t]);
 
   const stashBeforeBranchSwitch = useCallback(async (targetRef: string): Promise<{ proceed: boolean; stashedRef: string | null }> => {
     if (!repoPath || !hasWorkingTreeChanges) {
@@ -1534,7 +1610,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, hasWorkingTreeChanges, showToast, t]);
 
   const handleSwitchBranch = useCallback(async (branchName: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     if (cherryPickInProgress) {
       showToast(t("toast.cannotSwitchDuringCherryPick"), "error");
@@ -1585,7 +1661,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, cherryPickInProgress, rebaseInProgress, mergeInProgress, currentBranch, hasWorkingTreeChanges, refreshAll, refreshStatus, runCheckoutHookOperation, showToast, stashBeforeBranchSwitch, t]);
 
   const handleCreateBranch = useCallback(async (request: CreateBranchRequest) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     try {
       const result = await runCheckoutHookOperation(progress => api.createBranch(request, progress));
@@ -1599,7 +1675,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, refreshAll, runCheckoutHookOperation, showToast, t]);
 
   const handleDeleteBranch = useCallback(async (branchName: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     const confirmed = await ask(t("ask.deleteBranch.message", { branch: branchName }), {
       title: t("ask.deleteBranch.title"), kind: "warning", okLabel: t("actions.delete"), cancelLabel: t("actions.cancel"),
@@ -1629,7 +1705,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, []);
 
   const handleRenameBranchConfirm = useCallback(async (newName: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || !renamePendingBranch) return;
     const oldName = renamePendingBranch;
     setRenamePendingBranch(null);
@@ -1646,7 +1722,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, renamePendingBranch, refreshAll, showToast, t]);
 
   const handleForceDeleteBranch = useCallback(async (branchName: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     const confirmed = await ask(
       t("ask.forceDeleteBranch.message", { branch: branchName }),
@@ -1665,7 +1741,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleDeleteTag = useCallback(async (tagName: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     const confirmed = await ask(t("ask.deleteTag.message", { tag: tagName }), {
       title: t("ask.deleteTag.title"), kind: "warning", okLabel: t("actions.delete"), cancelLabel: t("actions.cancel"),
@@ -1683,7 +1759,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleCreateTag = useCallback(async (tagName: string, message: string | null) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     setShowCreateTagDialog(false);
     setCreateTagTarget(null);
@@ -1699,7 +1775,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, createTagTarget, refreshAll, showToast, t]);
 
   const handlePushTag = useCallback(async (tagName: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     const remote = remotes[0]?.name;
     if (!remote) { showToast(t("toast.noRemotesConfigured"), "error"); return; }
@@ -1715,7 +1791,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, remotes, runPushHookOperation, showToast, t]);
 
   const handleDeleteRemoteTag = useCallback(async (tagName: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     const remote = remotes[0]?.name;
     if (!remote) { showToast(t("toast.noRemotesConfigured"), "error"); return; }
@@ -1745,7 +1821,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, []);
 
   const handleCherryPickAtCommit = useCallback(async (commitHash: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     if (mergeInProgress) {
       showToast(t("toast.cannotCherryPickDuringMerge"), "error");
@@ -1791,7 +1867,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, mergeInProgress, rebaseInProgress, cherryPickInProgress, hasWorkingTreeChanges, currentBranch, refreshAll, showToast, t]);
 
   const handleDeleteRemoteBranch = useCallback(async (remote: string, branch: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     const confirmed = await ask(t("ask.deleteRemoteBranch.message", { remote, branch }), {
       title: t("ask.deleteRemoteBranch.title"), kind: "warning", okLabel: t("actions.delete"), cancelLabel: t("actions.cancel"),
@@ -1810,7 +1886,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, refreshAll, runPushHookOperation, showToast, t]);
 
   const handleCheckoutRemoteBranch = useCallback(async (remoteBranchName: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     if (cherryPickInProgress) {
       showToast(t("toast.cannotSwitchDuringCherryPick"), "error");
@@ -1872,7 +1948,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, cherryPickInProgress, rebaseInProgress, mergeInProgress, branches, handleSwitchBranch, refreshAll, refreshStatus, runCheckoutHookOperation, showToast, stashBeforeBranchSwitch, t]);
 
   const handleAddRemote = useCallback(async (name: string, url: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     setShowAddRemoteDialog(false);
     try {
@@ -1887,7 +1963,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleRemoveRemote = useCallback(async (remoteName: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     const confirmed = await ask(
       t("ask.removeRemote.message", { remote: remoteName }),
@@ -1906,7 +1982,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleEditRemoteConfirm = useCallback(async (newName: string, newUrl: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || !editingRemote) return;
     const remote = editingRemote;
     setEditingRemote(null);
@@ -1935,7 +2011,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, editingRemote, refreshAll, showToast, t]);
 
   const handlePruneRemote = useCallback(async (remoteName: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     try {
       const result = await api.pruneRemote({ repoPath, name: remoteName });
@@ -1958,7 +2034,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, showToast, t]);
 
   const handleImportPatch = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     const selected = await open({
       multiple: false,
@@ -2076,7 +2152,7 @@ export function ProjectView(props: ProjectViewProps) {
   const handleSubmoduleOpen = (path: string) => { void submoduleOperations.open(path); };
 
   const handleMergeBranch = useCallback((branchName: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     if (cherryPickInProgress) {
       showToast(t("toast.cannotMergeDuringCherryPick"), "error");
@@ -2094,7 +2170,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, cherryPickInProgress, rebaseInProgress, stagedFiles, unstagedFiles, unversionedFiles, showToast, t]);
 
   const handleRebaseBranch = useCallback(async (ontoBranch: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     if (cherryPickInProgress) {
       showToast(t("toast.cannotRebaseDuringCherryPick"), "error");
@@ -2147,7 +2223,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, cherryPickInProgress, mergeInProgress, rebaseInProgress, currentBranch, hasWorkingTreeChanges, refreshAll, runBlockingHookOperation, showToast, t]);
 
   const handleRebaseContinue = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || !rebaseInProgress) return;
     setIsRebaseActionRunning(true);
     try {
@@ -2175,7 +2251,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, rebaseInProgress, currentBranch, refreshAll, runBlockingHookOperation, showToast, t]);
 
   const handleRebaseAbort = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || !rebaseInProgress) return;
     const confirmed = await ask(
       t("ask.abortRebase.message"),
@@ -2198,7 +2274,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, rebaseInProgress, refreshAll, showToast, t]);
 
   const handleCherryPickContinue = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || !cherryPickInProgress) return;
     setIsCherryPickActionRunning(true);
     try {
@@ -2221,7 +2297,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, cherryPickInProgress, refreshAll, showToast, t]);
 
   const handleCherryPickAbort = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || !cherryPickInProgress) return;
     const confirmed = await ask(
       t("ask.abortCherryPick.message"),
@@ -2244,7 +2320,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, cherryPickInProgress, refreshAll, showToast, t]);
 
   const handleRevertAtCommit = useCallback(async (commitHash: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     if (mergeInProgress) {
       showToast(t("toast.cannotRevertDuringMerge"), "error");
@@ -2294,7 +2370,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, mergeInProgress, rebaseInProgress, cherryPickInProgress, revertInProgress, hasWorkingTreeChanges, currentBranch, refreshAll, showToast, t]);
 
   const handleRevertContinue = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || !revertInProgress) return;
     setIsRevertActionRunning(true);
     try {
@@ -2317,7 +2393,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, revertInProgress, refreshAll, showToast, t]);
 
   const handleRevertAbort = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || !revertInProgress) return;
     const confirmed = await ask(
       t("ask.abortRevert.message"),
@@ -2340,7 +2416,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, revertInProgress, refreshAll, showToast, t]);
 
   const handleResetToCommit = useCallback(async (commitHash: string, mode: "soft" | "mixed") => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     const modeLabel = mode === "soft" ? t("ask.resetToCommit.softMode") : t("ask.resetToCommit.mixedMode");
     const modeDesc = mode === "soft"
@@ -2363,7 +2439,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleResetHead = useCallback(async (mode: Extract<ResetMode, "mixed" | "hard">) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     const confirmed = await ask(
       mode === "hard" ? t("ask.resetHead.hardMessage") : t("ask.resetHead.mixedMessage"),
@@ -2387,7 +2463,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, refreshAll, showToast, t]);
 
   const handleMergeConfirm = useCallback(async (strategy: MergeStrategy) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath || !mergePendingBranch) return;
     setMergePendingBranch(null);
     try {
@@ -2414,7 +2490,7 @@ export function ProjectView(props: ProjectViewProps) {
   }, [repoPath, mergePendingBranch, refreshAll, runBlockingHookOperation, showToast, t]);
 
   const handleMergeAbort = useCallback(async () => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     const confirmed = await ask(
       t("ask.abortMerge.message"),
@@ -2432,36 +2508,8 @@ export function ProjectView(props: ProjectViewProps) {
     }
   }, [repoPath, refreshAll, showToast, t]);
 
-  const handleConflictAcceptTheirs = useCallback(async (path: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
-    if (!repoPath) return;
-    try {
-      const result = await api.conflictAcceptTheirs(repoPath, path);
-      showToast(t("toast.acceptedTheirs", { file: getFileName(path) }));
-      appendResultLog("success", t("log.acceptedTheirs", { path }), result.backendUsed);
-      await refreshStatus();
-    } catch (e) {
-      showToast(String(e), "error");
-      appendResultLog("error", t("log.acceptTheirsFailed", { message: String(e) }), "unknown");
-    }
-  }, [repoPath, refreshStatus, showToast, t]);
-
-  const handleConflictAcceptOurs = useCallback(async (path: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
-    if (!repoPath) return;
-    try {
-      const result = await api.conflictAcceptOurs(repoPath, path);
-      showToast(t("toast.acceptedOurs", { file: getFileName(path) }));
-      appendResultLog("success", t("log.acceptedOurs", { path }), result.backendUsed);
-      await refreshStatus();
-    } catch (e) {
-      showToast(String(e), "error");
-      appendResultLog("error", t("log.acceptOursFailed", { message: String(e) }), "unknown");
-    }
-  }, [repoPath, refreshStatus, showToast, t]);
-
   const handleOpenMergeTool = useCallback(async (path: string) => {
-    if (operationLockRef.current?.kind === "submodule" || isBranchRemoteOperationRunning()) return;
+    if (mutationBlocked()) return;
     if (!repoPath) return;
     try {
       await api.openMergeTool(repoPath, path);
@@ -2473,7 +2521,6 @@ export function ProjectView(props: ProjectViewProps) {
   const compareCurrentFileLabel = repoDiffToolName
     ? t("labels.compareInTool", { tool: repoDiffToolName })
     : t("labels.compareInDiffTool");
-
   const handleShowLogSearch = useCallback(() => setCentreTab("log"), []);
   useProjectKeyboardShortcuts({
     enabled: !standaloneChanges,
@@ -2489,7 +2536,10 @@ export function ProjectView(props: ProjectViewProps) {
     onFetch: () => { if (!pullLocked) void handleFetch(); },
     onPull: () => { if (!pullLocked) void handlePull(); },
     onOpenSettings: onSettingsClick,
-    onRefresh: refreshAll,
+    onRefresh: () => {
+      setVerificationRevision(value => value + 1);
+      return refreshAll();
+    },
   });
 
   return (
@@ -2680,7 +2730,7 @@ export function ProjectView(props: ProjectViewProps) {
           onExportPatch={handleExportPatch}
           selectedPatchExportEnabled={selectedPatchFiles.length > 0}
           remoteOp={remoteOp}
-          mutationBusy={submoduleOperations.busy || pullLocked}
+          mutationBusy={submoduleOperations.busy || conflictBusy || pullLocked}
           identityOpen={identityOpen}
           aiEnabled={aiEnabled}
           aiConfigured={aiConfigured}
@@ -2718,7 +2768,7 @@ export function ProjectView(props: ProjectViewProps) {
               {!standaloneChanges && !leftPaneCollapsed && (
                 <>
                   <div className="app__pane app__pane--left" style={{ width: leftPaneWidth }}>
-                    <div className="app__pane app__pane--left-content" inert={submoduleOperations.busy || pullLocked}>
+                    <div className="app__pane app__pane--left-content" inert={submoduleOperations.busy || conflictBusy || pullLocked}>
                       <Sidebar
                         branches={branches}
                         tags={tags}
@@ -2838,6 +2888,7 @@ export function ProjectView(props: ProjectViewProps) {
                   shallow={status?.shallow ?? false}
                   activeTab={centreTab}
                   onTabChange={setCentreTab}
+                  verificationRevision={verificationRevision}
                   selectedCommitHash={selectedCommitHash}
                   onSelectCommit={setSelectedCommitHash}
                   onCreateTagAtCommit={handleCreateTagAtCommit}
@@ -2897,8 +2948,11 @@ export function ProjectView(props: ProjectViewProps) {
                   onCherryPickAbort={handleCherryPickAbort}
                   onRevertContinue={handleRevertContinue}
                   onRevertAbort={handleRevertAbort}
-                  onConflictAcceptTheirs={handleConflictAcceptTheirs}
-                  onConflictAcceptOurs={handleConflictAcceptOurs}
+                  conflictQueue={conflictQueue}
+                  resolvedConflicts={resolvedConflicts}
+                  onConflictAcceptTheirs={path => enqueue(path, "theirs")}
+                  onConflictAcceptOurs={path => enqueue(path, "ours")}
+                  onConflictMarkResolved={path => enqueue(path, "mark")}
                   onConflictResolveWithAi={handleConflictResolveWithAi}
                   getAiConflictEligibility={getAiConflictEligibility}
                   onConflictResolveAllWithAi={handleConflictResolveAllWithAi}
@@ -2933,7 +2987,7 @@ export function ProjectView(props: ProjectViewProps) {
                 aria-label={t("labels.resizeRightPanel")}
               />}
 
-              {!standaloneChanges && <div className="app__pane app__pane--right" style={{ width: effectiveRightPaneWidth }} inert={pullLocked}>
+              {!standaloneChanges && <div className="app__pane app__pane--right" style={{ width: effectiveRightPaneWidth }} inert={pullLocked || conflictBusy}>
                 <DiffPanel
                   mode={centreTab}
                   diff={diff}
@@ -2946,6 +3000,10 @@ export function ProjectView(props: ProjectViewProps) {
                   commitFiles={commitFiles}
                   commitFilesLoading={commitFilesLoading}
                   compareCurrentFileLabel={compareCurrentFileLabel}
+                  compareCurrentFileDisabled={selectedFileIsNew}
+                  compareCurrentFileTitle={selectedFileIsNew
+                    ? t("toolbar.newFileNoDiff", { ns: "diffPanel" })
+                    : undefined}
                   onCompareCurrentFile={handleCompareCurrentFile}
                   onOpenCommitFileDiff={handleOpenCommitFileDiff}
                   onSelectCommit={setSelectedCommitHash}
