@@ -132,6 +132,62 @@ describe("DiffPanel submodule details", () => {
   });
 });
 
+describe("DiffPanel compare button", () => {
+  function renderChanges(props: Partial<React.ComponentProps<typeof DiffPanel>> = {}) {
+    const onCompareCurrentFile = vi.fn();
+    render(
+      <DiffPanel
+        mode="changes"
+        diff={null}
+        loading={false}
+        selectedFile="src/App.tsx"
+        selectedSubmodule={null}
+        selectedCommitHash={null}
+        repoPath="/repo"
+        commitFiles={[]}
+        commitFilesLoading={false}
+        compareCurrentFileLabel="Compare in difftool"
+        onCompareCurrentFile={onCompareCurrentFile}
+        onOpenCommitFileDiff={vi.fn()}
+        hunkAction={null}
+        hunkActionBusy={false}
+        wrapLines={false}
+        rowStriping="Off"
+        onHunkAction={vi.fn()}
+        {...props}
+      />,
+    );
+    return onCompareCurrentFile;
+  }
+
+  it("compares a modified file in the diff tool", () => {
+    const onCompareCurrentFile = renderChanges();
+    const button = screen.getByRole("button", { name: "Compare in difftool" });
+
+    expect(button).toBeEnabled();
+    expect(button).toHaveAttribute("title", "Compare in difftool");
+
+    fireEvent.click(button);
+
+    expect(onCompareCurrentFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains why a new file cannot be compared in the diff tool", () => {
+    const onCompareCurrentFile = renderChanges({
+      compareCurrentFileDisabled: true,
+      compareCurrentFileTitle: "New file has no previous version to compare",
+    });
+    const button = screen.getByRole("button", { name: "Compare in difftool" });
+
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("title", "New file has no previous version to compare");
+
+    fireEvent.doubleClick(button);
+
+    expect(onCompareCurrentFile).not.toHaveBeenCalled();
+  });
+});
+
 function commitFile(path: string, status = "Modified"): CommitFileItem {
   return { path, status };
 }

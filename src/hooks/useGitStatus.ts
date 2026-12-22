@@ -18,7 +18,11 @@ export function useGitStatus(repoPath: string | null) {
     setError(null);
   }, [repoPath]);
 
-  const refresh = useCallback(async (options?: { silent?: boolean; throwOnError?: boolean }) => {
+  const refresh = useCallback(async (options?: {
+    silent?: boolean;
+    throwOnError?: boolean;
+    shouldPublish?: () => boolean;
+  }) => {
     const silent = options?.silent === true;
     if (!repoPath) {
       setStatus(null);
@@ -26,23 +30,25 @@ export function useGitStatus(repoPath: string | null) {
     }
     if (silent && isRunningRef.current) return;
     const myId = ++fetchId.current;
+    const isCurrent = () => currentRepoRef.current === repoPath && fetchId.current === myId;
     if (!silent) setLoading(true);
-    setError(null);
+    if (!options?.shouldPublish) setError(null);
     isRunningRef.current = true;
     try {
       const s = await getRepoStatus(repoPath);
-      if (currentRepoRef.current === repoPath && fetchId.current === myId) {
+      if (isCurrent() && (options?.shouldPublish?.() ?? true)) {
+        setError(null);
         setStatus(s);
       }
     } catch (e) {
-      if (currentRepoRef.current === repoPath && fetchId.current === myId) {
+      if (isCurrent() && !options?.shouldPublish) {
         setError(String(e));
       }
       if (options?.throwOnError) throw e;
     } finally {
-      isRunningRef.current = false;
-      if (currentRepoRef.current === repoPath && fetchId.current === myId && !silent) {
-        setLoading(false);
+      if (isCurrent()) {
+        isRunningRef.current = false;
+        if (!silent) setLoading(false);
       }
     }
   }, [repoPath]);

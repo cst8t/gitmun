@@ -6,22 +6,20 @@
     <title>Gitmun</title>
     <script>
       (() => {
+        const { dataset } = document.documentElement;
+        if (dataset.theme) return;
+        let mode;
         try {
-          const mode = localStorage.getItem("gitmun.themeMode");
-          if (mode === "Light") {
-            document.documentElement.dataset.theme = "light";
-          } else if (mode === "Dark") {
-            document.documentElement.dataset.theme = "dark";
-          } else if (!document.documentElement.dataset.theme) {
-            document.documentElement.dataset.theme =
-              window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-          }
+          mode = localStorage.getItem("gitmun.themeMode");
         } catch {}
+        dataset.theme = mode === "Light" ? "light"
+          : mode === "Dark" ? "dark"
+          : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
       })();
     </script>
     <style>
-      html, body { background: #f4f6fb; }
-      html[data-theme="dark"], html[data-theme="dark"] body { background: #0f1117; }
+      html, body { background: var(--bg, #eceff3); }
+      html[data-theme="dark"], html[data-theme="dark"] body { background: var(--bg, #0f1117); }
     </style>
   </head>
   <body>

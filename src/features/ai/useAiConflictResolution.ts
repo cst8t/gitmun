@@ -1,7 +1,7 @@
 import i18n from "../../i18n";
 import {confirmAiPlan} from "./aiPlan";
 import {isAiUsageLimitError} from "./errors";
-import {useCallback, useEffect, useRef, useState} from "react";
+import {useCallback, useEffect, useMemo, useRef, useState} from "react";
 import {listen} from "@tauri-apps/api/event";
 import {ask} from "@tauri-apps/plugin-dialog";
 import {useTranslation} from "react-i18next";
@@ -11,7 +11,7 @@ import {
     cancelAiOperation,
     getAiConfiguration,
     getAiConflictContextPreview,
-    getAiConflictEligibility,
+    getAiConflictEligibilities,
     grantAiConsent,
     regenerateAiConflictRegions,
     resolveConflictWithAi,
@@ -19,6 +19,7 @@ import {
     undoAiConflictProposal,
 } from "./commands";
 import type {
+    AiConflictEligibilityEntry,
     AiConflictOperation,
     AiConflictProposalResult,
     AiConflictReviewItem,
@@ -175,12 +176,27 @@ export function useAiConflictResolution({
         }
     }, [configured, enabled, repoPath, resolvingPath, showToast, t, tAi]);
 
-    const getConflictEligibility = useCallback(async (path: string) => {
-        if (!repoPath || !enabled || !configured) {
-            return {eligible: false, reason: null};
-        }
-        return getAiConflictEligibility(repoPath, path);
-    }, [configured, enabled, repoPath]);
+    const getConflictEligibility = useMemo(() => {
+        let previous: AiConflictEligibilityEntry[] = [];
+        let running: Promise<void> | undefined;
+        return async (paths: string[], signal: AbortSignal) => {
+            if (!repoPath || !enabled || !configured) return [];
+            // A list change cancels queued work. An already dispatched IPC call finishes first.
+            if (running) await running;
+            if (signal.aborted) return [];
+            const remaining = new Set(paths);
+            const request = getAiConflictEligibilities(repoPath, paths,
+                previous.filter(item => item.eligible && item.token && remaining.has(item.filePath)));
+            running = request.then(() => {}, () => {});
+            try {
+                const entries = await request;
+                if (!signal.aborted) previous = entries;
+                return entries;
+            } finally {
+                running = undefined;
+            }
+        };
+    }, [configured, enabled, repoPath, settingsRevision]);
 
     const cancel = useCallback(async () => {
         const operationId = operationIdRef.current;

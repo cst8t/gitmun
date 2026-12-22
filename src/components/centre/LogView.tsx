@@ -12,13 +12,11 @@ import type {
   CommitRefDecoration,
   CommitRefKind,
   RowStriping,
-  Settings,
   SignatureStatus,
   SshAllowedSignerStatus,
 } from "../../types";
 import {
   addSshSigningKeyToAllowedSigners,
-  getSettings,
   getSshAllowedSignerStatus,
   verifyCommits,
 } from "../../api/commands";
@@ -567,6 +565,7 @@ type LogViewProps = {
   showCommitGraph: boolean;
   detachedHead: boolean;
   shallow: boolean;
+  verificationRevision?: number;
   selectedCommitHash: string | null;
   onSelectCommit: (commitHash: string) => void;
   onCreateTagAtCommit?: (commitHash: string) => void;
@@ -618,7 +617,7 @@ function formatCommitDetails(commits: CommitHistoryItem[]): string {
   ].join("\n")).join("\n\n");
 }
 
-type VerificationStage = "idle" | "queued" | "verifying" | "verified" | "unknownTrust" | "expiredSignature" | "expiredKey" | "revokedKey" | "bad" | "unknownKey" | "failed";
+type VerificationStage = "idle" | "verifying" | "verified" | "unknownTrust" | "expiredSignature" | "expiredKey" | "revokedKey" | "bad" | "unknownKey" | "failed";
 
 type VerificationEntry = {
   stage: VerificationStage;
@@ -660,12 +659,6 @@ function warningSignatureStatus(status: SignatureStatus): boolean {
     || status === "revokedKey";
 }
 
-function signatureSettingsChanged(previous: Settings | null, next: Settings | null): boolean {
-  if (!previous || !next) return false;
-  return previous.gpgKeyserverVerificationEnabled !== next.gpgKeyserverVerificationEnabled
-    || previous.gitExecutablePath !== next.gitExecutablePath;
-}
-
 function signatureVerificationPriority(commit: CommitHistoryItem | undefined): number {
   if (commit?.keyType === "ssh") return 0;
   if (commit?.keyType === "gpg") return 2;
@@ -695,6 +688,7 @@ export function LogView({
   showCommitGraph,
   detachedHead,
   shallow,
+  verificationRevision = 0,
   selectedCommitHash,
   onSelectCommit,
   onCreateTagAtCommit,
@@ -748,12 +742,13 @@ export function LogView({
   const activeVerificationBatchRef = useRef(false);
   const verificationPumpQueuedRef = useRef(false);
   const verificationRequestIdRef = useRef(0);
-  const lastSettingsRef = useRef<Settings | null>(null);
-  const signatureSettingsEffectMountedRef = useRef(false);
+  const trustGenerationRef = useRef(0);
+  const previousRevisionRef = useRef(verificationRevision);
   const visibleRangeRef = useRef<ListRange>({ startIndex: 0, endIndex: 19 });
   const pendingRevealIndexRef = useRef<number | null>(null);
   const commitHashes = useMemo(() => new Set(commits.map(c => c.hash)), [commits]);
   const commitByHash = useMemo(() => new Map(commits.map(commit => [commit.hash, commit])), [commits]);
+  const indexByHash = useMemo(() => new Map(commits.map((commit, index) => [commit.hash, index])), [commits]);
   const effectiveShowCommitGraph = showCommitGraph && !searching;
   const commitGraph = useMemo(() => effectiveShowCommitGraph ? buildCommitGraph(commits) : null, [effectiveShowCommitGraph, commits]);
   const graphLaneCount = commitGraph?.laneCount ?? 0;
@@ -804,30 +799,39 @@ export function LogView({
 
   const replaceVerificationEntries = useCallback((updater: (prev: Record<string, VerificationEntry>) => Record<string, VerificationEntry>) => {
     const next = updater(verificationEntriesRef.current);
+    if (next === verificationEntriesRef.current) return;
     verificationEntriesRef.current = next;
     setVerificationEntries(next);
   }, []);
 
   const pumpVerificationRef = useRef<() => void>(() => {});
   pumpVerificationRef.current = () => {
-    if (activeVerificationBatchRef.current || !currentRepoRef.current) return;
+    if (!active || activeVerificationBatchRef.current || !currentRepoRef.current) return;
+    if (prevRepoRef.current !== repoPath || prevLogScopeRef.current !== logScope) return;
     const repo = currentRepoRef.current;
     const batchKeys: string[] = [];
     const remainingKeys: string[] = [];
     let batchPriority: number | null = null;
+    const {startIndex, endIndex} = visibleRangeRef.current;
+    const priorityFor = (hash: string) => {
+      const index = indexByHash.get(hash);
+      const foreground = hash === selectedCommitHash || (index !== undefined && index >= startIndex && index <= endIndex);
+      return (foreground ? 0 : 3) + signatureVerificationPriority(commitByHash.get(hash));
+    };
     verificationQueueRef.current.sort((a, b) => {
       const aHash = a.slice(a.indexOf("\u0000") + 1);
       const bHash = b.slice(b.indexOf("\u0000") + 1);
-      return signatureVerificationPriority(commitByHash.get(aHash)) - signatureVerificationPriority(commitByHash.get(bHash));
+      return priorityFor(aHash) - priorityFor(bHash)
+        || Number(bHash === selectedCommitHash) - Number(aHash === selectedCommitHash);
     });
     for (const key of verificationQueueRef.current) {
       const hash = key.slice(key.indexOf("\u0000") + 1);
       const commit = commitByHash.get(hash);
-      if (!commit) {
+      if (commit?.signatureStatus !== "signed") {
         queuedVerificationKeysRef.current.delete(key);
         continue;
       }
-      const priority = signatureVerificationPriority(commit);
+      const priority = priorityFor(hash);
       if (batchPriority === null) batchPriority = priority;
       if (priority === batchPriority && batchKeys.length < MAX_VERIFICATION_BATCH_SIZE) {
         batchKeys.push(key);
@@ -849,6 +853,9 @@ export function LogView({
 
     const requestId = ++verificationRequestIdRef.current;
     const generation = verifyGenerationRef.current;
+    const trustGeneration = trustGenerationRef.current;
+    const isCurrentBatch = () => verifyGenerationRef.current === generation
+      && trustGenerationRef.current === trustGeneration && currentRepoRef.current === repo;
     activeVerificationBatchRef.current = true;
     for (const hash of hashes) {
       inFlightVerificationKeysRef.current.add(verificationKey(repo, hash));
@@ -866,14 +873,14 @@ export function LogView({
           requestId,
           concreteRequestId: existing?.concreteRequestId ?? 0,
           attempted: true,
-          retryCount: existing?.retryCount ?? 0,
+          retryCount: existing?.stage === "failed" ? existing.retryCount + 1 : 0,
         };
       }
       return next;
     });
 
     verifyCommits(repo, hashes).then(results => {
-      if (verifyGenerationRef.current !== generation || currentRepoRef.current !== repo) return;
+      if (!isCurrentBatch()) return;
       const byHash = new Map(results.map(result => [result.hash, result]));
       replaceVerificationEntries(prev => {
         const next = { ...prev };
@@ -916,7 +923,7 @@ export function LogView({
         return next;
       });
     }).catch(() => {
-      if (verifyGenerationRef.current !== generation || currentRepoRef.current !== repo) return;
+      if (!isCurrentBatch()) return;
       replaceVerificationEntries(prev => {
         const next = { ...prev };
         for (const hash of hashes) {
@@ -961,77 +968,44 @@ export function LogView({
     }, BACKGROUND_VERIFICATION_PUMP_DELAY_MS);
   }, []);
 
-  const scheduleVerificationKey = useCallback((repo: string, hash: string, forceRevalidate: boolean, pumpNow = true) => {
+  const scheduleVerificationKey = useCallback((repo: string, hash: string) => {
+    if (prevRepoRef.current !== repo || prevLogScopeRef.current !== logScope) return;
     const key = verificationKey(repo, hash);
     const existing = verificationEntriesRef.current[key];
-    const canRetryFailure = existing?.stage === "failed" && existing.retryCount < 1;
-    const shouldSchedule = forceRevalidate
-      || !existing
-      || (existing.stage === "idle" && !existing.attempted)
-      || canRetryFailure;
-    if (
-      !shouldSchedule
-      || queuedVerificationKeysRef.current.has(key)
-      || (!forceRevalidate && inFlightVerificationKeysRef.current.has(key))
-    ) return;
-
+    if (existing?.attempted && !(existing.stage === "failed" && existing.retryCount < 1)) return;
+    if (queuedVerificationKeysRef.current.has(key) || inFlightVerificationKeysRef.current.has(key)) return;
     queuedVerificationKeysRef.current.add(key);
     verificationQueueRef.current.push(key);
-    replaceVerificationEntries(prev => {
-      const current = prev[key];
-      return {
-        ...prev,
-        [key]: {
-          stage: "queued",
-          visibleStatus: current?.visibleStatus,
-          signer: current?.signer ?? null,
-          fingerprint: current?.fingerprint ?? null,
-          requestId: current?.requestId ?? 0,
-          concreteRequestId: current?.concreteRequestId ?? 0,
-          attempted: current?.attempted ?? false,
-          retryCount: canRetryFailure ? (current?.retryCount ?? 0) + 1 : (current?.retryCount ?? 0),
-        },
-      };
-    });
-    if (pumpNow) pumpVerificationRef.current();
-  }, [replaceVerificationEntries]);
+  }, [logScope]);
 
   const handleVisibleSignedCommit = useCallback((index: number) => {
     if (!active || !repoPath) return;
     const commit = commits[index];
     if (!commit || commit.signatureStatus !== "signed") return;
-    scheduleVerificationKey(repoPath, commit.hash, false, false);
+    scheduleVerificationKey(repoPath, commit.hash);
     requestVerificationPump();
   }, [active, commits, repoPath, requestVerificationPump, scheduleVerificationKey]);
 
-  const verifyVisibleSignedCommits = useCallback((startIndex: number, endIndex: number, forceRevalidate = false) => {
-    if (!active || !repoPath || commits.length === 0) return;
-    const verifyStart = Math.min(startIndex, commits.length - 1);
-    const verifyEnd = Math.min(endIndex, commits.length - 1);
-    const visibleSignedCommits = commits
-      .slice(verifyStart, verifyEnd + 1)
-      .filter(commit => commit.signatureStatus === "signed")
-      .sort((a, b) => signatureVerificationPriority(a) - signatureVerificationPriority(b));
-    let lastPriority: number | null = null;
-    for (const commit of visibleSignedCommits) {
-      if (commit.signatureStatus !== "signed") continue;
-      const priority = signatureVerificationPriority(commit);
-      if (lastPriority !== null && priority !== lastPriority) {
-        pumpVerificationRef.current();
-      }
-      scheduleVerificationKey(repoPath, commit.hash, forceRevalidate, false);
-      lastPriority = priority;
+  const verifyVisibleSignedCommits = useCallback((startIndex: number, endIndex: number) => {
+    if (!active || !repoPath) return;
+    for (const commit of commits.slice(startIndex, endIndex + 1)) {
+      if (commit.signatureStatus === "signed") scheduleVerificationKey(repoPath, commit.hash);
+    }
+    if (selectedCommitHash && commitByHash.get(selectedCommitHash)?.signatureStatus === "signed") {
+      scheduleVerificationKey(repoPath, selectedCommitHash);
     }
     pumpVerificationRef.current();
-  }, [active, repoPath, commits, scheduleVerificationKey]);
+  }, [active, repoPath, commits, selectedCommitHash, commitByHash, scheduleVerificationKey]);
 
   const verifyLoadedSignedCommits = useCallback(() => {
     if (!active || !repoPath || commits.length === 0) return;
     let scheduled = false;
     for (const commit of commits) {
       if (commit.signatureStatus !== "signed") continue;
+      // Previously checked rows invalidated by a trust change wait until visible.
+      if (verificationEntriesRef.current[verificationKey(repoPath, commit.hash)]) continue;
       const beforeLength = verificationQueueRef.current.length;
-      scheduleVerificationKey(repoPath, commit.hash, false, false);
+      scheduleVerificationKey(repoPath, commit.hash);
       if (verificationQueueRef.current.length !== beforeLength) scheduled = true;
     }
     if (scheduled) requestDelayedVerificationPump();
@@ -1128,6 +1102,7 @@ export function LogView({
       activeVerificationBatchRef.current = false;
       verificationPumpQueuedRef.current = false;
       setVerificationEntries({});
+      setSigPopover(null);
       setHoveredCommitHash(null);
       setSelectedCommitHashes(() => {
         const nextHash = selectedCommitHash && commits.some(c => c.hash === selectedCommitHash)
@@ -1154,15 +1129,24 @@ export function LogView({
       if (selectedCommitHash && commitHashes.has(selectedCommitHash)) return selectedCommitHash;
       return commits[0]?.hash ?? null;
     });
+  }, [commits, commitHashes, selectedCommitHash]);
+
+  useEffect(() => {
+    verificationQueueRef.current = verificationQueueRef.current.filter(key => {
+      const hash = key.slice(key.indexOf("\u0000") + 1);
+      if (commitByHash.get(hash)?.signatureStatus === "signed") return true;
+      queuedVerificationKeysRef.current.delete(key);
+      return false;
+    });
     replaceVerificationEntries(prev => {
       const next: Record<string, VerificationEntry> = {};
       for (const [key, value] of Object.entries(prev)) {
         const hash = key.slice(key.indexOf("\u0000") + 1);
-        if (commitHashes.has(hash)) next[key] = value;
+        if (commitByHash.get(hash)?.signatureStatus === "signed") next[key] = value;
       }
-      return next;
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
     });
-  }, [commits, commitHashes, selectedCommitHash]);
+  }, [commitByHash, replaceVerificationEntries]);
 
   // Virtuoso's rangeChanged only fires when the container has dimensions. If the
   // Log tab is hidden on load it never fires, so the first visible page is eager.
@@ -1183,50 +1167,57 @@ export function LogView({
     }
   }, [active, commits]);
 
-  useEffect(() => {
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
-    (async () => {
-      try {
-        const next = await getSettings();
-        if (!cancelled && signatureSettingsChanged(lastSettingsRef.current, next)) {
-          verifyVisibleSignedCommits(visibleRangeRef.current.startIndex, visibleRangeRef.current.endIndex, true);
-        }
-        if (!cancelled) lastSettingsRef.current = next;
-      } catch {
-        // Keep the last known snapshot if settings cannot be read.
+  const revalidateRef = useRef<() => void>(() => {});
+  revalidateRef.current = () => {
+    // Let the old process finish, but never publish its result under new trust settings.
+    trustGenerationRef.current++;
+    verificationQueueRef.current = [];
+    queuedVerificationKeysRef.current.clear();
+    inFlightVerificationKeysRef.current.clear();
+    replaceVerificationEntries(previous => {
+      const pending: Record<string, VerificationEntry> = {};
+      for (const [key, entry] of Object.entries(previous)) {
+        const warning = entry.visibleStatus && entry.visibleStatus !== "verified";
+        pending[key] = {
+          ...entry,
+          stage: "idle",
+          attempted: false,
+          retryCount: 0,
+          visibleStatus: warning ? entry.visibleStatus : undefined,
+          signer: warning ? entry.signer : null,
+          fingerprint: warning ? entry.fingerprint : null,
+        };
       }
-      if (cancelled) return;
-      const fn = await listen<Settings>("settings-updated", (event) => {
-        lastSettingsRef.current = event.payload;
-        generationRef.current++;
-        queueRef.current = [];
-        queuedEmailsRef.current.clear();
-        activeRef.current = 0;
-        fetchingRef.current.clear();
-        fetchedRef.current.clear();
-        setAvatars({});
-      });
-      if (cancelled) fn(); else unlisten = fn;
-    })();
-    return () => { cancelled = true; unlisten?.(); };
-  }, [verifyVisibleSignedCommits]);
+      return pending;
+    });
+    const {startIndex, endIndex} = visibleRangeRef.current;
+    verifyVisibleSignedCommits(startIndex, endIndex);
+  };
 
   useEffect(() => {
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
-    if (signatureSettingsEffectMountedRef.current) {
-      verifyVisibleSignedCommits(visibleRangeRef.current.startIndex, visibleRangeRef.current.endIndex, true);
-    }
-    signatureSettingsEffectMountedRef.current = true;
-    (async () => {
-      const fn = await listen("signature-settings-updated", () => {
-        verifyVisibleSignedCommits(visibleRangeRef.current.startIndex, visibleRangeRef.current.endIndex, true);
-      });
-      if (cancelled) fn(); else unlisten = fn;
-    })();
-    return () => { cancelled = true; unlisten?.(); };
-  }, [verifyVisibleSignedCommits]);
+    if (previousRevisionRef.current === verificationRevision) return;
+    previousRevisionRef.current = verificationRevision;
+    revalidateRef.current();
+  }, [verificationRevision]);
+
+  useEffect(() => {
+    const settings = listen("settings-updated", () => {
+      generationRef.current++;
+      queueRef.current = [];
+      queuedEmailsRef.current.clear();
+      activeRef.current = 0;
+      fetchingRef.current.clear();
+      fetchedRef.current.clear();
+      setAvatars({});
+    });
+    const signatures = listen("signature-settings-updated", () => revalidateRef.current());
+    return () => {
+      verificationQueueRef.current = [];
+      queuedVerificationKeysRef.current.clear();
+      void settings.then(unlisten => unlisten());
+      void signatures.then(unlisten => unlisten());
+    };
+  }, []);
 
   const handleSelectCommit = useCallback((hash: string, index: number, event: React.MouseEvent) => {
     if (event.shiftKey && selectionAnchorHash) {
@@ -1383,7 +1374,9 @@ export function LogView({
       signer: popoverVerification.signer,
       fingerprint: popoverVerification.fingerprint,
     }
-    : sigPopover;
+    : sigPopover?.status === "verified"
+      ? {...sigPopover, status: "signed" as const, signer: null, fingerprint: null}
+      : sigPopover;
 
   return (
     <div

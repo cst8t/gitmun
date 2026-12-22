@@ -9,7 +9,7 @@ use reqwest::header::{ACCEPT, HeaderValue, RANGE};
 use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
-use tauri::{Manager, ipc::Channel};
+use tauri::ipc::Channel;
 use tauri_plugin_updater::{Update, UpdaterExt};
 #[cfg(windows)]
 use tauri_utils::{config::BundleType, platform};
@@ -201,11 +201,7 @@ pub fn set_theme_mode(
     app: tauri::AppHandle,
 ) -> Settings {
     let settings = state.git_service.set_theme_mode(theme_mode);
-    let background_colour =
-        crate::window_manager::background_colour_for_theme_mode(&app, &settings.theme_mode);
-    for (_, window) in app.webview_windows() {
-        let _ = window.set_background_color(Some(background_colour));
-    }
+    crate::window_manager::refresh_window_themes(&app, &settings.theme_mode);
     crate::instance_coordinator::broadcast_settings_updated();
     settings
 }

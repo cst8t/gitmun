@@ -16,7 +16,8 @@ use shell::{ContextAction, WindowRouting};
 use std::path::{Component, Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock, RwLock, atomic::AtomicBool};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tauri::{Emitter, Manager};
 
 pub struct AppState {
@@ -29,7 +30,22 @@ pub struct LocalCopyOperation(pub Mutex<Option<Arc<AtomicBool>>>);
 
 pub struct CloneCancelFlag(pub Arc<AtomicBool>);
 
-struct FsWatcherState(Mutex<Option<RecommendedWatcher>>);
+struct RepoWatch {
+    watcher: RecommendedWatcher,
+    repo_path: String,
+    generation: Arc<AtomicU64>,
+}
+
+struct FsWatcherState(Mutex<Option<RepoWatch>>);
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RepoChange {
+    repo_path: String,
+    generation: u64,
+    requires_full_refresh: bool,
+    index_only: bool,
+}
 
 struct StartupState(Mutex<Option<ShellStartupAction>>);
 
@@ -1278,81 +1294,137 @@ fn normalise_linux_spell_checking_locale(value: &str) -> Option<String> {
     }
 }
 
-/// Start watching the `.git` directory of the given repository.
-/// Emits `git-fs-changed` events (debounced) when relevant files change,
-/// allowing the frontend to refresh immediately after external modifications.
+fn requires_full_refresh(relative: &Path) -> bool {
+    [
+        "config",
+        "config.worktree",
+        "packed-refs",
+        "reftable",
+        "refs/tags",
+        "refs/stash",
+        "logs/refs/stash",
+        "remotes",
+        "branches",
+    ]
+    .iter()
+    .any(|prefix| relative.starts_with(prefix))
+}
+
+#[tauri::command]
+fn repo_change_generation(
+    repo_path: String,
+    watcher: tauri::State<'_, FsWatcherState>,
+) -> Option<u64> {
+    let guard = watcher.0.lock().ok()?;
+    let watch = guard
+        .as_ref()
+        .filter(|watch| watch.repo_path == repo_path)?;
+    Some(watch.generation.load(Ordering::Acquire))
+}
+
 #[tauri::command]
 fn watch_repo(
     repo_path: String,
     app: tauri::AppHandle,
     watcher: tauri::State<'_, FsWatcherState>,
 ) -> Result<(), String> {
-    let git_dir = std::path::PathBuf::from(&repo_path).join(".git");
-    if !git_dir.exists() {
-        return Err(format!("No .git directory found in {repo_path}"));
-    }
+    let active = start_repo_watch(repo_path, move |change| {
+        drop(app.emit("git-fs-changed", change));
+    })?;
+    let mut guard = watcher
+        .0
+        .lock()
+        .map_err(|_| "GITMUN_WATCH_UNAVAILABLE".to_string())?;
+    *guard = Some(active);
+    Ok(())
+}
 
-    let app_handle = app.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
-
+fn start_repo_watch(
+    repo_path: String,
+    emit: impl Fn(RepoChange) + Send + 'static,
+) -> Result<RepoWatch, String> {
+    let git_dir = git::cli::resolve_git_dir(Path::new(&repo_path))
+        .ok_or_else(|| "GITMUN_WATCH_UNAVAILABLE".to_string())?;
+    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .and_then(|path| git_dir.join(path.trim()).canonicalize().ok())
+        .unwrap_or_else(|| git_dir.clone());
+    let root = common_dir.clone();
+    let git_dir_index = git_dir.join("index");
+    let watched_path = repo_path.clone();
+    let generation = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&generation);
+    let (tx, rx) = std::sync::mpsc::channel();
     let mut new_watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(event) = res {
-            // Ignore object-database writes (.git/objects/) - they're numerous
-            // during fetches but don't reflect a user-visible state change by
-            // themselves; the accompanying refs update will trigger the refresh.
-            let relevant = event.paths.iter().any(|p| git_watch_path_is_relevant(p));
-            if relevant {
-                let _ = tx.send(Ok(event));
+        let Ok(event) = res else { return };
+        if event.kind.is_access() {
+            return;
+        }
+        let mut relevant = false;
+        let mut full = false;
+        let mut index_only = true;
+        for path in &event.paths {
+            if git_watch_path_is_relevant(path) {
+                relevant = true;
+                index_only &= path == &git_dir_index;
+                full |= path.strip_prefix(&root).map_or(true, requires_full_refresh);
             }
+        }
+        if relevant {
+            let next = observed.fetch_add(1, Ordering::AcqRel) + 1;
+            drop(tx.send(RepoChange {
+                repo_path: watched_path.clone(),
+                generation: next,
+                requires_full_refresh: full,
+                index_only,
+            }));
         }
     })
     .map_err(|e| e.to_string())?;
 
     new_watcher
-        .watch(&git_dir, RecursiveMode::Recursive)
+        .watch(&common_dir, RecursiveMode::Recursive)
         .map_err(|e| e.to_string())?;
+    if !git_dir.starts_with(&common_dir) {
+        new_watcher
+            .watch(&git_dir, RecursiveMode::Recursive)
+            .map_err(|e| e.to_string())?;
+    }
 
-    // Debounce thread: collect rapid-fire events and only emit after 400 ms
-    // of quiet, so a single commit (touching HEAD, index, refs, ...) produces
-    // exactly one refresh.
     std::thread::spawn(move || {
-        use std::time::{Duration, Instant};
-        const DEBOUNCE: Duration = Duration::from_millis(400);
-        let mut pending = false;
-        let mut last_event = Instant::now();
-
-        loop {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(Ok(_)) => {
-                    pending = true;
-                    last_event = Instant::now();
-                }
-                Ok(Err(_)) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if pending && last_event.elapsed() >= DEBOUNCE {
-                        pending = false;
-                        let _ = app_handle.emit("git-fs-changed", ());
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+        while let Ok(mut change) = rx.recv() {
+            loop {
+                match rx.recv_timeout(Duration::from_millis(400)) {
+                    Ok(next) => {
+                        change.generation = next.generation;
+                        change.requires_full_refresh |= next.requires_full_refresh;
+                        change.index_only &= next.index_only;
                     }
+                    Err(RecvTimeoutError::Timeout) => {
+                        emit(change);
+                        break;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     });
-
-    // Replacing the old watcher automatically drops it, stopping the previous watch.
-    let mut guard = watcher
-        .0
-        .lock()
-        .map_err(|_| "Internal watcher state error".to_string())?;
-    *guard = Some(new_watcher);
-    Ok(())
+    Ok(RepoWatch {
+        watcher: new_watcher,
+        repo_path,
+        generation,
+    })
 }
 
 /// Stop watching the currently watched repository.
 #[tauri::command]
 fn unwatch_repo(watcher: tauri::State<'_, FsWatcherState>) {
-    if let Ok(mut guard) = watcher.0.lock() {
-        *guard = None;
+    if let Ok(mut guard) = watcher.0.lock()
+        && let Some(active) = guard.take()
+    {
+        drop(active.watcher);
     }
 }
 
@@ -1505,11 +1577,7 @@ pub fn run() {
                     .ai_extension
                     .load_structured_output_modes(&settings.extensions.ai.structured_output_modes);
                 if let Some(main_window) = app.get_webview_window("main") {
-                    let background_colour = window_manager::background_colour_for_theme_mode(
-                        &app.handle(),
-                        &settings.theme_mode,
-                    );
-                    let _ = main_window.set_background_color(Some(background_colour));
+                    window_manager::refresh_window_themes(app.handle(), &settings.theme_mode);
 
                     #[cfg(target_os = "linux")]
                     configure_linux_webkit_text_input(&main_window);
@@ -1539,6 +1607,12 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
+                if let tauri::WindowEvent::ThemeChanged(_) = event {
+                    window_manager::refresh_system_theme(
+                        window.app_handle().clone(),
+                        window.state(),
+                    );
+                }
                 if let tauri::WindowEvent::Focused(true) = event {
                     instance_coordinator::notify_focused();
                 }
@@ -1585,7 +1659,7 @@ pub fn run() {
             ai::commands::get_ai_commit_context_preview,
             ai::commands::get_ai_writing_context_preview,
             ai::commands::generate_ai_writing,
-            ai::commands::get_ai_conflict_eligibility,
+            ai::commands::get_ai_conflict_eligibilities,
             ai::commands::resolve_conflict_with_ai,
             ai::commands::regenerate_ai_conflict_regions,
             ai::commands::get_ai_conflict_context_preview,
@@ -1690,6 +1764,7 @@ pub fn run() {
             commands::history::reset,
             commands::history::conflict_accept_theirs,
             commands::history::conflict_accept_ours,
+            commands::history::conflict_mark_resolved,
             commands::history::open_merge_tool,
             commands::recent_repositories::sync_recent_repositories,
             commands::repo::get_commit_markers,
@@ -1732,6 +1807,7 @@ pub fn run() {
             commands::repo::stage_hunk,
             commands::repo::unstage_hunk,
             commands::repo::discard_file,
+            commands::repo::discard_files,
             commands::repo::submodule_init,
             commands::repo::submodule_update,
             commands::repo::submodule_prepare_update,
@@ -1776,10 +1852,12 @@ pub fn run() {
             commands::branches::prune_remote,
             detect_desktop_environment,
             watch_repo,
+            repo_change_generation,
             unwatch_repo,
             window_manager::open_sub_window,
             window_manager::show_window,
             window_manager::get_system_theme_hint,
+            window_manager::refresh_system_theme,
             get_startup_action,
             instance_coordinator::register_shell_target,
             open_clone_window,
@@ -1792,8 +1870,81 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::git_watch_path_is_relevant;
+    use super::{git_watch_path_is_relevant, requires_full_refresh};
     use std::path::Path;
+
+    #[test]
+    fn commit_refresh_only_covers_branch_history_and_status() {
+        for path in [
+            "index",
+            "HEAD",
+            "logs/HEAD",
+            "refs/heads/main",
+            "refs/remotes/origin/main",
+        ] {
+            assert!(!requires_full_refresh(Path::new(path)), "{path}");
+        }
+        for path in [
+            "refs/tags/v1",
+            "refs/stash",
+            "logs/refs/stash",
+            "packed-refs",
+            "config",
+            "config.worktree",
+            "reftable/tables.list",
+        ] {
+            assert!(requires_full_refresh(Path::new(path)), "{path}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watcher_distinguishes_commits_from_later_metadata_changes() {
+        use std::time::Duration;
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::configured_git_command()
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        let (send, receive) = std::sync::mpsc::channel();
+        let watch = super::start_repo_watch(repo.path().to_str().unwrap().to_string(), move |event| {
+            drop(send.send(event));
+        })
+        .unwrap();
+        git(&[
+            "-c",
+            "user.email=test@gitmun.test",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ]);
+        let commit = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(commit.repo_path, watch.repo_path);
+        assert!(!commit.requires_full_refresh);
+        assert_eq!(
+            commit.generation,
+            watch.generation.load(super::Ordering::Acquire)
+        );
+        git(&["tag", "v1"]);
+        git(&["update-ref", "refs/heads/feature", "HEAD"]);
+        let later = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(later.generation > commit.generation);
+        assert!(later.requires_full_refresh);
+    }
 
     #[test]
     fn git_watch_ignores_lock_files() {

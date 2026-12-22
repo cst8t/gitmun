@@ -9,12 +9,13 @@ const DEFAULT_MONO_FONT = "'JetBrains Mono', monospace";
 export async function resolveThemeMode(mode: ThemeMode): Promise<ResolvedTheme> {
     if (mode === "Light") return "light";
     if (mode === "Dark") return "dark";
-    if (window.matchMedia("(prefers-color-scheme: dark)").matches) return "dark";
     try {
         const hint = await invoke<string>("get_system_theme_hint");
         return hint === "dark" ? "dark" : "light";
     } catch {
-        return "dark";
+        const current = document.documentElement.dataset.theme;
+        if (current === "light" || current === "dark") return current;
+        return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
     }
 }
 
