@@ -286,6 +286,7 @@
     "changesStashed": "Changes stashed",
     "bundledGitExternalToolUnsupported": "External diff or merge tool \"{{tool}}\" could not be launched with Gitmun's bundled Git runtime. This Store build includes a minimal Git runtime, so some external tool configurations are unsupported. Choose the tool executable in Settings, try a simpler tool configuration, or resolve the file manually.",
     "checkoutFailedAfterStash": "Checkout failed after stashing {{stashRef}}. Recover with git stash apply {{stashRef}}.",
+    "diffNoPreviousVersion": "This file has no previous version to compare.",
     "checkoutHookFailed": "The checkout hook failed.",
     "checkoutHookWarning": "Checkout completed with a hook warning",
     "cherryPickAlreadyInProgress": "A cherry-pick is already in progress",

@@ -228,6 +228,7 @@ impl CliGitHandler {
     const PATCH_IMPORT_CONFLICTS: &'static str = "GITMUN_PATCH_IMPORT_CONFLICTS";
     const PATCH_IMPORT_THREE_WAY_BLOCKED: &'static str =
         "GITMUN_ERROR_PATCH_IMPORT_THREE_WAY_BLOCKED";
+    const DIFF_NO_PREVIOUS_VERSION: &'static str = "GITMUN_ERROR_DIFF_NO_PREVIOUS_VERSION";
 
     fn preferred_mime_from_path(file_path: &str) -> Option<String> {
         let mut first: Option<String> = None;
@@ -3011,6 +3012,32 @@ impl CliGitHandler {
             })
     }
 
+    // A single-path diff treats rename and copy destinations as additions.
+    fn staged_file_has_previous_version(repo_path: &Path, file_path: &str) -> GitResult<bool> {
+        let output = Self::run_git_allow_exit_codes(
+            &[
+                "diff",
+                "--cached",
+                "--name-status",
+                "-z",
+                "--no-renames",
+                "--",
+                file_path,
+            ],
+            Some(repo_path),
+            &[1],
+        )?;
+
+        let mut fields = output.split_terminator('\0');
+        while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+            if path == file_path {
+                return Ok(!status.starts_with('A'));
+            }
+        }
+
+        Ok(false)
+    }
+
     fn materialize_index_file_for_diff(repo_path: &Path, file_path: &str) -> GitResult<PathBuf> {
         let spec = format!(":{file_path}");
         let content = Self::run_git(&["show", &spec], Some(repo_path))?;
@@ -4587,6 +4614,12 @@ impl GitOperationHandler for CliGitHandler {
         Self::reject_gitlink_file_operation(&repo_path, file_path)?;
 
         if request.staged {
+            if !Self::staged_file_has_previous_version(&repo_path, file_path)? {
+                return Err(GitError::InvalidInput(
+                    Self::DIFF_NO_PREVIOUS_VERSION.to_string(),
+                ));
+            }
+
             let tool_name = Self::require_configured_diff_tool(&repo_path)?;
             Self::ensure_windows_diff_tool_available(&repo_path, &tool_name)?;
             let mut overrides = Self::difftool_cmd_overrides(&tool_name);
@@ -8317,6 +8350,82 @@ mod tests {
             )
             .expect("set tracked file timestamp");
         (repo, index_path, index_before)
+    }
+
+    fn repo_with_staged_changes() -> tempfile::TempDir {
+        let repo = tempfile::TempDir::new().expect("create temporary repository");
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@gitmun.test"]);
+        run_git(&["config", "user.name", "Gitmun Test"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        run_git(&["config", "core.quotePath", "true"]);
+        let paths = ["survey-notes.txt", "weather.txt", "café.txt"];
+        for path in paths {
+            fs::write(repo.path().join(path), "initial").expect("write tracked file");
+        }
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+        for path in paths {
+            fs::write(repo.path().join(path), "revised").expect("modify tracked file");
+        }
+        run_git(&["add", "."]);
+        run_git(&["mv", "survey-notes.txt", "survey-readings.txt"]);
+        repo
+    }
+
+    #[test]
+    fn staged_file_has_previous_version_for_modified_file() {
+        let repo = repo_with_staged_changes();
+        assert!(CliGitHandler::staged_file_has_previous_version(repo.path(), "weather.txt").unwrap());
+    }
+
+    #[test]
+    fn staged_file_has_previous_version_for_modified_non_ascii_path() {
+        let repo = repo_with_staged_changes();
+        assert!(CliGitHandler::staged_file_has_previous_version(repo.path(), "café.txt").unwrap());
+    }
+
+    #[test]
+    fn staged_file_has_previous_version_for_rename_source() {
+        let repo = repo_with_staged_changes();
+        let repo_path = repo.path();
+
+        assert!(CliGitHandler::staged_file_has_previous_version(repo_path, "survey-notes.txt").unwrap());
+    }
+
+    #[test]
+    fn staged_file_has_no_previous_version_for_rename_destination() {
+        let repo = repo_with_staged_changes();
+        let repo_path = repo.path();
+
+        assert!(!CliGitHandler::staged_file_has_previous_version(repo_path, "survey-readings.txt").unwrap());
+    }
+
+    #[test]
+    fn staged_file_has_no_previous_version_for_added_path() {
+        let repo = repo_with_staged_changes();
+        let repo_path = repo.path();
+        fs::write(repo_path.join("weather-log.txt"), "forecast").expect("write added file");
+        let status = Command::new("git")
+            .args(["add", "weather-log.txt"])
+            .current_dir(repo_path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("run git");
+        assert!(status.status.success());
+
+        assert!(!CliGitHandler::staged_file_has_previous_version(repo_path, "weather-log.txt").unwrap());
     }
 
     #[test]

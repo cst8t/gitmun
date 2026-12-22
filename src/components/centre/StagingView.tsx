@@ -20,6 +20,7 @@ import type {
 } from "../../types";
 import { getNumstat, openSettingsWindow } from "../../api/commands";
 import { buildFileTree, descendantFilePaths, type FileTreeDirectoryNode, type VisibleFileTreeRow, visibleFileTreeRows } from "../../utils/fileTree";
+import { isNewFileStatus } from "../../utils/fileStatus";
 import { ChevDownIcon, ChevRightIcon, FolderIcon } from "../icons";
 
 type StagingViewProps = {
@@ -903,6 +904,9 @@ export function StagingView({
 
     const f = row.node.file;
     const isSubmoduleGitlink = f.kind === "submodule";
+    const hasNoPreviousVersion = isStaged
+      ? isNewFileStatus(f.status)
+      : f.status.toLowerCase() === "new";
     return (
       <div key={`${section}:${f.path}`} className="staging__row-anim">
         <FileRow
@@ -917,7 +921,7 @@ export function StagingView({
           depth={row.depth}
           onToggleChecked={() => isStaged ? toggleStaged(f.path) : toggleUnstaged(f.path)}
           onSelect={() => onFileSelect(f.path, isStaged)}
-          onDoubleClick={isSubmoduleGitlink ? undefined : () => {
+          onDoubleClick={isSubmoduleGitlink || hasNoPreviousVersion ? undefined : () => {
             if (!aiResolvingPath) onExternalDiff(f.path, isStaged);
           }}
           onStage={isStaged ? undefined : () => onStageFile(f.path)}

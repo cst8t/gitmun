@@ -86,6 +86,7 @@ import type { PlatformType } from "../hooks/usePlatform";
 import type { ToastType } from "../hooks/useToast";
 import { getRemoteActionState, splitUpstreamRef } from "../utils/remoteActionState";
 import { displayNameForRepoPath } from "../utils/repoDisplayName";
+import { isNewFileStatus } from "../utils/fileStatus";
 import {AiConflictProposalDialog, AiWritingDialog, useAiConflictResolution} from "../features/ai";
 
 // Tracks whether the no-diff-tool warning has already been shown this session
@@ -140,6 +141,7 @@ function getFileName(path: string): string {
 }
 
 const BUNDLED_GIT_EXTERNAL_TOOL_ERROR = "GITMUN_BUNDLED_GIT_EXTERNAL_TOOL_UNSUPPORTED::";
+const DIFF_NO_PREVIOUS_VERSION = "GITMUN_ERROR_DIFF_NO_PREVIOUS_VERSION";
 const UNMERGED_BRANCH_DELETE_ERROR = "GITMUN_ERROR_UNMERGED_BRANCH_DELETE";
 const PATCH_EXPORT_NO_CHANGES = "GITMUN_ERROR_PATCH_EXPORT_NO_CHANGES";
 const PATCH_EXPORT_NO_COMMITS_SELECTED = "GITMUN_ERROR_PATCH_EXPORT_NO_COMMITS_SELECTED";
@@ -160,6 +162,7 @@ const PATCH_IMPORT_MESSAGE_CODES = [
 
 function localiseExternalToolError(error: unknown, t: TFunction<"projectView">): string {
   const message = String(error);
+  if (message.includes(DIFF_NO_PREVIOUS_VERSION)) return t("toast.diffNoPreviousVersion");
   const markerIndex = message.indexOf(BUNDLED_GIT_EXTERNAL_TOOL_ERROR);
   if (markerIndex === -1) {
     return message;
@@ -1526,13 +1529,18 @@ export function ProjectView({
     } catch (e) { showToast(localiseExternalToolError(e, t), "error"); }
   }, [repoPath, selectedCommitHash, showToast, t]);
 
+  const selectedFileIsNew = !!selectedFile && !selectedFileStaged
+    ? unversionedFiles.includes(selectedFile)
+    : !!selectedFile && status?.stagedFiles.some(file =>
+      file.path === selectedFile && isNewFileStatus(file.status),
+    );
   const handleCompareCurrentFile = useCallback(async () => {
-    if (!repoPath || !selectedFile || selectedSubmodule) return;
+    if (!repoPath || !selectedFile || selectedSubmodule || selectedFileIsNew) return;
     try {
       const result = await api.openWorkingTreeDiff(repoPath, selectedFile, selectedFileStaged);
       showToast(result.message || t("toast.openedDiffFor", { file: getFileName(selectedFile) }));
     } catch (e) { showToast(localiseExternalToolError(e, t), "error"); }
-  }, [repoPath, selectedFile, selectedFileStaged, showToast, t]);
+  }, [repoPath, selectedFile, selectedSubmodule, selectedFileStaged, selectedFileIsNew, showToast, t]);
 
   const stashBeforeBranchSwitch = useCallback(async (targetRef: string): Promise<{ proceed: boolean; stashedRef: string | null }> => {
     if (!repoPath || !hasWorkingTreeChanges) {
@@ -2485,7 +2493,6 @@ export function ProjectView({
   const compareCurrentFileLabel = repoDiffToolName
     ? t("labels.compareInTool", { tool: repoDiffToolName })
     : t("labels.compareInDiffTool");
-
   const handleShowLogSearch = useCallback(() => setCentreTab("log"), []);
   useProjectKeyboardShortcuts({
     platform,
@@ -2936,6 +2943,10 @@ export function ProjectView({
                   commitFiles={commitFiles}
                   commitFilesLoading={commitFilesLoading}
                   compareCurrentFileLabel={compareCurrentFileLabel}
+                  compareCurrentFileDisabled={selectedFileIsNew}
+                  compareCurrentFileTitle={selectedFileIsNew
+                    ? t("toolbar.newFileNoDiff", { ns: "diffPanel" })
+                    : undefined}
                   onCompareCurrentFile={handleCompareCurrentFile}
                   onOpenCommitFileDiff={handleOpenCommitFileDiff}
                   onSelectCommit={setSelectedCommitHash}

@@ -148,6 +148,8 @@ type DiffPanelProps = {
   commitFiles: CommitFileItem[];
   commitFilesLoading: boolean;
   compareCurrentFileLabel: string;
+  compareCurrentFileDisabled?: boolean;
+  compareCurrentFileTitle?: string;
   onCompareCurrentFile: () => void;
   onOpenCommitFileDiff: (filePath: string) => void;
   onSelectCommit?: (hash: string) => void;
@@ -174,6 +176,8 @@ export function DiffPanel({
   commitFiles,
   commitFilesLoading,
   compareCurrentFileLabel,
+  compareCurrentFileDisabled = false,
+  compareCurrentFileTitle,
   onCompareCurrentFile,
   onOpenCommitFileDiff,
   onSelectCommit,
@@ -312,8 +316,8 @@ export function DiffPanel({
             <button
               className="diff-panel__view-btn"
               onClick={onCompareCurrentFile}
-              disabled={!selectedFile}
-              title={selectedFile ? compareCurrentFileLabel : t("toolbar.selectFileFirst")}
+              disabled={!selectedFile || compareCurrentFileDisabled}
+              title={compareCurrentFileTitle ?? (selectedFile ? compareCurrentFileLabel : t("toolbar.selectFileFirst"))}
             >
               {compareCurrentFileLabel}
             </button>

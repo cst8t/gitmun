@@ -576,6 +576,25 @@ describe("StagingView file tree", () => {
     expect(onExternalDiff).toHaveBeenCalledWith("src/App.tsx", false);
   });
 
+  it("does not open an external diff for a file with no previous version on double-click", () => {
+    const onFileSelect = vi.fn();
+    const onExternalDiff = vi.fn();
+    renderStagingView({
+      stagedFiles: [{ ...file("src/Staged.tsx"), status: "A " }],
+      unstagedFiles: [{ ...file("src/Unstaged.tsx"), status: "AM" }],
+      unversionedFiles: ["src/Untracked.tsx"],
+      onFileSelect,
+      onExternalDiff,
+    });
+
+    fireEvent.doubleClick(screen.getByText("Staged.tsx"));
+    fireEvent.doubleClick(screen.getByText("Untracked.tsx"));
+    fireEvent.doubleClick(screen.getByText("Unstaged.tsx"));
+
+    expect(onExternalDiff).toHaveBeenCalledTimes(1);
+    expect(onExternalDiff).toHaveBeenCalledWith("src/Unstaged.tsx", false);
+  });
+
   it("keeps staged and unstaged folder expansion independent", () => {
     renderStagingView({
       stagedFiles: [file("src/Staged.tsx")],
