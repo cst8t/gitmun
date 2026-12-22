@@ -150,44 +150,21 @@ pub fn load_or_create_theme_bundle(app: &tauri::AppHandle) -> ThemeBundle {
     ThemeBundle { light, dark }
 }
 
-pub fn background_colour_for_theme_mode(
-    app: &tauri::AppHandle,
-    theme_mode: &ThemeMode,
-    system_theme: Theme,
-) -> Color {
+pub fn theme_for_mode(app: &tauri::AppHandle, mode: &ThemeMode, system: Theme) -> ThemeDefinition {
     let bundle = load_or_create_theme_bundle(app);
-    let theme = match theme_mode {
-        ThemeMode::Light => &bundle.light,
-        ThemeMode::Dark => &bundle.dark,
-        ThemeMode::System => match system_theme {
-            Theme::Light => &bundle.light,
-            _ => &bundle.dark,
-        },
-    };
+    match mode {
+        ThemeMode::Light => bundle.light,
+        ThemeMode::Dark => bundle.dark,
+        ThemeMode::System if system == Theme::Light => bundle.light,
+        ThemeMode::System => bundle.dark,
+    }
+}
 
+pub fn background_colour(theme: &ThemeDefinition) -> Color {
     parse_hex_colour(&theme.background.base).unwrap_or(match theme.mode.as_str() {
         "light" => Color(236, 239, 243, 255),
         _ => Color(15, 17, 23, 255),
     })
-}
-
-pub fn css_variables_for_theme_name(app: &tauri::AppHandle, theme_name: &str) -> String {
-    let bundle = load_or_create_theme_bundle(app);
-    let theme = if theme_name == "light" {
-        &bundle.light
-    } else {
-        &bundle.dark
-    };
-    css_variables(theme)
-}
-
-pub fn background_value_for_theme_name(app: &tauri::AppHandle, theme_name: &str) -> String {
-    let bundle = load_or_create_theme_bundle(app);
-    if theme_name == "light" {
-        bundle.light.background.base
-    } else {
-        bundle.dark.background.base
-    }
 }
 
 pub fn css_variables(theme: &ThemeDefinition) -> String {

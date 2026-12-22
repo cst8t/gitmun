@@ -2,7 +2,6 @@ import {useCallback, useState} from "react";
 import {useTranslation} from "react-i18next";
 import * as api from "../api/commands";
 import type {LongRunningOperation, StagingOperationKind} from "../types";
-import type {ResultLogEntry} from "../utils/resultLog";
 import {appendResultLog} from "../utils/resultLog";
 import type {ToastType} from "./useToast";
 
@@ -10,7 +9,7 @@ type UseStagingOperationsOptions = {
   repoPath: string | null;
   confirmRevert: boolean;
   onSetConfirmRevert: (confirmRevert: boolean) => void;
-  refreshStatus: () => Promise<void>;
+  refreshStatus: (options?: {throwOnError?: boolean}) => Promise<void>;
   showToast: (message: string, type?: ToastType) => void;
   startOperation: (kind: StagingOperationKind, count?: number) => LongRunningOperation | null;
   finishOperation: (operation: LongRunningOperation) => void;
@@ -103,26 +102,27 @@ export function useStagingOperations({
   }, [repoPath, refreshStatus, runStagingOperation, showToast, t]);
 
   const revertFiles = useCallback(async (paths: string[]) => {
-    if (!repoPath) return;
-    try {
-      let backendUsed: ResultLogEntry["backend"] = "unknown";
-      for (const path of paths) {
-        const result = await api.discardFile(repoPath, path);
-        backendUsed = result.backendUsed;
+    if (!repoPath || paths.length === 0) return;
+    await runStagingOperation("revert", paths.length, async () => {
+      try {
+        const result = await api.discardFiles(repoPath, paths);
+        showToast(t("toast.revertedFiles", {count: paths.length, file: getFileName(paths[0])}), "error");
+        appendResultLog("info", t("log.revertedFiles", {count: paths.length, path: paths[0]}), result.backendUsed);
+      } catch (error) {
+        const message = String(error).includes("GITMUN_DISCARD_UNSAFE")
+          ? t("toast.revertUnsafe")
+          : t("toast.revertFailed");
+        showToast(message, "error");
+        appendResultLog("error", t("log.revertFailed", {message}), "unknown");
+      } finally {
+        try {
+          await refreshStatus({throwOnError: true});
+        } catch {
+          showToast(t("toast.revertRefreshFailed"), "error");
+        }
       }
-      if (paths.length === 1) {
-        showToast(t("toast.revertedFiles", {count: 1, file: getFileName(paths[0])}), "error");
-        appendResultLog("info", t("log.revertedFiles", {count: 1, path: paths[0]}), backendUsed);
-      } else {
-        showToast(t("toast.revertedFiles", {count: paths.length}), "error");
-        appendResultLog("info", t("log.revertedFiles", {count: paths.length}), backendUsed);
-      }
-      await refreshStatus();
-    } catch (error) {
-      showToast(String(error), "error");
-      appendResultLog("error", t("log.revertFailed", {message: String(error)}), "unknown");
-    }
-  }, [repoPath, refreshStatus, showToast, t]);
+    });
+  }, [repoPath, refreshStatus, runStagingOperation, showToast, t]);
 
   const discardFile = useCallback((path: string) => {
     if (confirmRevert) {

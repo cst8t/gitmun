@@ -112,7 +112,6 @@ export {
     getAiRepositoryPolicy,
     getAiUsageHistory,
     getAiConflictContextPreview,
-    getAiConflictEligibility,
     grantAiConsent,
     regenerateAiConflictRegions,
     resolveConflictWithAi,
@@ -291,6 +290,10 @@ export function unstageHunk(repoPath: string, filePath: string, hunkIndex: numbe
 
 export function discardFile(repoPath: string, filePath: string): Promise<OperationResult> {
     return invoke<OperationResult>("discard_file", {request: {repoPath, filePath}});
+}
+
+export function discardFiles(repoPath: string, files: string[]): Promise<OperationResult> {
+    return invoke<OperationResult>("discard_files", {request: {repoPath, files}});
 }
 
 export function submoduleInit(request: SubmoduleActionRequest): Promise<OperationResult> {
@@ -480,6 +483,10 @@ export type ResetMode = "soft" | "mixed" | "hard";
 
 export function resetTo(repoPath: string, target: string, mode: ResetMode): Promise<OperationResult> {
     return invoke<OperationResult>("reset", {request: {repoPath, target, mode}});
+}
+
+export function conflictMarkResolved(repoPath: string, filePath: string): Promise<OperationResult> {
+    return invoke<OperationResult>("conflict_mark_resolved", {request: {repoPath, filePath}});
 }
 
 export function conflictAcceptTheirs(repoPath: string, filePath: string): Promise<OperationResult> {
@@ -741,6 +748,12 @@ export function getSystemThemeHint(): Promise<string> {
 
 export function watchRepo(repoPath: string): Promise<void> {
     return invoke<void>("watch_repo", {repoPath});
+}
+
+export type RepoChange = {repoPath: string; generation: number; requiresFullRefresh: boolean; indexOnly: boolean};
+
+export function repoChangeGeneration(repoPath: string): Promise<number | null> {
+    return invoke<number | null>("repo_change_generation", {repoPath});
 }
 
 export function unwatchRepo(): Promise<void> {

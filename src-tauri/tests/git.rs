@@ -626,6 +626,126 @@ fn repo_with_merge_tool_conflict(tool_command: &str) -> TempDir {
 }
 
 #[test]
+fn manual_conflict_missing_side_does_not_stage_delete_modify_conflict() {
+    let dir = init_repo();
+    let repo = dir.path();
+    write_file(repo, "report.txt", "base");
+    git(repo, &["add", "report.txt"]);
+    git(repo, &["commit", "-m", "base"]);
+    git(repo, &["switch", "-c", "change"]);
+    write_file(repo, "report.txt", "changed");
+    git(repo, &["commit", "-am", "change"]);
+    git(repo, &["switch", "main"]);
+    git(repo, &["rm", "report.txt"]);
+    git(repo, &["commit", "-m", "delete"]);
+    let merge = Command::new("git").current_dir(repo).args(["merge", "change"]).output().unwrap();
+    assert_eq!(merge.status.code(), Some(1));
+    let request = file_request(&dir, "report.txt");
+    assert!(handler().conflict_accept_ours(&request).is_err());
+    assert!(!git_stdout(repo, &["ls-files", "--unmerged", "--", "report.txt"]).is_empty());
+    handler().conflict_accept_theirs(&request).expect("accept changed version");
+    assert_eq!(read_file(repo, "report.txt"), "changed");
+}
+
+#[test]
+fn manual_conflict_actions_handle_binary_and_missing_stage() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    for (stage, action, succeeds) in [(2, "ours", true), (3, "theirs", true), (2, "theirs", false)] {
+        let dir = init_repo();
+        let path = "binary [é].dat";
+        fs::write(dir.path().join(path), [0, 1, 2, 255]).unwrap();
+        let output = Command::new("git").current_dir(dir.path())
+            .args(["hash-object", "-w", path]).output().unwrap();
+        assert!(output.status.success());
+        let hash = String::from_utf8(output.stdout).unwrap();
+        let mut child = Command::new("git").current_dir(dir.path())
+            .args(["update-index", "--index-info"]).stdin(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "100644 {} {stage}\t{path}", hash.trim()).unwrap();
+        assert!(child.wait().unwrap().success());
+        let request = file_request(&dir, path);
+        let result = if action == "ours" { handler().conflict_accept_ours(&request) }
+            else { handler().conflict_accept_theirs(&request) };
+        assert_eq!(result.is_ok(), succeeds);
+        assert_eq!(fs::read(dir.path().join(path)).unwrap(), [0, 1, 2, 255]);
+        let unmerged = git_stdout(dir.path(), &["ls-files", "--unmerged", "--", path]);
+        assert_eq!(unmerged.is_empty(), succeeds);
+    }
+}
+
+#[test]
+fn manual_conflict_actions_follow_git_stages_during_replay() {
+    for args in [
+        ["rebase", "report-update"],
+        ["cherry-pick", "report-update"],
+        ["revert", "report-update"],
+    ] {
+        for ours in [true, false] {
+            let dir = repo_with_merge_tool_conflict("true");
+            let repo = dir.path();
+            git(repo, &["merge", "--abort"]);
+            let output = Command::new("git").current_dir(repo).args(args).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            let path = "report conflict.txt";
+            let stage = if ours { 2 } else { 3 };
+            let expected = git_stdout(repo, &["show", &format!(":{stage}:{path}")]);
+            let request = file_request(&dir, path);
+            if ours {
+                handler().conflict_accept_ours(&request).unwrap();
+            } else {
+                handler().conflict_accept_theirs(&request).unwrap();
+            }
+            assert_eq!(git_stdout(repo, &["show", &format!(":{path}")]), expected);
+        }
+    }
+}
+
+#[test]
+fn manual_conflict_actions_leave_a_locked_index_unmerged() {
+    let dir = repo_with_merge_tool_conflict("true");
+    let repo = dir.path();
+    let before = git_stdout(repo, &["ls-files", "-u"]);
+    write_file(repo, ".git/index.lock", "another writer");
+    let request = file_request(&dir, "report conflict.txt");
+    assert!(handler().conflict_mark_resolved(&request).is_err());
+    assert_eq!(git_stdout(repo, &["ls-files", "-u"]), before);
+    assert_eq!(read_file(repo, ".git/index.lock"), "another writer");
+}
+
+#[test]
+fn manual_conflict_actions_recheck_external_staging() {
+    let dir = repo_with_merge_tool_conflict("true");
+    let path = "report conflict.txt";
+    let request = file_request(&dir, path);
+    write_file(dir.path(), path, "external resolution");
+    git(dir.path(), &["add", "--", path]);
+    write_file(dir.path(), path, "new work");
+    let error = handler().conflict_accept_theirs(&request).unwrap_err();
+    assert!(error.to_string().contains("GITMUN_CONFLICT_NOT_UNMERGED"));
+    assert_eq!(read_file(dir.path(), path), "new work");
+    assert_eq!(
+        git_stdout(dir.path(), &["show", ":report conflict.txt"]),
+        "external resolution"
+    );
+}
+
+#[test]
+fn manual_conflict_actions_require_exact_unmerged_path() {
+    for action in ["ours", "theirs", "resolved"] {
+        let dir = repo_with_merge_tool_conflict("true");
+        let request = file_request(&dir, "report conflict.txt");
+        match action {
+            "ours" => handler().conflict_accept_ours(&request),
+            "theirs" => handler().conflict_accept_theirs(&request),
+            _ => handler().conflict_mark_resolved(&request),
+        }.expect("resolve conflict");
+        let error = handler().conflict_mark_resolved(&request).unwrap_err();
+        assert!(error.to_string().contains("GITMUN_CONFLICT_NOT_UNMERGED"));
+    }
+}
+
+#[test]
 fn open_merge_tool_reports_failure_and_preserves_conflict() {
     let dir = repo_with_merge_tool_conflict("echo merge-tool-launch-failed >&2; exit 1");
     let content_before = read_file(dir.path(), "report conflict.txt");
@@ -1518,6 +1638,288 @@ fn discard_file_does_not_remove_clean_tracked_directory() {
     assert!(dir.path().join("tracked/file.txt").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn discard_files_uses_literal_paths_from_status() {
+    let dir = init_repo();
+    let repo = dir.path();
+    let names = [" report -> notes ", "line\nbreak", ":(glob)*", "notes"];
+    for path in names {
+        write_file(repo, path, "original");
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add notes"]);
+    for path in names {
+        write_file(repo, path, "changed");
+    }
+    let status = handler().get_repo_status(&repo_request(&dir)).unwrap();
+    let files: Vec<_> = status
+        .changed_files
+        .into_iter()
+        .map(|file| file.path)
+        .filter(|path| path != "notes")
+        .collect();
+    assert_eq!(files.len(), 3);
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: repo.to_str().unwrap().to_string(),
+            files,
+        })
+        .unwrap();
+    assert_eq!(read_file(repo, "notes"), "changed");
+    for path in &names[..3] {
+        assert_eq!(read_file(repo, path), "original");
+    }
+}
+
+#[test]
+fn discard_files_rejects_nested_repositories_and_overlapping_paths() {
+    let dir = init_repo();
+    let repo = dir.path();
+    write_file(repo, "keep.txt", "keep");
+    fs::create_dir_all(repo.join("reports/nested")).unwrap();
+    write_file(repo, "reports/data.txt", "keep");
+    git(&repo.join("reports/nested"), &["init"]);
+    for paths in [
+        vec!["keep.txt", "reports"],
+        vec!["reports", "reports/data.txt"],
+    ] {
+        assert!(
+            handler()
+                .discard_files(&StageFilesRequest {
+                    repo_path: repo.to_str().unwrap().to_string(),
+                    files: paths.into_iter().map(String::from).collect(),
+                })
+                .is_err()
+        );
+        assert_eq!(read_file(repo, "keep.txt"), "keep");
+        assert_eq!(read_file(repo, "reports/data.txt"), "keep");
+    }
+}
+
+#[test]
+fn discard_files_preserves_index_and_unselected_changes() {
+    let dir = init_repo();
+    let repo = dir.path();
+    let unusual = "report [draft] é.txt";
+    for path in ["partly-staged.txt", "deleted.txt", unusual, "untouched.txt"] {
+        write_file(repo, path, "original");
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add reports"]);
+    write_file(repo, "partly-staged.txt", "staged");
+    git(repo, &["add", "partly-staged.txt"]);
+    write_file(repo, "partly-staged.txt", "working");
+    fs::remove_file(repo.join("deleted.txt")).expect("delete tracked file");
+    write_file(repo, unusual, "working");
+    write_file(repo, "untouched.txt", "keep this change");
+    write_file(repo, "untracked.txt", "remove this file");
+    let index_before = git_stdout(repo, &["write-tree"]);
+
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: repo.to_str().unwrap().to_string(),
+            files: [
+                "partly-staged.txt",
+                "deleted.txt",
+                unusual,
+                "untracked.txt",
+                unusual,
+            ]
+            .iter()
+            .map(|path| path.to_string())
+            .collect(),
+        })
+        .expect("discard files");
+
+    assert_eq!(read_file(repo, "partly-staged.txt"), "staged");
+    assert_eq!(read_file(repo, "deleted.txt"), "original");
+    assert_eq!(read_file(repo, unusual), "original");
+    assert_eq!(read_file(repo, "untouched.txt"), "keep this change");
+    assert!(!repo.join("untracked.txt").exists());
+    assert_eq!(git_stdout(repo, &["write-tree"]), index_before);
+
+    write_file(repo, "partly-staged.txt", "another edit");
+    gix_handler()
+        .discard_file(&file_request(&dir, "partly-staged.txt"))
+        .expect("discard a single partially staged file");
+    assert_eq!(read_file(repo, "partly-staged.txt"), "staged");
+    assert_eq!(read_file(repo, "untouched.txt"), "keep this change");
+    assert_eq!(git_stdout(repo, &["write-tree"]), index_before);
+}
+
+#[test]
+fn gix_discard_files_restores_multiple_inspection_batches() {
+    let dir = init_repo();
+    let repo = dir.path();
+    let files: Vec<_> = (0..500)
+        .map(|i| format!("monthly-shipping-report-for-the-northern-harbour-{i}.txt"))
+        .collect();
+    for path in &files {
+        write_file(repo, path, "original");
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-qm", "add reports"]);
+    for path in &files {
+        write_file(repo, path, "changed");
+    }
+    GixGitHandler::new()
+        .discard_files(&StageFilesRequest {
+            repo_path: repo.to_str().unwrap().to_string(),
+            files,
+        })
+        .expect("discard all batches");
+    git(repo, &["diff", "--quiet"]);
+}
+
+#[test]
+fn discard_files_restores_index_in_unborn_repository() {
+    let dir = init_unborn_repo();
+    write_file(dir.path(), "new-report.txt", "staged");
+    git(dir.path(), &["add", "new-report.txt"]);
+    write_file(dir.path(), "new-report.txt", "working");
+
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: dir.path().to_str().unwrap().to_string(),
+            files: vec!["new-report.txt".to_string()],
+        })
+        .expect("discard files in unborn repository");
+
+    assert_eq!(read_file(dir.path(), "new-report.txt"), "staged");
+    assert_eq!(
+        git_stdout(dir.path(), &["show", ":new-report.txt"]),
+        "staged"
+    );
+}
+
+#[test]
+fn discard_files_rejects_mixed_directory_before_modifying_selection() {
+    let dir = init_repo();
+    let repo = dir.path();
+    fs::create_dir(repo.join("reports")).expect("create directory");
+    write_file(repo, "reports/tracked.txt", "original");
+    write_file(repo, "selected.txt", "original");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add reports"]);
+    write_file(repo, "reports/tracked.txt", "working");
+    write_file(repo, "reports/untracked.txt", "keep");
+    write_file(repo, "selected.txt", "working");
+
+    let result = handler().discard_files(&StageFilesRequest {
+        repo_path: repo.to_str().unwrap().to_string(),
+        files: vec!["selected.txt".to_string(), "reports".to_string()],
+    });
+
+    assert!(result.is_err());
+    assert_eq!(read_file(repo, "selected.txt"), "working");
+    assert_eq!(read_file(repo, "reports/tracked.txt"), "working");
+    assert_eq!(read_file(repo, "reports/untracked.txt"), "keep");
+}
+
+#[test]
+fn discard_files_removes_explicit_untracked_and_ignored_directories() {
+    let dir = init_repo();
+    let repo = dir.path();
+    write_file(repo, ".gitignore", "generated/\n");
+    git(repo, &["add", ".gitignore"]);
+    git(repo, &["commit", "-m", "ignore generated reports"]);
+    for path in ["generated", "untracked"] {
+        fs::create_dir(repo.join(path)).expect("create directory");
+        write_file(repo, &format!("{path}/report.txt"), "remove");
+    }
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: repo.to_str().unwrap().to_string(),
+            files: vec!["generated".to_string(), "untracked".to_string()],
+        })
+        .expect("discard directories");
+    assert!(!repo.join("generated").exists());
+    assert!(!repo.join("untracked").exists());
+}
+
+#[test]
+fn discard_files_restores_tracked_directory() {
+    let dir = init_repo();
+    let repo = dir.path();
+    fs::create_dir(repo.join("reports")).expect("create directory");
+    write_file(repo, "reports/one.txt", "one");
+    write_file(repo, "reports/two.txt", "two");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add reports"]);
+    write_file(repo, "reports/one.txt", "changed");
+    fs::remove_file(repo.join("reports/two.txt")).expect("delete report");
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: repo.to_str().unwrap().to_string(),
+            files: vec!["reports".to_string()],
+        })
+        .expect("discard tracked directory");
+    assert_eq!(read_file(repo, "reports/one.txt"), "one");
+    assert_eq!(read_file(repo, "reports/two.txt"), "two");
+}
+
+#[cfg(unix)]
+#[test]
+fn discard_files_removes_untracked_symlink_without_following_it() {
+    use std::os::unix::fs::symlink;
+    let dir = init_repo();
+    let outside = TempDir::new().expect("create outside directory");
+    write_file(outside.path(), "keep.txt", "keep");
+    symlink(outside.path(), dir.path().join("outside")).expect("create symlink");
+    handler()
+        .discard_files(&StageFilesRequest {
+            repo_path: dir.path().to_str().unwrap().to_string(),
+            files: vec!["outside".to_string()],
+        })
+        .expect("discard symlink");
+    assert!(!dir.path().join("outside").exists());
+    assert_eq!(read_file(outside.path(), "keep.txt"), "keep");
+}
+
+#[test]
+fn discard_files_rejects_unsafe_path_before_modifying_selection() {
+    let dir = init_repo();
+    write_file(dir.path(), "selected.txt", "keep");
+    for path in ["../outside", ".git/config", "", "/absolute/path"] {
+        let result = handler().discard_files(&StageFilesRequest {
+            repo_path: dir.path().to_str().unwrap().to_string(),
+            files: vec!["selected.txt".to_string(), path.to_string()],
+        });
+        assert!(result.is_err(), "accepted unsafe path {path:?}");
+        assert_eq!(read_file(dir.path(), "selected.txt"), "keep");
+    }
+}
+
+#[test]
+fn discard_files_rejects_submodule_before_modifying_selection() {
+    let (dir, _submodule) = repo_with_submodule();
+    write_file(dir.path(), "selected.txt", "untracked");
+    let result = handler().discard_files(&StageFilesRequest {
+        repo_path: dir.path().to_str().unwrap().to_string(),
+        files: vec!["selected.txt".to_string(), "deps/lib".to_string()],
+    });
+    assert!(result.is_err());
+    assert!(dir.path().join("selected.txt").exists());
+    assert!(dir.path().join("deps/lib/lib.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn discard_files_rejects_symlink_parent_escape() {
+    use std::os::unix::fs::symlink;
+    let dir = init_repo();
+    let outside = TempDir::new().expect("create outside directory");
+    write_file(outside.path(), "keep.txt", "keep");
+    symlink(outside.path(), dir.path().join("outside")).expect("create symlink");
+    let result = handler().discard_files(&StageFilesRequest {
+        repo_path: dir.path().to_str().unwrap().to_string(),
+        files: vec!["outside/keep.txt".to_string()],
+    });
+    assert!(result.is_err());
+    assert_eq!(read_file(outside.path(), "keep.txt"), "keep");
+}
+
 #[test]
 fn stage_files_moves_file_to_staged() {
     let dir = init_repo();
@@ -1936,7 +2338,7 @@ fn gix_status_detects_staged_submodule_change() {
 }
 
 #[test]
-fn gix_status_detects_untracked_submodule_change() {
+fn status_detects_untracked_submodule_change() {
     let (parent, _submodule) = repo_with_submodule();
     write_file(
         &parent.path().join("deps/lib"),
@@ -1944,12 +2346,115 @@ fn gix_status_detects_untracked_submodule_change() {
         "untracked",
     );
 
-    let status = gix_handler()
-        .get_repo_status(&repo_request(&parent))
-        .expect("gix get_repo_status");
+    for status in [
+        handler().get_repo_status(&repo_request(&parent)).unwrap(),
+        gix_handler()
+            .get_repo_status(&repo_request(&parent))
+            .unwrap(),
+    ] {
+        assert_eq!(status.submodules[0].state, SubmoduleState::Dirty);
+        assert!(status.submodules[0].dirty);
+    }
+}
 
-    assert_eq!(status.submodules[0].state, SubmoduleState::Dirty);
-    assert!(status.submodules[0].dirty);
+#[test]
+fn submodule_status_preserves_tracking_and_detached_heads_with_unusual_paths() {
+    let parent = init_unborn_repo();
+    let source = init_submodule_source();
+    let path = "deps/field notes [é]";
+    git(
+        parent.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source.path().to_str().unwrap(),
+            path,
+        ],
+    );
+    for detached in [false, true] {
+        if detached {
+            git(&parent.path().join(path), &["switch", "--detach"]);
+        }
+        for status in [
+            handler().get_repo_status(&repo_request(&parent)).unwrap(),
+            gix_handler()
+                .get_repo_status(&repo_request(&parent))
+                .unwrap(),
+        ] {
+            assert_eq!(status.submodules.len(), 1);
+            let module = &status.submodules[0];
+            assert_eq!(module.path, path);
+            assert!(module.staged_gitlink);
+            assert_eq!(module.parent_head_commit, None);
+            assert_eq!(
+                module.current_branch.as_deref(),
+                (!detached).then_some("main")
+            );
+            assert_eq!(
+                module.upstream_branch.as_deref(),
+                (!detached).then_some("origin/main")
+            );
+            assert_eq!(module.expected_commit, module.checked_out_commit);
+        }
+    }
+}
+
+#[test]
+fn submodule_status_reads_linked_worktree_index() {
+    let (parent, _source) = repo_with_submodule();
+    let worktrees = TempDir::new().unwrap();
+    let linked = worktrees.path().join("linked");
+    git(
+        parent.path(),
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let request = RepoRequest {
+        repo_path: linked.to_str().unwrap().to_string(),
+    };
+    for status in [
+        handler().get_repo_status(&request).unwrap(),
+        gix_handler().get_repo_status(&request).unwrap(),
+    ] {
+        assert_eq!(status.submodules.len(), 1);
+        let module = &status.submodules[0];
+        assert_eq!(module.state, SubmoduleState::Uninitialised);
+        assert_eq!(module.expected_commit, module.parent_head_commit);
+        assert!(!module.initialised);
+    }
+}
+
+#[test]
+fn submodule_status_keeps_conflicts_known_only_to_the_index() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let parent = init_repo();
+    let head = git_stdout(parent.path(), &["rev-parse", "HEAD"]);
+    let mut command = Command::new("git")
+        .current_dir(parent.path())
+        .args(["update-index", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(command.stdin.take().unwrap(), "160000 {head} 2\tdeps/lib").unwrap();
+    assert!(command.wait().unwrap().success());
+    for status in [
+        handler().get_repo_status(&repo_request(&parent)).unwrap(),
+        gix_handler()
+            .get_repo_status(&repo_request(&parent))
+            .unwrap(),
+    ] {
+        assert_eq!(status.submodules[0].state, SubmoduleState::Conflict);
+        assert_eq!(status.submodules[0].path, "deps/lib");
+        assert!(
+            status
+                .conflicted_files
+                .iter()
+                .any(|file| file.path == "deps/lib")
+        );
+    }
 }
 
 #[test]
@@ -6026,5 +6531,251 @@ fn quick_pull_stops_when_dirty_submodule_cannot_be_stashed() {
     assert_eq!(
         read_file(&local.path().join("module"), "tracked.txt"),
         "dirty\n"
+    );
+}
+
+#[test]
+fn status_keeps_file_line_counts_with_dirty_and_staged_submodules() {
+    let (parent, _source) = repo_with_submodule();
+    let repo = parent.path();
+    let report = "report [é] notes.txt";
+    write_file(repo, report, "first\nsecond\nthird\n");
+    write_file(repo, "removed.txt", "remove me\n");
+    fs::write(repo.join("binary.dat"), [0, 1, 2]).unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add ordinary files"]);
+    write_file(repo, report, "first\nstaged replacement\nthird\n");
+    git(repo, &["--literal-pathspecs", "add", report]);
+    write_file(repo, report, "first\nstaged replacement\nthird\nnew line\n");
+    fs::remove_file(repo.join("removed.txt")).unwrap();
+    fs::write(repo.join("binary.dat"), [0, 3, 4]).unwrap();
+    advance_submodule(repo, "new gitlink");
+    git(repo, &["add", "deps/lib"]);
+    write_file(&repo.join("deps/lib"), "local-notes.txt", "untracked\n");
+
+    for status in [
+        handler().get_repo_status(&repo_request(&parent)).unwrap(),
+        gix_handler()
+            .get_repo_status(&repo_request(&parent))
+            .unwrap(),
+    ] {
+        let changed = status
+            .changed_files
+            .iter()
+            .find(|file| file.path == report)
+            .unwrap();
+        assert_eq!((changed.additions, changed.deletions), (Some(1), Some(0)));
+        let staged = status
+            .staged_files
+            .iter()
+            .find(|file| file.path == report)
+            .unwrap();
+        assert_eq!((staged.additions, staged.deletions), (Some(1), Some(1)));
+        let deleted = status
+            .changed_files
+            .iter()
+            .find(|file| file.path == "removed.txt")
+            .unwrap();
+        assert_eq!((deleted.additions, deleted.deletions), (Some(0), Some(1)));
+        let binary = status
+            .changed_files
+            .iter()
+            .find(|file| file.path == "binary.dat")
+            .unwrap();
+        assert_eq!((binary.additions, binary.deletions), (Some(0), Some(0)));
+        let module = status
+            .submodules
+            .iter()
+            .find(|module| module.path == "deps/lib")
+            .unwrap();
+        assert!(module.dirty);
+        assert!(module.staged_gitlink);
+        assert!(
+            status
+                .staged_files
+                .iter()
+                .any(|file| file.path == "deps/lib" && file.kind == FileEntryKind::Submodule)
+        );
+        assert!(
+            status
+                .changed_files
+                .iter()
+                .all(|file| file.path != "deps/lib/local-notes.txt")
+        );
+    }
+}
+
+#[test]
+fn status_finds_head_and_index_gitlinks_when_gitmodules_is_missing() {
+    let (parent, _source) = repo_with_submodule();
+    let recorded = git_stdout(&parent.path().join("deps/lib"), &["rev-parse", "HEAD"]);
+    git(
+        parent.path(),
+        &["update-index", "--force-remove", "deps/lib"],
+    );
+    git(
+        parent.path(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{recorded},vendor/field notes [é]"),
+        ],
+    );
+    fs::remove_file(parent.path().join(".gitmodules")).unwrap();
+    git(parent.path(), &["add", "-u", ".gitmodules"]);
+    let cli = handler().get_repo_status(&repo_request(&parent)).unwrap();
+    let gix = gix_handler()
+        .get_repo_status(&repo_request(&parent))
+        .unwrap();
+    for status in [&cli, &gix] {
+        let old = status
+            .submodules
+            .iter()
+            .find(|module| module.path == "deps/lib")
+            .unwrap();
+        assert!(old.staged_gitlink);
+        assert_eq!(old.parent_head_commit.as_deref(), Some(recorded.as_str()));
+        assert_eq!(old.expected_commit, None);
+        let new = status
+            .submodules
+            .iter()
+            .find(|module| module.path == "vendor/field notes [é]")
+            .unwrap();
+        assert!(new.staged_gitlink);
+        assert_eq!(new.expected_commit.as_deref(), Some(recorded.as_str()));
+        assert_eq!(new.parent_head_commit, None);
+    }
+    let mut cli_modules: Vec<_> = cli
+        .submodules
+        .iter()
+        .map(|module| serde_json::to_value(module).unwrap())
+        .collect();
+    let mut gix_modules: Vec<_> = gix
+        .submodules
+        .iter()
+        .map(|module| serde_json::to_value(module).unwrap())
+        .collect();
+    cli_modules.sort_by_key(|module| module["path"].as_str().unwrap().to_owned());
+    gix_modules.sort_by_key(|module| module["path"].as_str().unwrap().to_owned());
+    assert_eq!(cli_modules, gix_modules);
+}
+
+#[cfg(unix)]
+#[test]
+fn status_keeps_line_counts_for_names_containing_tabs_and_newlines() {
+    let (parent, _source) = repo_with_submodule();
+    let repo = parent.path();
+    let paths = [" leading\tname.txt ", "report\nnew line.txt"];
+    for path in &paths {
+        write_file(repo, path, "before\n");
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "add unusual files"]);
+    for path in &paths {
+        write_file(repo, path, "after\nmore\n");
+    }
+    write_file(&repo.join("deps/lib"), "lib.txt", "dirty module\n");
+    for status in [
+        handler().get_repo_status(&repo_request(&parent)).unwrap(),
+        gix_handler()
+            .get_repo_status(&repo_request(&parent))
+            .unwrap(),
+    ] {
+        for path in &paths {
+            let file = status
+                .changed_files
+                .iter()
+                .find(|file| file.path == *path)
+                .unwrap();
+            assert_eq!(
+                (file.additions, file.deletions),
+                (Some(2), Some(1)),
+                "{path:?}"
+            );
+        }
+        assert!(status.submodules[0].dirty);
+    }
+}
+
+#[test]
+fn status_keeps_line_counts_for_staged_rename_with_dirty_submodule() {
+    let (parent, _source) = repo_with_submodule();
+    let repo = parent.path();
+    write_file(repo, "old report.txt", "one\ntwo\nthree\nfour\n");
+    git(repo, &["add", "old report.txt"]);
+    git(repo, &["commit", "-m", "add report"]);
+    git(repo, &["mv", "old report.txt", "new report [é].txt"]);
+    write_file(&repo.join("deps/lib"), "lib.txt", "dirty module\n");
+    for status in [
+        handler().get_repo_status(&repo_request(&parent)).unwrap(),
+        gix_handler()
+            .get_repo_status(&repo_request(&parent))
+            .unwrap(),
+    ] {
+        let file = status
+            .staged_files
+            .iter()
+            .find(|file| file.path == "new report [é].txt")
+            .unwrap();
+        assert_eq!((file.additions, file.deletions), (Some(0), Some(0)));
+        assert!(status.submodules[0].dirty);
+    }
+}
+
+#[test]
+fn linked_worktree_status_reads_its_staged_gitlinks() {
+    let (parent, _source) = repo_with_submodule();
+    let recorded = git_stdout(&parent.path().join("deps/lib"), &["rev-parse", "HEAD"]);
+    let worktrees = TempDir::new().unwrap();
+    let linked = worktrees.path().join("linked");
+    git(
+        parent.path(),
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    git(&linked, &["update-index", "--force-remove", "deps/lib"]);
+    git(
+        &linked,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{recorded},vendor/field notes [é]"),
+        ],
+    );
+    let request = RepoRequest {
+        repo_path: linked.to_str().unwrap().to_string(),
+    };
+    let cli = handler().get_repo_status(&request).unwrap();
+    let gix = gix_handler().get_repo_status(&request).unwrap();
+    for status in [&cli, &gix] {
+        let old = status
+            .submodules
+            .iter()
+            .find(|module| module.path == "deps/lib")
+            .unwrap();
+        assert!(old.staged_gitlink);
+        assert_eq!(old.parent_head_commit.as_deref(), Some(recorded.as_str()));
+        assert_eq!(old.expected_commit, None);
+        let new = status
+            .submodules
+            .iter()
+            .find(|module| module.path == "vendor/field notes [é]")
+            .unwrap();
+        assert!(new.staged_gitlink);
+        assert_eq!(new.expected_commit.as_deref(), Some(recorded.as_str()));
+        assert_eq!(new.parent_head_commit, None);
+    }
+    assert_eq!(
+        serde_json::to_value(&cli.submodules).unwrap(),
+        serde_json::to_value(&gix.submodules).unwrap()
+    );
+    let parent_status = handler().get_repo_status(&repo_request(&parent)).unwrap();
+    assert!(!parent_status.submodules[0].staged_gitlink);
+    assert!(
+        parent_status
+            .submodules
+            .iter()
+            .all(|module| module.path != "vendor/field notes [é]")
     );
 }
