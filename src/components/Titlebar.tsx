@@ -15,6 +15,7 @@ import { generatedAvatarColourIndex, generatedAvatarInitials } from "../utils/ge
 import "./Titlebar.css";
 
 type TitlebarProps = {
+  worktreeSwitcher?: React.ReactNode;
   platform: PlatformType;
   /** True when the OS provides native window decorations - hides drag region and window controls */
   native: boolean;
@@ -58,7 +59,7 @@ type TitlebarProps = {
 };
 
 export function Titlebar({
-  platform, native, repoPath, currentBranch, branches,
+  worktreeSwitcher, platform, native, repoPath, currentBranch, branches,
   repoDisplayName,
   identityName, identityAvatarUrl, recentRepos, searchQuery, searchInputRef,
   onSearchChange, onAboutClick, onSettingsClick, onIdentityClick, onCloneClick, onInitRepoClick, onOpenExistingClick,
@@ -174,6 +175,7 @@ export function Titlebar({
               {t("labels.copied")}
             </span>
           </div>
+          {worktreeSwitcher}
           {currentBranch && (
             <div
               className="titlebar__branch-pill"

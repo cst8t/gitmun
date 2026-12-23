@@ -1349,10 +1349,7 @@ fn start_repo_watch(
 ) -> Result<RepoWatch, String> {
     let git_dir = git::cli::resolve_git_dir(Path::new(&repo_path))
         .ok_or_else(|| "GITMUN_WATCH_UNAVAILABLE".to_string())?;
-    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
-        .ok()
-        .and_then(|path| git_dir.join(path.trim()).canonicalize().ok())
-        .unwrap_or_else(|| git_dir.clone());
+    let common_dir = git::cli::common_git_dir(&git_dir);
     let root = common_dir.clone();
     let git_dir_index = git_dir.join("index");
     let watched_path = repo_path.clone();
@@ -1903,6 +1900,9 @@ pub fn run() {
             commands::repo::push_changes,
             commands::repo::fetch_avatar,
             commands::branches::get_branches,
+            commands::branches::get_worktrees,
+            commands::branches::validate_worktree,
+            commands::branches::create_worktree,
             commands::branches::switch_branch,
             commands::branches::set_branch_upstream,
             commands::branches::create_branch,

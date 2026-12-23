@@ -139,7 +139,7 @@
       "title": "Drop Stash"
     },
     "forceDeleteBranch": {
-      "message": "Force delete branch \"{{branch}}\"? This will delete it even if it has unmerged changes or is checked out in a worktree.",
+      "message": "Force delete branch \"{{branch}}\"? This will delete it even if it has unmerged changes.",
       "title": "Force Delete Branch"
     },
     "importPatch": {

@@ -821,6 +821,10 @@ export function App() {
                 recentRepoDisplayNames={recentRepoDisplayNames}
                 identityOpen={identityOpen}
                 onIdentityToggle={() => setIdentityOpen(v => !v)}
+                onWorktreeSelect={path => {
+                    setRepoPath(path);
+                    pushRecentRepo(path);
+                }}
                 onRepoSelect={handleRepoSelect}
                 onRemoveRecentRepo={removeRecentRepo}
                 onOpenRepoLocation={handleOpenRepoLocation}

@@ -992,3 +992,26 @@ export type {
     AiUsage,
     SaveAiConfigurationRequest,
 } from "./features/ai";
+
+export type WorktreeInfo = {
+    path: string;
+    head: string | null;
+    branch: string | null;
+    isMain: boolean;
+    isActive: boolean;
+    isDetached: boolean;
+    isBare: boolean;
+    isLocked: boolean;
+    lockReason: string | null;
+    isPrunable: boolean;
+    pruneReason: string | null;
+    isAvailable: boolean;
+};
+
+export type WorktreeList = { commonDir: string; worktrees: WorktreeInfo[] };
+
+export type CreateWorktreeRequest = {
+    repoPath: string;
+    destination: string;
+    branch: string;
+} & ({mode: "existing"} | {mode: "new"; startPoint: string});

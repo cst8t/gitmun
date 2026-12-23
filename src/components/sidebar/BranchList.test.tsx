@@ -82,3 +82,29 @@ describe("branch remote context actions", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 });
+
+it("opens an occupied branch and prevents checkout, pull and deletion", () => {
+  const callbacks = props();
+  const open = vi.fn();
+  const owner = {branch: "feature", path: "/feature", isAvailable: true};
+  const worktrees = {owners: new Map([["feature", owner]]), open, create: vi.fn(), canCreate: true, busy: false};
+  render(<BranchList {...callbacks} worktrees={worktrees}/>);
+  const row = screen.getByText("feature");
+  fireEvent.doubleClick(row);
+  expect(open).toHaveBeenCalledWith("/feature");
+  expect(callbacks.onSwitchBranch).not.toHaveBeenCalled();
+  fireEvent.contextMenu(row);
+  expect(screen.queryByRole("menuitem", {name: /Pull/})).toBeNull();
+  expect(screen.getAllByRole("menuitem", {name: /delete/i}).every(item => item.hasAttribute("disabled"))).toBe(true);
+  fireEvent.click(screen.getByRole("menuitem", {name: "Open in new window"}));
+  expect(open).toHaveBeenCalledWith("/feature", true);
+});
+
+it("creates a worktree for an available branch from its menu", () => {
+  const create = vi.fn();
+  const worktrees = {owners: new Map(), open: vi.fn(), create, canCreate: true, busy: false};
+  render(<BranchList {...props()} worktrees={worktrees}/>);
+  fireEvent.contextMenu(screen.getByText("feature"));
+  fireEvent.click(screen.getByRole("menuitem", {name: "Create worktree…"}));
+  expect(create).toHaveBeenCalledWith("feature");
+});

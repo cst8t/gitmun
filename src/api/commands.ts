@@ -2,6 +2,7 @@ import i18n from "../i18n";
 import {Channel, invoke as tauriInvoke} from "@tauri-apps/api/core";
 import type {
     BranchInfo,
+    WorktreeList, CreateWorktreeRequest,
     CommitDetails,
     CommitFileItem,
     CommitHistoryItem,
@@ -861,4 +862,16 @@ export function openCloneWindowWithOptions(
 
 export function takePendingCloneWindowOptions(): Promise<CloneWindowStartupOptions | null> {
     return invoke<CloneWindowStartupOptions | null>("take_pending_clone_window_options");
+}
+
+export function getWorktrees(repoPath: string): Promise<WorktreeList> {
+    return invoke("get_worktrees", {request: {repoPath}});
+}
+
+export function validateWorktree(repoPath: string, target: string): Promise<string> {
+    return invoke("validate_worktree", {repoPath, target});
+}
+
+export function createWorktree(request: CreateWorktreeRequest, onProgress: Channel<GitHookProgressEvent>): Promise<GitHookAttemptResult<OperationResult>> {
+    return invoke("create_worktree", {request, onProgress});
 }

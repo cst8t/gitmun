@@ -6,6 +6,7 @@ use crate::git::types::{
     RemoteInfo, RemoveRemoteRequest, RenameBranchRequest, RenameRemoteRequest, RepoRequest,
     SetBranchUpstreamRequest, SetRemoteUrlRequest, TagInfo,
 };
+use crate::git::worktrees::{CreateWorktreeRequest, WorktreeList};
 use std::sync::Arc;
 use tauri::Manager;
 
@@ -272,4 +273,53 @@ pub fn prune_remote(
         .git_service
         .prune_remote(request)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_worktrees(
+    request: RepoRequest,
+    app: tauri::AppHandle,
+) -> Result<WorktreeList, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .git_service
+            .get_worktrees(&request.repo_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn validate_worktree(
+    repo_path: String,
+    target: String,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>()
+            .git_service
+            .validate_worktree(&repo_path, &target)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_worktree(
+    request: CreateWorktreeRequest,
+    on_progress: tauri::ipc::Channel<CommitProgressEvent>,
+    app: tauri::AppHandle,
+) -> Result<GitHookAttemptResult<OperationResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)
+            .map_err(crate::git::error::GitError::InvalidInput)?;
+        app.state::<AppState>()
+            .git_service
+            .create_worktree(&request, Arc::new(move |event| drop(on_progress.send(event))))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
