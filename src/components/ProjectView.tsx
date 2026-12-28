@@ -14,6 +14,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { createRefreshCoalescer } from "../hooks/useRefreshCoalescer";
+import {ManageWorktreesDialog} from "./worktrees/ManageWorktreesDialog";
 import {WorktreeSwitcher} from "./worktrees/WorktreeSwitcher";
 import {CreateWorktreeDialog} from "./worktrees/CreateWorktreeDialog";
 import {useGitWorktrees, useWorktreeActions} from "../hooks/useGitWorktrees";
@@ -376,6 +377,10 @@ export function EmptyRecentRepositories({
       </div>
     </div>
   );
+}
+
+function sameCheckout(a: string, b: string) {
+  return a === b || (/^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(b) && a.replace(/\\/g, "/") === b.replace(/\\/g, "/"));
 }
 
 export function ProjectView(props: ProjectViewProps) {
@@ -1143,7 +1148,7 @@ export function ProjectView(props: ProjectViewProps) {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     listen<string>("shell-refresh", event => {
-      if (event.payload === repoPath) refreshCoalescerRef.current.trigger();
+      if (repoPath && sameCheckout(event.payload, repoPath)) refreshCoalescerRef.current.trigger();
     }).then(dispose => { if (cancelled) dispose(); else unlisten = dispose; });
     return () => { cancelled = true; unlisten?.(); };
   }, [repoPath]);
@@ -2556,7 +2561,7 @@ export function ProjectView(props: ProjectViewProps) {
     : t("labels.compareInDiffTool");
   const handleShowLogSearch = useCallback(() => setCentreTab("log"), []);
   useProjectKeyboardShortcuts({
-    enabled: !standaloneChanges && worktrees.creatingFor === null,
+    enabled: !standaloneChanges && !worktrees.managing && worktrees.creatingFor === null,
     platform,
     selectedFile,
     isUnstaged,
@@ -2714,10 +2719,24 @@ export function ProjectView(props: ProjectViewProps) {
         />
       )}
 
+      {!standaloneChanges && repoPath && worktrees.managing && <ManageWorktreesDialog
+        repoPath={repoPath} worktrees={worktrees}
+        onRemoved={path => {
+          // Git reports forward slashes on Windows, including for UNC paths.
+          for (const recent of recentRepos) {
+            if (sameCheckout(recent, path)) {
+              onRemoveRecentRepo(recent);
+            }
+          }
+        }}
+        onChanged={() => { void refreshBranches(); void refreshWorktrees(); }}
+      />}
+
       {repoPath && worktrees.creatingFor !== null && <CreateWorktreeDialog
         repoPath={repoPath} branches={branches} worktrees={worktrees}
         onCreated={(path, switchAfter, warning) => {
-          worktrees.close();
+          if (switchAfter) worktrees.dismiss();
+          else worktrees.close();
           if (warning) showToast(t("hookWarning", {ns: "worktrees", path}), "info");
           else if (!switchAfter) showToast(t("created", {ns: "worktrees", path}), "success");
           if (switchAfter) void worktrees.open(path, false, true);

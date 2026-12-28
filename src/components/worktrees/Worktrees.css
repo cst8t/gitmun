@@ -103,3 +103,52 @@
 .worktree-dialog select { max-width: 100%; }
 .worktree-dialog option { background: var(--bg-elevated); color: var(--text-primary); }
 .worktree-dialog input[type=checkbox] { accent-color: var(--accent); vertical-align: middle; }
+
+.worktree-panel .worktree-panel__manage { width: 100%; padding: 9px; }
+.dialog.worktree-manager { width: max(680px, 48em); max-height: min(82vh, 760px); overflow-wrap: anywhere; }
+.worktree-manager header, .worktree-manager__row, .worktree-manager__info > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.worktree-manager header { justify-content: space-between; }
+.worktree-manager h2 { outline: none; }
+.worktree-manager small { color: var(--text-secondary); font-size: var(--font-size-xs); }
+.worktree-manager .dialog__actions { flex-wrap: wrap; }
+.worktree-manager__buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.worktree-manager__buttons:first-child { margin-right: auto; }
+.worktree-manager__record { flex: 1 0 100%; min-width: 0; }
+.worktree-manager__outcomes { max-height: 20vh; overflow: auto; line-height: 1.6; }
+.worktree-manager__candidate { display: flex; align-items: flex-start; gap: 10px; }
+.worktree-manager__candidate input { margin-top: 3px; }
+.worktree-manager__candidate .dialog__error { display: block; margin-top: 4px; }
+.worktree-manager .dialog__btn:disabled { opacity: .5; cursor: not-allowed; }
+.worktree-manager [data-danger=true] { background: var(--red); }
+.worktree-manager__list, .worktree-manager__review { overflow: auto; min-height: 70px; }
+.worktree-manager__list { container-type: inline-size; border: 1px solid var(--border); border-radius: var(--radius-lg); }
+.worktree-manager__row { border-left: 2px solid transparent; padding: 12px 10px; flex-wrap: wrap; }
+.worktree-manager__row + .worktree-manager__row { border-top: 1px solid var(--border); }
+.worktree-manager__row[data-active=true] { background: var(--selection-bg); border-left-color: var(--accent); }
+.worktree-manager__row .dialog__btn { padding: 5px 9px; display: flex; align-items: center; }
+.worktree-manager__info { flex: 1 1 180px; min-width: 0; }
+@container (max-width: 465px) {
+  .worktree-manager__info { flex-basis: 100%; }
+}
+.worktree-manager__info > div { flex-wrap: wrap; gap: 5px; }
+.worktree-manager__info small { padding: 1px 5px; border-radius: var(--radius-md); background: var(--bg-elevated); }
+.worktree-manager__info b { font-weight: var(--font-weight-semibold); }
+.worktree-manager code, .worktree-manager__info > span {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+.worktree-manager code { font-family: var(--font-mono); white-space: pre-wrap; user-select: text; }
+.worktree-manager__info:not(:focus) code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.worktree-manager__state { color: var(--text-secondary); font-size: var(--font-size-xs); }
+.worktree-manager__state[data-tone=changed], .worktree-manager summary { color: var(--yellow); }
+.worktree-manager__state[data-tone=error] { color: var(--red); }
+.worktree-manager__state span { display: none; }
+.worktree-manager__state:focus-visible span { display: block; max-width: 160px; color: var(--text-secondary); }
+.worktree-manager__review { display: grid; gap: 14px; line-height: 1.5; }
+.worktree-manager__review summary { cursor: pointer; }

@@ -57,7 +57,8 @@ export function useWorktreeActions(discovery: ReturnType<typeof useGitWorktrees>
   const {t} = useTranslation("worktrees");
   const {refresh} = discovery;
   const [opening, setOpening] = useState(false);
-  const [creatingFor, setCreatingFor] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<"manage" | {branch: string; returnToManager: boolean} | null>(null);
+  const creatingFor = dialog && dialog !== "manage" ? dialog.branch : null;
   const pending = useRef(false);
   const blockedRef = useRef(blocked);
   blockedRef.current = blocked;
@@ -96,7 +97,11 @@ export function useWorktreeActions(discovery: ReturnType<typeof useGitWorktrees>
   const busy = blocked || opening;
   const canCreate = !!discovery.list && !busy && !discovery.failed;
   return {...discovery, open, busy, canCreate, creatingFor,
-    create: (branch = "") => setCreatingFor(branch), close: () => setCreatingFor(null)};
+    managing: dialog === "manage",
+    manage: () => setDialog("manage"),
+    create: (branch = "") => setDialog({branch, returnToManager: dialog === "manage"}),
+    close: () => setDialog(dialog && dialog !== "manage" && dialog.returnToManager ? "manage" : null),
+    dismiss: () => setDialog(null)};
 }
 
 export type WorktreeActions = ReturnType<typeof useWorktreeActions>;

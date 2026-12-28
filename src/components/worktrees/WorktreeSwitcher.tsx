@@ -1,6 +1,6 @@
 import {useEffect, useId, useRef, useState} from "react";
 import {useTranslation} from "react-i18next";
-import {CheckIcon, ChevDownIcon, OpenExternalIcon, StageHunkIcon, WorktreeIcon} from "../icons";
+import {SettingsIcon, CheckIcon, ChevDownIcon, OpenExternalIcon, StageHunkIcon, WorktreeIcon} from "../icons";
 import type {WorktreeActions} from "../../hooks/useGitWorktrees";
 import "./Worktrees.css";
 
@@ -70,7 +70,7 @@ export function WorktreeSwitcher({worktrees}: {worktrees: WorktreeActions}) {
               </span>
               {tree.isMain && <small>{t("main")}</small>}
               {!tree.isAvailable ? <small>{t("unavailable")}</small> :
-                tree.isLocked && <small title={tree.lockReason ?? undefined}>{t("locked")}</small>}
+                tree.isLocked && <small title={tree.lockReason === "GITMUN_WORKTREE_RECONNECT" ? t("reconnect") : tree.lockReason ?? undefined}>{t("locked")}</small>}
             </button>
             {!tree.isActive && tree.isAvailable && <button disabled={busy}
               aria-label={t("newWindow") + " · " + tree.path} title={t("newWindow")}
@@ -81,6 +81,8 @@ export function WorktreeSwitcher({worktrees}: {worktrees: WorktreeActions}) {
         ))}
       <button className="worktree-panel__new" disabled={!worktrees.canCreate}
         onClick={() => { dismiss(); create(); }}><StageHunkIcon size={14}/>{t("new")}</button>
+      <button className="worktree-panel__manage" disabled={busy}
+        onClick={() => { dismiss(); worktrees.manage(); }}><SettingsIcon size={14}/>{t("manage")}</button>
     </div>}
   </div>;
 }

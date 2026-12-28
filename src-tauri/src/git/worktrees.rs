@@ -1,3 +1,4 @@
+pub mod management;
 use super::cli::CliGitHandler;
 use super::error::{GitError, GitResult};
 use super::handler::GitService;
@@ -19,6 +20,7 @@ pub struct WorktreeInfo {
     pub is_bare: bool,
     pub is_locked: bool,
     pub lock_reason: Option<String>,
+    pub registration_id: Option<String>,
     pub is_prunable: bool,
     pub prune_reason: Option<String>,
     pub is_available: bool,
@@ -92,7 +94,7 @@ fn parse(bytes: &[u8]) -> GitResult<Vec<WorktreeInfo>> {
     Ok(trees)
 }
 
-pub(super) fn registered(root: &Path) -> GitResult<Vec<WorktreeInfo>> {
+pub(crate) fn registered(root: &Path) -> GitResult<Vec<WorktreeInfo>> {
     parse(&CliGitHandler::run_git_bytes(
         &["worktree", "list", "--porcelain", "-z"],
         Some(root),
@@ -163,7 +165,17 @@ impl GitService {
         let root = checkout_path(Path::new(repo))?;
         let common_dir = common_dir(&root)?;
         let mut worktrees = registered(&root)?;
+        let mut registrations = None;
         for tree in &mut worktrees {
+            if tree.is_locked {
+                let dirs = registrations.get_or_insert_with(|| {
+                    management::registrations(&common_dir).unwrap_or_default()
+                });
+                tree.registration_id = dirs
+                    .iter()
+                    .find(|(_, path)| path == Path::new(&tree.path))
+                    .map(|(id, _)| id.clone());
+            }
             let Ok(path) = checkout_path(Path::new(&tree.path)) else {
                 continue;
             };
@@ -199,15 +211,10 @@ impl GitService {
         let root = checkout_path(Path::new(&request.repo_path))?;
         let root = root.as_path();
         let common = common_dir(root)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(common.join("gitmun-worktrees.lock"))?;
-        lock.try_lock().map_err(|_| invalid("BUSY"))?;
+        let _lock = management::management_lock(&common)?;
         let path = Path::new(&request.destination);
         destination(path, &common)?;
+        management::archives::check_destination(&common, path)?;
         let branch = request.branch.as_str();
         let git = |args: &[&str]| CliGitHandler::run_git_bytes(args, Some(root));
         let reference = format!("refs/heads/{branch}");
@@ -392,6 +399,8 @@ mod tests {
         assert!(
             matches!(create(&service, &request), Err(GitError::InvalidInput(code)) if code.ends_with("BUSY"))
         );
+        // A concurrently forked test process may briefly hold the file descriptor.
+        lock.unlock().unwrap();
         drop(lock);
         create(&service, &request).unwrap();
         let target = Path::new(&request.destination);
