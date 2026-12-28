@@ -270,6 +270,7 @@ pub(crate) fn git_command_with_environment(
     for (key, value) in environment {
         command.env(key, value);
     }
+    configure_command(&mut command);
     command
 }
 
@@ -583,7 +584,11 @@ pub(crate) fn resolve_system_git_bash_exe() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub(crate) fn git_bash_command() -> Option<std::process::Command> {
-    resolve_git_bash_exe().map(std::process::Command::new)
+    resolve_git_bash_exe().map(|exe| {
+        let mut command = std::process::Command::new(exe);
+        configure_command(&mut command);
+        command
+    })
 }
 
 #[cfg(windows)]
