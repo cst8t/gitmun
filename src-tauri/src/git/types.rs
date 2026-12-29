@@ -1216,6 +1216,7 @@ pub struct CommitFileItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileDiff {
+    pub version: Option<String>,
     pub file_path: String,
     pub hunks: Vec<DiffHunk>,
     pub is_binary: bool,
@@ -1385,6 +1386,7 @@ pub struct FileRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HunkStageRequest {
+    pub version: String,
     pub repo_path: String,
     pub file_path: String,
     pub hunk_index: usize,
@@ -1407,6 +1409,7 @@ pub struct FetchRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PushRequest {
+    pub review: Option<RemoteReview>,
     pub repo_path: String,
     #[serde(default)]
     pub branch_name: Option<String>,
@@ -1519,7 +1522,7 @@ pub struct PullResult {
     pub stash_oid: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PullStrategy {
     FfOnly,
@@ -1605,6 +1608,7 @@ pub struct RenameBranchRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteRemoteBranchRequest {
+    pub review: RemoteReview,
     pub repo_path: String,
     pub remote: String,
     pub branch: String,
@@ -1682,6 +1686,7 @@ pub struct RevertCommitRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteRemoteTagRequest {
+    pub review: RemoteReview,
     pub repo_path: String,
     pub remote: String,
     pub tag_name: String,
@@ -1690,6 +1695,7 @@ pub struct DeleteRemoteTagRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StashEntry {
+    pub oid: String,
     pub index: u32,
     pub message: String,
     pub short_hash: String,
@@ -1698,6 +1704,7 @@ pub struct StashEntry {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StashRequest {
+    pub oid: String,
     pub repo_path: String,
     pub stash_index: u32,
 }
@@ -1725,4 +1732,15 @@ pub struct ResetRequest {
     pub repo_path: String,
     pub target: String,
     pub mode: ResetMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteReview {
+    pub remote: String,
+    pub destination: String,
+    pub endpoint: String,
+    pub oid: String,
+    pub branch: Option<String>,
+    pub source: Option<String>,
+    pub commits: String,
 }

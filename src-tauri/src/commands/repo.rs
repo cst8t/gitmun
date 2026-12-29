@@ -2592,8 +2592,7 @@ async fn run_local_copy_git_clone(
                     };
                 }
                 None if cancel.load(Ordering::Relaxed) => {
-                    drop(child.kill());
-                    drop(child.wait());
+                    process_tree::stop_process_tree(&mut child);
                     drop(progress_thread.join());
                     return Err(local_copy_error("cancelled", None, None));
                 }
@@ -2616,17 +2615,21 @@ fn normalise_requested_branch(branch: Option<&str>) -> Result<Option<String>, St
         .map_err(|error| error.to_string())
 }
 
+mod clone_workspace;
+mod process_tree;
+
 async fn run_git_clone_with_progress(
     repo_url: &str,
     final_dest_str: &str,
     branch: Option<&str>,
     on_progress: tauri::ipc::Channel<String>,
     cancel: Arc<AtomicBool>,
-    dest_existed: bool,
 ) -> Result<(), String> {
-    let cleanup_path = final_dest_str.to_string();
     let mut cmd = crate::git_command();
     configure_command(&mut cmd);
+    // The staging path can be longer than the destination.
+    #[cfg(windows)]
+    cmd.args(["-c", "core.longpaths=true"]);
     cmd.args(["clone", "--progress"]);
     if let Some(branch) = branch {
         cmd.args(["--branch", branch]);
@@ -2694,12 +2697,8 @@ async fn run_git_clone_with_progress(
                 }
                 None => {
                     if cancel.load(Ordering::Relaxed) {
-                        child.kill().ok();
-                        child.wait().ok();
+                        process_tree::stop_process_tree(&mut child);
                         reader_thread.join().ok();
-                        if !dest_existed {
-                            let _ = std::fs::remove_dir_all(&cleanup_path);
-                        }
                         return Err("Clone cancelled.".to_string());
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -2730,22 +2729,27 @@ pub async fn clone_repo(
     let final_dest = CliGitHandler::resolve_clone_destination(&repo_url, &destination)
         .map_err(|e| e.to_string())?;
     let final_dest_str = final_dest.to_string_lossy().to_string();
-    let dest_existed = final_dest.exists();
 
     // Single-flight: reject if a copy is in progress.  Reset shared cancel
     // after acquire so a stale cancellation does not poison this clone.
     let _guard = acquire_single_flight(&operation.0).map_err(|e| e.code)?;
     cancel_flag.0.store(false, Ordering::Relaxed);
 
+    let workspace = clone_workspace::CloneWorkspace::new(&final_dest)
+        .map_err(|_| "GITMUN_CLONE_DESTINATION")?;
+    let staging = workspace.path();
     run_git_clone_with_progress(
         &repo_url,
-        &final_dest_str,
+        staging.to_str().ok_or("GITMUN_CLONE_DESTINATION")?,
         branch.as_deref(),
         on_progress,
         cancel_flag.0.clone(),
-        dest_existed,
     )
     .await?;
+    tauri::async_runtime::spawn_blocking(move || workspace.publish())
+        .await
+        .map_err(|e| format!("Internal error: {e}"))?
+        .map_err(|error| error.code())?;
 
     Ok(OperationResult {
         message: format!("Cloned repository to {}", final_dest.display()),
@@ -3222,57 +3226,63 @@ pub async fn stage_all(
 }
 
 #[tauri::command]
-pub fn stage_hunk(
+pub async fn stage_hunk(
     request: HunkStageRequest,
-    state: tauri::State<'_, AppState>,
-) -> Result<OperationResult, String> {
-    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
-    state
-        .git_service
-        .stage_hunk(request)
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-pub fn unstage_hunk(
-    request: HunkStageRequest,
-    state: tauri::State<'_, AppState>,
-) -> Result<OperationResult, String> {
-    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
-    state
-        .git_service
-        .unstage_hunk(request)
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-pub async fn discard_file(
-    request: FileRequest,
-    app: tauri::AppHandle,
-) -> Result<OperationResult, String> {
-    discard_files(
-        StageFilesRequest {
-            repo_path: request.repo_path,
-            files: vec![request.file_path],
-        },
-        app,
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn discard_files(
-    request: StageFilesRequest,
     app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
+        app.state::<AppState>()
+            .git_service
+            .stage_hunk(request)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn unstage_hunk(
+    request: HunkStageRequest,
+    app: tauri::AppHandle,
+) -> Result<OperationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
+        app.state::<AppState>()
+            .git_service
+            .unstage_hunk(request)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn preview_discard(request: StageFilesRequest, directories: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        CliGitHandler::preview_discard(Path::new(&request.repo_path), &request.files, &directories)
+            .map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn discard_files(request: StageFilesRequest, version: String) -> Result<OperationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
         let _lock = crate::shell::operations::lock_repository(&request.repo_path)
             .map_err(crate::git::error::GitError::InvalidInput)?;
-        app.state::<AppState>().git_service.discard_files(request)
+        let recovery = CliGitHandler::discard_reviewed(Path::new(&request.repo_path), &request.files, Some(&version))?;
+        Ok(OperationResult {
+            message: String::new(),
+            output: recovery.map(|path| path.display().to_string()),
+            repo_path: Some(request.repo_path),
+            backend_used: "git-cli".into(),
+            interpreted_error: None,
+        })
     })
     .await
     .map_err(|_| "GITMUN_DISCARD_FAILED".to_string())?
     .map_err(|error| match error {
+        crate::git::error::GitError::InvalidInput(code) if code.starts_with("GITMUN_DISCARD_RECOVERY:") => code,
         crate::git::error::GitError::InvalidInput(_) => "GITMUN_DISCARD_UNSAFE".to_string(),
         _ => "GITMUN_DISCARD_FAILED".to_string(),
     })
@@ -3442,39 +3452,51 @@ pub async fn stash_list(
 }
 
 #[tauri::command]
-pub fn stash_apply(
+pub async fn stash_apply(
     request: StashRequest,
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
-    state
-        .git_service
-        .stash_apply(request)
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
+        app.state::<AppState>()
+            .git_service
+            .stash_apply(request)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn stash_pop(
+pub async fn stash_pop(
     request: StashRequest,
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
-    state
-        .git_service
-        .stash_pop(request)
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
+        app.state::<AppState>()
+            .git_service
+            .stash_pop(request)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn stash_drop(
+pub async fn stash_drop(
     request: StashRequest,
-    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
 ) -> Result<OperationResult, String> {
-    let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
-    state
-        .git_service
-        .stash_drop(request)
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lock = crate::shell::operations::lock_repository(&request.repo_path)?;
+        app.state::<AppState>()
+            .git_service
+            .stash_drop(request)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -3620,4 +3642,14 @@ pub async fn shell_commit_changes(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn review_remote(repo_path: String, remote: String, destination: String, rewrite: bool)
+    -> Result<crate::git::types::RemoteReview, String>
+{
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::git::cli::CliGitHandler::review_remote(std::path::Path::new(&repo_path), &remote, &destination, rewrite)
+            .map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?
 }

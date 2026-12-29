@@ -426,7 +426,18 @@ export type FetchRequest = {
     remote?: string | null;
 };
 
+export type RemoteReview = {
+    remote: string;
+    destination: string;
+    endpoint: string;
+    oid: string;
+    branch: string | null;
+    source: string | null;
+    commits: string;
+};
+
 export type PushRequest = {
+    review?: RemoteReview;
     repoPath: string;
     branchName?: string;
     remote?: string | null;
@@ -766,6 +777,7 @@ export type DiffHunk = {
 export type LineEndingStyle = "lf" | "crlf" | "mixed" | "unknown";
 
 export type FileDiff = {
+    version?: string;
     filePath: string;
     hunks: DiffHunk[];
     isBinary: boolean;
@@ -819,11 +831,13 @@ export type PushTagRequest = RepoRequest & {
 };
 
 export type DeleteRemoteTagRequest = RepoRequest & {
+    review: RemoteReview;
     remote: string;
     tagName: string;
 };
 
 export type DeleteRemoteBranchRequest = RepoRequest & {
+    review: RemoteReview;
     remote: string;
     branch: string;
 };
@@ -956,6 +970,7 @@ export type RepositorySelectedPayload = {
 };
 
 export type StashEntry = {
+    oid: string;
     index: number;
     message: string;
     shortHash: string;

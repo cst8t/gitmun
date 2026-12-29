@@ -48,6 +48,7 @@ import { useSubmoduleOperations } from "../hooks/useSubmoduleOperations";
 import { useStagingOperations } from "../hooks/useStagingOperations";
 import { useProjectKeyboardShortcuts } from "../hooks/useProjectKeyboardShortcuts";
 import { useRemoteOperations } from "../hooks/useRemoteOperations";
+import { localiseGitSafetyError, localiseMergeHookRollbackError } from "../utils/gitSafetyError";
 import { useAutoFetch } from "../hooks/useAutoFetch";
 export { buildPushRequestForCurrentBranch } from "../hooks/useRemoteOperations";
 import * as api from "../api/commands";
@@ -149,11 +150,10 @@ const PATCH_EXPORT_ERROR_CODES = [
   "GITMUN_ERROR_PATCH_EXPORT_COMMIT_HASH_EMPTY",
   "GITMUN_ERROR_PATCH_EXPORT_COMMIT_HASH_INVALID",
   "GITMUN_ERROR_PATCH_EXPORT_COMMIT_HASH_INVALID_CHARACTER",
+  "GITMUN_ERROR_PATCH_EXPORT_FILENAME_ENCODING",
 ] as const;
 const PATCH_IMPORT_APPLIED = "GITMUN_PATCH_IMPORT_APPLIED";
 const PATCH_IMPORT_CONFLICTS = "GITMUN_PATCH_IMPORT_CONFLICTS";
-const MERGE_HOOK_ROLLBACK_FAILED = "GITMUN_MERGE_HOOK_ROLLBACK_FAILED";
-const MERGE_HOOK_ROLLBACK_INCOMPLETE = "GITMUN_MERGE_HOOK_ROLLBACK_INCOMPLETE";
 const PATCH_IMPORT_MESSAGE_CODES = [
   PATCH_IMPORT_APPLIED,
   PATCH_IMPORT_CONFLICTS,
@@ -172,7 +172,7 @@ function localiseExternalToolError(error: unknown, t: TFunction<"projectView">):
   return t("toast.bundledGitExternalToolUnsupported", { tool });
 }
 
-function localisePatchExportError(message: string, t: TFunction<"projectView">): string {
+export function localisePatchExportError(message: string, t: TFunction<"projectView">): string {
   const code = PATCH_EXPORT_ERROR_CODES.find(code => message.includes(code));
   return code ? t(`patch.errors.${code}`) : message;
 }
@@ -180,13 +180,6 @@ function localisePatchExportError(message: string, t: TFunction<"projectView">):
 function localisePatchImportMessage(message: string, t: TFunction<"projectView">): string {
   const code = PATCH_IMPORT_MESSAGE_CODES.find(code => message.includes(code));
   return code ? t(`patch.import.${code}`) : message;
-}
-
-function localiseMergeHookRollbackError(error: unknown, t: TFunction<"projectView">): string {
-  const message = String(error);
-  if (message.includes(MERGE_HOOK_ROLLBACK_FAILED)) return t("toast.mergeHookRollbackFailed");
-  if (message.includes(MERGE_HOOK_ROLLBACK_INCOMPLETE)) return t("toast.mergeHookRollbackIncomplete");
-  return message;
 }
 
 export function buildStashDropPrompt(
@@ -1014,7 +1007,7 @@ export function ProjectView(props: ProjectViewProps) {
       appendResultLog(level, message, "git-cli", undefined, quickPullRecovery.stashOid ?? undefined);
       await refreshAll();
     } catch (error) {
-      showToast(String(error), "error");
+      showToast(localiseGitSafetyError(error, t), "error");
     } finally {
       setQuickPullRecoveryBusy(false);
     }
@@ -1209,6 +1202,7 @@ export function ProjectView(props: ProjectViewProps) {
     stageAll: ordinaryStageAll,
     unstageAll: ordinaryUnstageAll,
   } = useStagingOperations({
+    directories: unversionedItems?.filter(item => item.kind === "directory").map(item => item.path),
     repoPath,
     confirmRevert,
     onSetConfirmRevert,
@@ -1442,6 +1436,12 @@ export function ProjectView(props: ProjectViewProps) {
     }
   }, [currentBranchInfo, standaloneChanges, repoPath, shellError, finishOperation, handlePush, runCommitRequest, showToast, startOperation, t]);
 
+  const reportGitFailure = useCallback((error: unknown, describe: (message: string) => string) => {
+    const message = localiseGitSafetyError(error, t);
+    showToast(message, "error");
+    appendResultLog("error", describe(message), "unknown");
+  }, [showToast, t]);
+
   const mutationBlocked = () => {
     const kind = operationLockRef.current?.kind;
     return kind === "conflict" || kind === "submodule" || isBranchRemoteOperationRunning();
@@ -1478,42 +1478,49 @@ export function ProjectView(props: ProjectViewProps) {
       setShowStashDialog(false);
       await Promise.all([refreshStatus(), refreshStashes()]);
     } catch (e) {
-      appendResultLog("error", t("log.stashFailed", { message: String(e) }), "unknown");
+      const message = localiseGitSafetyError(e, t);
+      appendResultLog("error", t("log.stashFailed", { message }), "unknown");
       if (String(e).includes("stash_saved_cleanup_failed")) {
         setShowStashDialog(false);
         showToast(t("stashPush.cleanupFailed", { ns: "sidebar" }), "error");
         await Promise.all([refreshStatus(), refreshStashes()]);
         return;
       }
-      throw e;
+      throw message;
     }
   }, [repoPath, refreshStatus, refreshStashes, showToast, t]);
 
-  const handleStashApply = useCallback(async (stashIndex: number) => {
+  const handleStashApply = useCallback(async (stash: StashEntry) => {
     if (mutationBlocked()) return;
     if (!repoPath || stashBusy) return;
     setStashBusy(true);
     try {
-      const result = await api.stashApply(repoPath, stashIndex);
+      const result = await api.stashApply(repoPath, stash);
       showToast(result.message, "success");
       appendResultLog("success", result.message, result.backendUsed);
       await refreshStatus();
-    } catch (e) { showToast(String(e), "error"); appendResultLog("error", t("log.stashApplyFailed", { message: String(e) }), "unknown"); }
+    } catch (e) {
+      reportGitFailure(e, message => t("log.stashApplyFailed", { message }));
+    }
     finally { setStashBusy(false); }
-  }, [repoPath, stashBusy, refreshStatus, showToast, t]);
+  }, [repoPath, stashBusy, refreshStatus, reportGitFailure, showToast, t]);
 
-  const handleStashPop = useCallback(async (stashIndex: number) => {
+  const handleStashPop = useCallback(async (stash: StashEntry) => {
     if (mutationBlocked()) return;
     if (!repoPath || stashBusy) return;
     setStashBusy(true);
     try {
-      const result = await api.stashPop(repoPath, stashIndex);
+      const result = await api.stashPop(repoPath, stash);
       showToast(result.message, "success");
       appendResultLog("success", result.message, result.backendUsed);
       await Promise.all([refreshStatus(), refreshStashes()]);
-    } catch (e) { showToast(String(e), "error"); appendResultLog("error", t("log.stashPopFailed", { message: String(e) }), "unknown"); }
+    } catch (e) {
+      reportGitFailure(e, message => t("log.stashPopFailed", { message }));
+      // The changes may be applied even though the stash was kept.
+      await Promise.all([refreshStatus(), refreshStashes()]);
+    }
     finally { setStashBusy(false); }
-  }, [repoPath, stashBusy, refreshStatus, refreshStashes, showToast, t]);
+  }, [repoPath, stashBusy, refreshStatus, refreshStashes, reportGitFailure, showToast, t]);
 
   const handleStashDrop = useCallback(async (stash: StashEntry) => {
     if (mutationBlocked()) return;
@@ -1524,30 +1531,35 @@ export function ProjectView(props: ProjectViewProps) {
     if (!confirmed) return;
     setStashBusy(true);
     try {
-      const result = await api.stashDrop(repoPath, stash.index);
+      const result = await api.stashDrop(repoPath, stash);
       showToast(result.message, "success");
       appendResultLog("success", result.message, result.backendUsed);
       await refreshStashes();
-    } catch (e) { showToast(String(e), "error"); appendResultLog("error", t("log.stashDropFailed", { message: String(e) }), "unknown"); }
+    } catch (e) {
+      reportGitFailure(e, message => t("log.stashDropFailed", { message }));
+    }
     finally { setStashBusy(false); }
-  }, [repoPath, stashBusy, refreshStashes, showToast, t]);
+  }, [repoPath, stashBusy, refreshStashes, reportGitFailure, showToast, t]);
 
   const handleHunkAction = useCallback(async (hunkIndex: number) => {
-    if (!repoPath || !selectedFile || hunkActionBusy || selectedSubmodule || mutationBlocked()) return;
+    if (!repoPath || !selectedFile || !diff?.version || diff.filePath !== selectedFile || hunkActionBusy || selectedSubmodule || mutationBlocked()) return;
     setHunkActionBusy(true);
     try {
       if (selectedFileStaged) {
-        await api.unstageHunk(repoPath, selectedFile, hunkIndex);
+        await api.unstageHunk(repoPath, selectedFile, hunkIndex, diff.version);
         showToast(t("toast.unstagedHunk"));
       } else {
-        await api.stageHunk(repoPath, selectedFile, hunkIndex);
+        await api.stageHunk(repoPath, selectedFile, hunkIndex, diff.version);
         showToast(t("toast.stagedHunk"));
       }
       await refreshStatus();
       setDiffRefreshKey(prev => prev + 1);
-    } catch (e) { showToast(String(e), "error"); }
+    } catch (e) {
+      showToast(localiseGitSafetyError(e, t), "error");
+      setDiffRefreshKey(prev => prev + 1);
+    }
     finally { setHunkActionBusy(false); }
-  }, [repoPath, selectedFile, selectedFileStaged, hunkActionBusy, refreshStatus, showToast, t]);
+  }, [repoPath, selectedFile, diff, selectedFileStaged, hunkActionBusy, refreshStatus, showToast, t]);
 
   const handleOpenCommitFileDiff = useCallback(async (filePath: string) => {
     if (!repoPath || !selectedCommitHash) return;
@@ -1604,7 +1616,7 @@ export function ProjectView(props: ProjectViewProps) {
       return { proceed: true, stashedRef };
     } catch (e) {
       showToast(t("toast.stashFailedBranchNotSwitched"), "error");
-      appendResultLog("error", t("log.stashBeforeSwitchFailed", { message: String(e) }), "unknown");
+      appendResultLog("error", t("log.stashBeforeSwitchFailed", { message: localiseGitSafetyError(e, t) }), "unknown");
       return { proceed: false, stashedRef: null };
     }
   }, [repoPath, hasWorkingTreeChanges, showToast, t]);
@@ -1795,21 +1807,21 @@ export function ProjectView(props: ProjectViewProps) {
     if (!repoPath) return;
     const remote = remotes[0]?.name;
     if (!remote) { showToast(t("toast.noRemotesConfigured"), "error"); return; }
-    const confirmed = await ask(t("ask.deleteRemoteTag.message", { tag: tagName, remote }), {
-      title: t("ask.deleteRemoteTag.title"), kind: "warning", okLabel: t("actions.delete"), cancelLabel: t("actions.cancel"),
-    });
-    if (!confirmed) return;
     try {
-      const result = await runPushHookOperation((progress, skipHooks) => api.deleteRemoteTag({ repoPath, remote, tagName }, progress, skipHooks));
+      const review = await api.reviewRemote(repoPath, remote, `refs/tags/${tagName}`, false);
+      const confirmed = await ask(t("ask.deleteRemoteTag.message", { tag: tagName, remote }) + "\n" + review.oid, {
+        title: t("ask.deleteRemoteTag.title"), kind: "warning", okLabel: t("actions.delete"), cancelLabel: t("actions.cancel"),
+      });
+      if (!confirmed) return;
+      const result = await runPushHookOperation((progress, skipHooks) => api.deleteRemoteTag({ repoPath, remote, tagName, review }, progress, skipHooks));
       if (!result) return;
       showToast(result.message, "success");
       appendResultLog("success", result.message, result.backendUsed);
       await refreshAll();
     } catch (e) {
-      showToast(String(e), "error");
-      appendResultLog("error", t("log.deleteRemoteTagFailed", { message: String(e) }), "unknown");
+      reportGitFailure(e, message => t("log.deleteRemoteTagFailed", { message }));
     }
-  }, [repoPath, remotes, refreshAll, runPushHookOperation, showToast, t]);
+  }, [repoPath, remotes, refreshAll, runPushHookOperation, reportGitFailure, showToast, t]);
 
   const handleCreateBranchFromTag = useCallback((tagName: string) => {
     setCreateBranchFromTagName(tagName);
@@ -1859,31 +1871,30 @@ export function ProjectView(props: ProjectViewProps) {
       }
       await refreshAll();
     } catch (e) {
-      showToast(String(e), "error");
-      appendResultLog("error", t("log.cherryPickFailed", { message: String(e) }), "unknown");
+      reportGitFailure(e, message => t("log.cherryPickFailed", { message }));
     } finally {
       setIsCherryPickActionRunning(false);
     }
-  }, [repoPath, mergeInProgress, rebaseInProgress, cherryPickInProgress, hasWorkingTreeChanges, currentBranch, refreshAll, showToast, t]);
+  }, [repoPath, mergeInProgress, rebaseInProgress, cherryPickInProgress, hasWorkingTreeChanges, currentBranch, refreshAll, reportGitFailure, showToast, t]);
 
   const handleDeleteRemoteBranch = useCallback(async (remote: string, branch: string) => {
     if (mutationBlocked()) return;
     if (!repoPath) return;
-    const confirmed = await ask(t("ask.deleteRemoteBranch.message", { remote, branch }), {
-      title: t("ask.deleteRemoteBranch.title"), kind: "warning", okLabel: t("actions.delete"), cancelLabel: t("actions.cancel"),
-    });
-    if (!confirmed) return;
     try {
-      const result = await runPushHookOperation((progress, skipHooks) => api.deleteRemoteBranch({ repoPath, remote, branch }, progress, skipHooks));
+      const review = await api.reviewRemote(repoPath, remote, `refs/heads/${branch}`, false);
+      const confirmed = await ask(t("ask.deleteRemoteBranch.message", { remote, branch }) + "\n" + review.oid, {
+        title: t("ask.deleteRemoteBranch.title"), kind: "warning", okLabel: t("actions.delete"), cancelLabel: t("actions.cancel"),
+      });
+      if (!confirmed) return;
+      const result = await runPushHookOperation((progress, skipHooks) => api.deleteRemoteBranch({ repoPath, remote, branch, review }, progress, skipHooks));
       if (!result) return;
       showToast(result.message, "success");
       appendResultLog("success", result.message, result.backendUsed);
       await refreshAll();
     } catch (e) {
-      showToast(String(e), "error");
-      appendResultLog("error", t("log.deleteRemoteBranchFailed", { message: String(e) }), "unknown");
+      reportGitFailure(e, message => t("log.deleteRemoteBranchFailed", { message }));
     }
-  }, [repoPath, refreshAll, runPushHookOperation, showToast, t]);
+  }, [repoPath, refreshAll, runPushHookOperation, reportGitFailure, showToast, t]);
 
   const handleCheckoutRemoteBranch = useCallback(async (remoteBranchName: string) => {
     if (mutationBlocked()) return;
@@ -2215,12 +2226,11 @@ export function ProjectView(props: ProjectViewProps) {
       await refreshAll();
     } catch (e) {
       await refreshAll().catch(() => undefined);
-      showToast(String(e), "error");
-      appendResultLog("error", t("log.rebaseFailed", { message: String(e) }), "unknown");
+      reportGitFailure(e, message => t("log.rebaseFailed", { message }));
     } finally {
       setIsRebaseActionRunning(false);
     }
-  }, [repoPath, cherryPickInProgress, mergeInProgress, rebaseInProgress, currentBranch, hasWorkingTreeChanges, refreshAll, runBlockingHookOperation, showToast, t]);
+  }, [repoPath, cherryPickInProgress, mergeInProgress, rebaseInProgress, currentBranch, hasWorkingTreeChanges, refreshAll, runBlockingHookOperation, reportGitFailure, showToast, t]);
 
   const handleRebaseContinue = useCallback(async () => {
     if (mutationBlocked()) return;
@@ -2362,12 +2372,11 @@ export function ProjectView(props: ProjectViewProps) {
       }
       await refreshAll();
     } catch (e) {
-      showToast(String(e), "error");
-      appendResultLog("error", t("log.revertFailed", { message: String(e) }), "unknown");
+      reportGitFailure(e, message => t("log.revertFailed", { message }));
     } finally {
       setIsRevertActionRunning(false);
     }
-  }, [repoPath, mergeInProgress, rebaseInProgress, cherryPickInProgress, revertInProgress, hasWorkingTreeChanges, currentBranch, refreshAll, showToast, t]);
+  }, [repoPath, mergeInProgress, rebaseInProgress, cherryPickInProgress, revertInProgress, hasWorkingTreeChanges, currentBranch, refreshAll, reportGitFailure, showToast, t]);
 
   const handleRevertContinue = useCallback(async () => {
     if (mutationBlocked()) return;
@@ -2433,10 +2442,9 @@ export function ProjectView(props: ProjectViewProps) {
       appendResultLog("success", result.message, result.backendUsed);
       await refreshAll();
     } catch (e) {
-      showToast(String(e), "error");
-      appendResultLog("error", t("log.resetFailed", { message: String(e) }), "unknown");
+      reportGitFailure(e, message => t("log.resetFailed", { message }));
     }
-  }, [repoPath, refreshAll, showToast, t]);
+  }, [repoPath, refreshAll, reportGitFailure, showToast, t]);
 
   const handleResetHead = useCallback(async (mode: Extract<ResetMode, "mixed" | "hard">) => {
     if (mutationBlocked()) return;
@@ -2457,10 +2465,9 @@ export function ProjectView(props: ProjectViewProps) {
       appendResultLog("success", result.message, result.backendUsed);
       await refreshAll();
     } catch (e) {
-      showToast(String(e), "error");
-      appendResultLog("error", t("log.resetFailed", { message: String(e) }), "unknown");
+      reportGitFailure(e, message => t("log.resetFailed", { message }));
     }
-  }, [repoPath, refreshAll, showToast, t]);
+  }, [repoPath, refreshAll, reportGitFailure, showToast, t]);
 
   const handleMergeConfirm = useCallback(async (strategy: MergeStrategy) => {
     if (mutationBlocked()) return;
@@ -2484,8 +2491,9 @@ export function ProjectView(props: ProjectViewProps) {
       setCentreTab("changes");
     } catch (e) {
       await refreshAll().catch(() => undefined);
-      showToast(localiseMergeHookRollbackError(e, t), "error");
-      appendResultLog("error", t("log.mergeFailed", { message: String(e) }), "unknown");
+      const message = localiseMergeHookRollbackError(e, t);
+      showToast(message, "error");
+      appendResultLog("error", t("log.mergeFailed", { message }), "unknown");
     }
   }, [repoPath, mergePendingBranch, refreshAll, runBlockingHookOperation, showToast, t]);
 
@@ -3007,7 +3015,7 @@ export function ProjectView(props: ProjectViewProps) {
                   onCompareCurrentFile={handleCompareCurrentFile}
                   onOpenCommitFileDiff={handleOpenCommitFileDiff}
                   onSelectCommit={setSelectedCommitHash}
-                  hunkAction={selectedFile && !selectedSubmodule ? (selectedFileStaged ? "unstage" : "stage") : null}
+                  hunkAction={selectedFile && !selectedSubmodule && diff?.version ? (selectedFileStaged ? "unstage" : "stage") : null}
                   hunkActionBusy={hunkActionBusy || Boolean(branchRemoteOperation)}
                   wrapLines={wrapDiffLines}
                   rowStriping={rowStriping}

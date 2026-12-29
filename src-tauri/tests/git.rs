@@ -903,6 +903,7 @@ fn push_request(repo: &TempDir) -> PushRequest {
         remote_branch: None,
         set_upstream: false,
         force_with_lease: false,
+        review: None,
         push_follow_tags: false,
     }
 }
@@ -2549,6 +2550,98 @@ fn submodule_pull_rejects_dirty_submodule() {
         .expect_err("dirty submodule pull should fail");
 
     assert!(error.to_string().contains("local changes"));
+}
+
+#[test]
+fn submodule_pull_keeps_ignored_files() {
+    let (parent, source) = repo_with_submodule();
+    let submodule = parent.path().join("deps/lib");
+    git(&submodule, &["switch", "-C", "main", "--track", "origin/main"]);
+    ignore_locally(&submodule, ".env");
+    commit_env(source.path());
+    let request = submodule_action_request(&parent, "deps/lib");
+
+    assert_env_kept(&submodule, handler().submodule_pull(&request));
+
+    fs::remove_file(submodule.join(".env")).expect("move .env aside");
+    handler()
+        .submodule_pull(&request)
+        .expect("pull without a collision");
+}
+
+fn ignore_locally(repo: &Path, name: &str) {
+    let exclude = git_stdout(repo, &["rev-parse", "--git-path", "info/exclude"]);
+    fs::write(repo.join(exclude.trim()), format!("{name}\n")).expect("ignore file");
+    write_file(repo, name, "local only");
+}
+
+fn commit_env(repo: &Path) -> String {
+    write_file(repo, ".env", "tracked");
+    git(repo, &["add", "-f", ".env"]);
+    git(repo, &["commit", "-m", "track"]);
+    head_hash(repo)
+}
+
+fn record_submodule(parent: &Path, commit: &str) {
+    let entry = format!("160000,{commit},deps/lib");
+    git(parent, &["update-index", "--cacheinfo", &entry]);
+}
+
+fn assert_env_kept<T: std::fmt::Debug>(submodule: &Path, result: Result<T, impl ToString>) {
+    let content = fs::read_to_string(submodule.join(".env")).expect("read .env");
+    assert_eq!(content, "local only");
+    let error = result.err().expect("ignored file should stop the update");
+    assert!(error.to_string().contains("SUBMODULE_COLLISION"));
+}
+
+#[test]
+fn submodule_update_keeps_ignored_files() {
+    let (parent, source) = repo_with_submodule();
+    let submodule = parent.path().join("deps/lib");
+    ignore_locally(&submodule, ".env");
+    record_submodule(parent.path(), &commit_env(source.path()));
+    let request = submodule_action_request(&parent, "deps/lib");
+
+    assert_env_kept(&submodule, handler().submodule_update(&request));
+
+    fs::remove_file(submodule.join(".env")).expect("move .env aside");
+    handler()
+        .submodule_update(&request)
+        .expect("update without a collision");
+    assert_eq!(head_hash(&submodule), head_hash(source.path()));
+}
+
+#[test]
+fn recursive_submodule_updates_keep_ignored_files() {
+    let nested = init_submodule_source();
+    let (parent, child) = repo_with_submodule();
+    let nested_url = nested.path().to_str().unwrap();
+    let allow = "protocol.file.allow=always";
+    git(child.path(), &["-c", allow, "submodule", "add", nested_url, "nested/lib"]);
+    git(child.path(), &["commit", "-m", "add nested"]);
+    record_submodule(parent.path(), &head_hash(child.path()));
+    let mut request = submodule_action_request(&parent, "deps/lib");
+    request.recursive = true;
+    handler().submodule_update(&request).expect("check out nested submodule");
+    let nested_checkout = parent.path().join("deps/lib/nested/lib");
+    let before = head_hash(&parent.path().join("deps/lib"));
+    ignore_locally(&nested_checkout, ".env");
+    commit_env(nested.path());
+    git(&child.path().join("nested/lib"), &["-c", allow, "pull"]);
+    git(child.path(), &["commit", "-am", "update nested"]);
+
+    let preview = handler().submodule_prepare_update(&request).expect("prepare update");
+    let apply = apply_request(&preview, true);
+    assert_env_kept(&nested_checkout, handler().submodule_apply_update(&apply));
+    record_submodule(parent.path(), &head_hash(child.path()));
+    assert_env_kept(&nested_checkout, handler().submodule_update(&request));
+    assert_eq!(head_hash(&parent.path().join("deps/lib")), before);
+
+    fs::remove_file(nested_checkout.join(".env")).expect("move .env aside");
+    handler()
+        .submodule_update(&request)
+        .expect("update without a collision");
+    assert_eq!(head_hash(&nested_checkout), head_hash(nested.path()));
 }
 
 #[test]
@@ -5427,6 +5520,9 @@ fn force_with_lease_push_succeeds_when_plain_push_would_reject() {
 
     let mut request = push_request(&local);
     request.force_with_lease = true;
+    request.remote = Some("origin".into());
+    request.remote_branch = Some("main".into());
+    request.review = Some(CliGitHandler::review_remote(local.path(), "origin", "refs/heads/main", true).unwrap());
 
     let forced = handler()
         .push_changes(&request)
@@ -6082,6 +6178,59 @@ fn quick_pull_keeps_stash_when_restoration_conflicts() {
 }
 
 #[test]
+fn quick_pull_keeps_an_ignored_file_created_while_changes_were_stashed() {
+    let (_remote, local, peer) = quick_pull_fixture();
+    fs::write(local.path().join(".git/info/exclude"), "local.cfg\n").unwrap();
+    write_file(local.path(), "local.cfg", "stashed\n");
+    git(local.path(), &["add", "-f", "local.cfg"]);
+
+    let result = handler()
+        .quick_pull_with_progress(
+            &quick_pull_request(&local, PullStrategy::FfOnly),
+            true,
+            "main",
+            "origin/main",
+            false,
+            Arc::new(|_| {}),
+            &|stage| {
+                if stage == "restoring" {
+                    write_file(local.path(), "local.cfg", "private\n");
+                }
+            },
+        )
+        .expect("quick pull");
+
+    assert_eq!(read_file(local.path(), "local.cfg"), "private\n");
+    assert!(
+        matches!(result, GitHookAttemptResult::Completed { ref result, .. }
+        if result.outcome == PullOutcome::Integrated
+            && result.restore == Some(quick_pull::RestoreOutcome::Retained))
+    );
+    assert_eq!(head_hash(local.path()), head_hash(peer.path()));
+
+    let pending = quick_pull::inspect(local.path())
+        .unwrap()
+        .expect("pending recovery");
+    assert!(pending.can_restore);
+    let error = quick_pull::decide(local.path(), &pending.id, true)
+        .expect_err("the ignored file is still in the way");
+    assert!(
+        error
+            .to_string()
+            .contains("GITMUN_INTEGRATION_COLLISION:local.cfg")
+    );
+    assert_eq!(read_file(local.path(), "local.cfg"), "private\n");
+
+    fs::remove_file(local.path().join("local.cfg")).expect("move the file aside");
+    assert_eq!(
+        quick_pull::decide(local.path(), &pending.id, true).expect("restore"),
+        quick_pull::RestoreOutcome::Restored
+    );
+    assert_eq!(read_file(local.path(), "local.cfg"), "stashed\n");
+    assert!(quick_pull::inspect(local.path()).unwrap().is_none());
+}
+
+#[test]
 fn normal_pull_accepts_non_overlapping_local_changes() {
     let (_remote, local, peer) = quick_pull_fixture();
     write_file(local.path(), "seed.txt", "local\n");
@@ -6424,12 +6573,29 @@ fn normal_pull_rejects_overlapping_changes_without_modifying_them() {
 }
 
 #[test]
-fn quick_pull_restores_changes_when_pull_fetch_fails() {
+fn quick_pull_leaves_changes_alone_when_the_fetch_fails() {
     let (_remote, local, _peer) = quick_pull_fixture();
     git(
         local.path(),
         &["remote", "set-url", "origin", "/nonexistent/gitmun-remote"],
     );
+    write_file(local.path(), "seed.txt", "staged\n");
+    git(local.path(), &["add", "seed.txt"]);
+    write_file(local.path(), "seed.txt", "working\n");
+    let head = head_hash(local.path());
+    run_current_pull(&local, PullStrategy::FfOnly, true).expect_err("fetch should fail");
+    assert_eq!(head_hash(local.path()), head);
+    assert_eq!(git_stdout(local.path(), &["show", ":seed.txt"]), "staged");
+    assert_eq!(read_file(local.path(), "seed.txt"), "working\n");
+    assert!(git_stdout(local.path(), &["stash", "list"]).is_empty());
+}
+
+#[test]
+fn quick_pull_restores_changes_when_the_upstream_was_rewritten() {
+    let (_remote, local, peer) = quick_pull_fixture();
+    git(peer.path(), &["checkout", "--orphan", "rewritten"]);
+    git(peer.path(), &["commit", "-m", "rewritten"]);
+    git(peer.path(), &["push", "--force", "origin", "HEAD:main"]);
     write_file(local.path(), "seed.txt", "staged\n");
     git(local.path(), &["add", "seed.txt"]);
     write_file(local.path(), "seed.txt", "working\n");
@@ -6778,4 +6944,47 @@ fn linked_worktree_status_reads_its_staged_gitlinks() {
             .iter()
             .all(|module| module.path != "vendor/field notes [é]")
     );
+}
+
+#[test]
+fn pull_that_updates_submodules_keeps_their_ignored_files() {
+    let (parent, source) = repo_with_submodule();
+    let remote = tempfile::tempdir().expect("create remote");
+    git(remote.path(), &["init", "--bare"]);
+    let url = remote.path().to_str().unwrap();
+    let submodule = parent.path().join("deps/lib");
+    git(parent.path(), &["config", "protocol.file.allow", "always"]);
+    git(parent.path(), &["remote", "add", "origin", url]);
+    git(parent.path(), &["push", "-u", "origin", "HEAD"]);
+    let base = head_hash(parent.path());
+    let target = commit_env(source.path());
+    record_submodule(parent.path(), &target);
+    git(parent.path(), &["commit", "-m", "advance submodule"]);
+    git(parent.path(), &["push"]);
+    git(parent.path(), &["reset", "--soft", &base]);
+    git(parent.path(), &["reset"]);
+    git(parent.path(), &["config", "submodule.recurse", "true"]);
+    ignore_locally(&submodule, ".env");
+    let request = PullStrategyRequest {
+        repo_path: parent.path().to_str().unwrap().to_string(),
+        strategy: PullStrategy::FfOnly,
+    };
+
+    let error = handler()
+        .pull_with_strategy(&request)
+        .expect_err("ignored file should stop the pull");
+    assert!(error
+        .to_string()
+        .ends_with("GITMUN_INTEGRATION_COLLISION:deps/lib/.env"));
+    assert_eq!(
+        fs::read_to_string(submodule.join(".env")).expect("read .env"),
+        "local only"
+    );
+    assert_eq!(head_hash(parent.path()), base);
+
+    fs::remove_file(submodule.join(".env")).expect("move .env aside");
+    handler()
+        .pull_with_strategy(&request)
+        .expect("pull without a collision");
+    assert_eq!(head_hash(&submodule), target);
 }

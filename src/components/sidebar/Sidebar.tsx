@@ -40,8 +40,8 @@ type SidebarProps = {
   onPruneRemote: (remoteName: string) => void;
   onEditRemote: (remote: RemoteInfo) => void;
   onRemoveRemote: (remoteName: string) => void;
-  onStashApply: (stashIndex: number) => void;
-  onStashPop: (stashIndex: number) => void;
+  onStashApply: (stash: StashEntry) => void;
+  onStashPop: (stash: StashEntry) => void;
   onStashDrop: (stash: StashEntry) => void;
   stashBusy?: boolean;
 };
@@ -186,7 +186,7 @@ export function Sidebar({
                         className="sidebar__stash-btn"
                         title={t("sidebar.applyKeep")}
                         disabled={stashBusy}
-                        onClick={() => onStashApply(s.index)}
+                        onClick={() => onStashApply(s)}
                       >
                         {t("actions.apply", {ns: "common"})}
                       </button>
@@ -194,7 +194,7 @@ export function Sidebar({
                         className="sidebar__stash-btn"
                         title={t("sidebar.popRemove")}
                         disabled={stashBusy}
-                        onClick={() => onStashPop(s.index)}
+                        onClick={() => onStashPop(s)}
                       >
                         Pop
                       </button>

@@ -9,21 +9,33 @@ use crate::git::types::{
     PullResult, PullState, PullStrategy, PullStrategyRequest,
 };
 
+const LOCK_RETRIES: u32 = 10;
+
 impl CliGitHandler {
     // Linked worktrees share refs/stash, including its numbered reflog entries.
     pub(crate) fn lock_stashes(path: &Path) -> GitResult<File> {
-        let common = Self::run_git(
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            Some(path),
-        )?;
+        let common = Self::common_dir(path)?;
+        let lock_path = common.join("gitmun-stash.lock");
+        let created = !lock_path.exists();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(Path::new(&common).join("gitmun-stash.lock"))?;
-        file.try_lock()
-            .map_err(|_| GitError::InvalidInput("GITMUN_QUICK_PULL_PENDING".into()))?;
+            .open(&lock_path)?;
+        if created {
+            super::shared_file::SharedPermissions::of(path)?.apply(&lock_path)?;
+        }
+        // A process that is just starting can briefly inherit a lock released here.
+        let mut attempts = 0;
+        while file.try_lock().is_err() {
+            if attempts == LOCK_RETRIES {
+                return Err(GitError::InvalidInput("GITMUN_QUICK_PULL_PENDING".into()));
+            }
+            attempts += 1;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Self::recover_stash_cleanup(path, &common)?;
         Ok(file)
     }
 
@@ -77,6 +89,8 @@ impl CliGitHandler {
         {
             return Err(GitError::InvalidInput("GITMUN_QUICK_PULL_CHANGED".into()));
         }
+        // Refusing before the stash leaves the working tree alone.
+        let pull = Self::prepare_pull(&path, Some(request.strategy))?;
         let record = if quick_pull && analysis.has_working_tree_changes {
             stage("stashing");
             Some(quick_pull::begin(&path, expected_branch)?)
@@ -89,7 +103,7 @@ impl CliGitHandler {
         {
             Err(GitError::InvalidInput("GITMUN_QUICK_PULL_CHANGED".into()))
         } else {
-            self.pull_with_strategy_with_progress(request, skip_hooks, on_progress)
+            self.run_prepared_pull(&path, &request.strategy, &pull, skip_hooks, on_progress)
         };
         let outcome = if Self::is_merge_in_progress(&path) || Self::is_rebase_in_progress(&path) {
             PullOutcome::Conflicts

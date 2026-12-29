@@ -11,11 +11,20 @@ import {
   getEffectiveCommitAction,
   importPatchWithRecovery,
   isPatchConflictResult,
+  localisePatchExportError,
   shouldForceWithLeaseAfterRebase,
 } from "./ProjectView";
 import {localiseAiError} from "../features/ai";
 
 const t = i18n.getFixedT("en", "projectView");
+
+describe("localisePatchExportError", () => {
+  it("explains names that are not valid UTF-8", () => {
+    const message = localisePatchExportError("Invalid input: GITMUN_ERROR_PATCH_EXPORT_FILENAME_ENCODING", t);
+    expect(message).toContain("not valid UTF-8");
+    expect(message).not.toContain("GITMUN_");
+  });
+});
 
 describe("EmptyRecentRepositories", () => {
   it("removes a repository without opening it and reveals the next stored entry", () => {

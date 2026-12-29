@@ -30,6 +30,8 @@ impl Display for GitError {
             } => {
                 let operation = command_operation(command);
                 let interpreted = interpret_cli_error(operation.as_deref(), stderr, *exit_code);
+                let command = redact_url_credentials(command);
+                let stderr = redact_url_credentials(stderr);
                 if stderr.is_empty() {
                     write!(f, "{}\nGit command failed: {command}", interpreted.summary)
                 } else {
@@ -58,6 +60,27 @@ impl Display for GitError {
             }
         }
     }
+}
+
+/// Hides everything Git would read as a user name or password in a URL. Spaces do not
+/// end the search, because a badly encoded password can contain them.
+fn redact_url_credentials(text: &str) -> String {
+    let mut redacted = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme) = rest.find("://") {
+        let (before, url) = rest.split_at(scheme + 3);
+        redacted.push_str(before);
+        let authority = url.find(['/', '?', '#', '\n']).unwrap_or(url.len());
+        rest = match url[..authority].rfind('@') {
+            Some(at) => {
+                redacted.push_str("***");
+                &url[at..]
+            }
+            None => url,
+        };
+    }
+    redacted.push_str(rest);
+    redacted
 }
 
 fn command_operation(command: &str) -> Option<String> {
@@ -121,6 +144,36 @@ mod tests {
         let message = error.to_string();
 
         assert!(!message.contains("GITMUN_ERROR_UNMERGED_BRANCH_DELETE"));
+    }
+
+    #[test]
+    fn display_hides_url_credentials() {
+        let error = GitError::CommandFailed {
+            command: "git ls-remote -- https://user:s3cret@example.test/a.git refs/heads/main"
+                .to_string(),
+            stderr: "fatal: unable to access 'https://s3cret@example.test/a.git/'\n\
+                     fatal: 'https://user:s3cret with@space@example.test:8443' failed"
+                .to_string(),
+            exit_code: Some(128),
+        };
+        let message = error.to_string();
+
+        assert!(!message.contains("s3cret"), "{message}");
+        assert!(!message.contains("space"), "{message}");
+        assert!(message.contains("https://***@example.test/a.git refs/heads/main"));
+        assert!(message.contains("'https://***@example.test/a.git/'"));
+        assert!(message.contains("https://***@example.test:8443"));
+    }
+
+    #[test]
+    fn redaction_keeps_text_without_credentials() {
+        for text in [
+            "git ls-remote -- https://example.test/team@v2/a.git",
+            "git push origin git@example.test:team/a.git",
+            "two https://one.test/a and\nmail user@example.test",
+        ] {
+            assert_eq!(redact_url_credentials(text), text);
+        }
     }
 }
 

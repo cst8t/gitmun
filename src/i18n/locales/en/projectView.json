@@ -1,4 +1,33 @@
 {
+  "rewrite": {
+    "title": "Force push with lease",
+    "message": "{{remote}} {{destination}} at {{oid}}\nReplace with {{branch}} at {{source}}?\n\nCommits leaving this branch\n{{commits}}",
+    "none": "None",
+    "moreCommits_one": "and {{count}} more commit",
+    "moreCommits_other": "and {{count}} more commits",
+    "branchChanged": "The current branch changed. Refresh before pushing.",
+    "confirm": "Force push"
+  },
+  "safetyErrors": {
+    "GITMUN_REVIEW_INVALID_REF": "Select a valid remote branch or tag.",
+    "GITMUN_REVIEW_ENDPOINT": "Review requires a single push URL that Git can also read from.",
+    "GITMUN_REVIEW_ABSENT": "The remote branch or tag no longer exists. Fetch to refresh the list.",
+    "GITMUN_REVIEW_FETCH": "Fetch the remote branch before reviewing a force push.",
+    "GITMUN_REVIEW_CHANGED": "The branch or remote changed. Review the operation again.",
+    "GITMUN_STASH_CHANGED": "Could not safely update the stash list. Refresh and check your changes before retrying.",
+    "GITMUN_STASH_LOCKED": "Another Git process is using the stash list. If none is running, remove {{path}} and try again.",
+    "GITMUN_STASH_INCONSISTENT": "An interrupted stash update could not be verified, so the stash list was left unchanged. Check it with git stash list, then remove {{path}} to continue.",
+    "GITMUN_QUICK_PULL_PENDING": "Another stash operation is running. Wait for it to finish and try again.",
+    "GITMUN_HUNK_STALE": "The file or index changed. Review the refreshed diff and select the hunk again.",
+    "GITMUN_HUNK_UNSUPPORTED": "This change replaces one kind of file with another. Stage or unstage the whole file.",
+    "GITMUN_STASH_REFTABLE": "Gitmun cannot safely remove one of several stashes in a reftable repository. You can still apply the stash.",
+    "GITMUN_INTEGRATION_COLLISION": "This operation would overwrite the ignored file {{path}}. Move it aside and try again.",
+    "GITMUN_INTEGRATION_REBASE_INTERACTIVE": "{{path}} asks for an interactive rebase, which Gitmun cannot run during a pull. Choose merge or rebase for this pull, or run git pull in a terminal.",
+    "GITMUN_INTEGRATION_REBASE_INVALID": "The value of {{path}} in the Git configuration is not valid. Correct it and pull again.",
+    "GITMUN_RESET_COLLISION": "Reset could overwrite local data at {{path}}. Move it aside first.",
+    "GITMUN_RESET_INDEX": "Could not verify the index before resetting.",
+    "GITMUN_RESET_TREE": "Could not verify the target files before resetting."
+  },
   "quickPull": {
     "errors": {
       "PENDING": "A previous Quick Pull needs attention before another can start.",
@@ -134,7 +163,7 @@
       "title": "{{mode}} Reset"
     },
     "resetHead": {
-      "hardMessage": "Discard all tracked working tree changes and staged changes? Untracked files will be kept. This cannot be undone from Gitmun.",
+      "hardMessage": "Discard all tracked working tree changes and staged changes? Git can overwrite untracked or ignored files in the way. Gitmun checks for collisions before resetting. Back up important files first. This cannot be undone from Gitmun.",
       "hardTitle": "Discard Tracked Changes",
       "mixedMessage": "Unstage all staged changes? Working tree files will be kept.",
       "mixedTitle": "Unstage All Changes"
@@ -218,6 +247,7 @@
     "revertAbortFailed": "Revert abort failed: {{message}}",
     "revertContinueFailed": "Revert continue failed: {{message}}",
     "revertFailed": "Revert failed: {{message}}",
+    "revertedFilesRecovery": "{{message}}. Recovery copies: {{path}}",
     "revertedFiles_one": "Reverted changes in {{path}}",
     "revertedFiles_other": "Reverted changes in {{count}} files",
     "saveCommitActionFailed": "Save commit action failed: {{message}}",
@@ -324,7 +354,8 @@
     "revertConflicts_other": "Revert conflicts in {{count}} files - resolve in the Changes tab",
     "revertFailed": "Revert failed. Some files may already have been reverted.",
     "revertRefreshFailed": "Repository status could not be refreshed. Refresh before continuing.",
-    "revertUnsafe": "Revert stopped because the selection contains an unsafe or ambiguous path.",
+    "revertUnsafe": "Revert stopped because a selected path changed or cannot be reverted safely. Refresh and check your changes before retrying.",
+    "revertRecovery": "Revert stopped. Check {{path}} for files already moved.",
     "revertedFiles_one": "Reverted {{file}}",
     "revertedFiles_other": "Reverted {{count}} files",
     "stagedAll": "Staged all files",
@@ -352,7 +383,8 @@
     "errors": {
       "GITMUN_ERROR_PATCH_EXPORT_COMMIT_HASH_EMPTY": "Select a commit before exporting a patch.",
       "GITMUN_ERROR_PATCH_EXPORT_COMMIT_HASH_INVALID": "One selected commit could not be found.",
-      "GITMUN_ERROR_PATCH_EXPORT_COMMIT_HASH_INVALID_CHARACTER": "One selected commit hash contains an invalid character."
+      "GITMUN_ERROR_PATCH_EXPORT_COMMIT_HASH_INVALID_CHARACTER": "One selected commit hash contains an invalid character.",
+      "GITMUN_ERROR_PATCH_EXPORT_FILENAME_ENCODING": "A changed file has a name that is not valid UTF-8, so the patch could not be exported."
     },
     "import": {
       "GITMUN_ERROR_PATCH_IMPORT_THREE_WAY_BLOCKED": "Commit, stash, or discard local changes before trying 3-way patch apply.",
@@ -455,6 +487,7 @@
       "SUBMODULE_UPDATE_FAILED": "The submodule update failed. Some nested submodules may have changed; review the refreshed status and diagnostic details.",
       "SUBMODULE_DIRTY": "Commit, stash or discard changes inside the affected submodule before continuing.",
       "SUBMODULE_STALE_PREVIEW": "The submodule changed after this preview. Close it and prepare a new update.",
+      "SUBMODULE_COLLISION": "This operation would overwrite an ignored file in the submodule. Move it aside and try again.",
       "SUBMODULE_DETACHED": "Check out a branch inside the submodule before pulling.",
       "SUBMODULE_NO_UPSTREAM": "Configure an upstream branch inside the submodule before pulling.",
       "SUBMODULE_UNINITIALISED": "Initialise the submodule before continuing.",

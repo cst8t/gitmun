@@ -54,6 +54,7 @@ import type {
     BranchPullResult,
     PullStrategy,
     PushRequest,
+    RemoteReview,
     PushResult,
     RemoteInfo,
     RepoOpenLocation,
@@ -189,6 +190,10 @@ export function pushTag(request: PushTagRequest, onProgress: Channel<GitHookProg
     return invoke<GitHookAttemptResult<OperationResult>>("push_tag", {request, onProgress, skipHooks});
 }
 
+export function reviewRemote(repoPath: string, remote: string, destination: string, rewrite: boolean): Promise<RemoteReview> {
+    return invoke("review_remote", {repoPath, remote, destination, rewrite});
+}
+
 export function deleteRemoteTag(request: DeleteRemoteTagRequest, onProgress: Channel<GitHookProgressEvent>, skipHooks = false): Promise<GitHookAttemptResult<OperationResult>> {
     return invoke<GitHookAttemptResult<OperationResult>>("delete_remote_tag", {request, onProgress, skipHooks});
 }
@@ -292,20 +297,20 @@ export function unstageAll(repoPath: string): Promise<OperationResult> {
     return invoke<OperationResult>("unstage_all", {request: {repoPath}});
 }
 
-export function stageHunk(repoPath: string, filePath: string, hunkIndex: number): Promise<OperationResult> {
-    return invoke<OperationResult>("stage_hunk", {request: {repoPath, filePath, hunkIndex}});
+export function stageHunk(repoPath: string, filePath: string, hunkIndex: number, version: string): Promise<OperationResult> {
+    return invoke<OperationResult>("stage_hunk", {request: {repoPath, filePath, hunkIndex, version}});
 }
 
-export function unstageHunk(repoPath: string, filePath: string, hunkIndex: number): Promise<OperationResult> {
-    return invoke<OperationResult>("unstage_hunk", {request: {repoPath, filePath, hunkIndex}});
+export function unstageHunk(repoPath: string, filePath: string, hunkIndex: number, version: string): Promise<OperationResult> {
+    return invoke<OperationResult>("unstage_hunk", {request: {repoPath, filePath, hunkIndex, version}});
 }
 
-export function discardFile(repoPath: string, filePath: string): Promise<OperationResult> {
-    return invoke<OperationResult>("discard_file", {request: {repoPath, filePath}});
+export function previewDiscard(repoPath: string, files: string[], directories: string[]): Promise<string> {
+    return invoke("preview_discard", {request: {repoPath, files}, directories});
 }
 
-export function discardFiles(repoPath: string, files: string[]): Promise<OperationResult> {
-    return invoke<OperationResult>("discard_files", {request: {repoPath, files}});
+export function discardFiles(repoPath: string, files: string[], version: string): Promise<OperationResult> {
+    return invoke("discard_files", {request: {repoPath, files}, version});
 }
 
 export function submoduleInit(request: SubmoduleActionRequest): Promise<OperationResult> {
@@ -419,16 +424,16 @@ export function stashList(repoPath: string): Promise<StashEntry[]> {
     return invoke<StashEntry[]>("stash_list", {request: {repoPath}});
 }
 
-export function stashApply(repoPath: string, stashIndex: number): Promise<OperationResult> {
-    return invoke<OperationResult>("stash_apply", {request: {repoPath, stashIndex}});
+export function stashApply(repoPath: string, stash: StashEntry): Promise<OperationResult> {
+    return invoke<OperationResult>("stash_apply", {request: {repoPath, stashIndex: stash.index, oid: stash.oid}});
 }
 
-export function stashPop(repoPath: string, stashIndex: number): Promise<OperationResult> {
-    return invoke<OperationResult>("stash_pop", {request: {repoPath, stashIndex}});
+export function stashPop(repoPath: string, stash: StashEntry): Promise<OperationResult> {
+    return invoke<OperationResult>("stash_pop", {request: {repoPath, stashIndex: stash.index, oid: stash.oid}});
 }
 
-export function stashDrop(repoPath: string, stashIndex: number): Promise<OperationResult> {
-    return invoke<OperationResult>("stash_drop", {request: {repoPath, stashIndex}});
+export function stashDrop(repoPath: string, stash: StashEntry): Promise<OperationResult> {
+    return invoke<OperationResult>("stash_drop", {request: {repoPath, stashIndex: stash.index, oid: stash.oid}});
 }
 
 export function mergeBranch(

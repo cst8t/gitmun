@@ -215,6 +215,7 @@ pub fn push(
         remote_branch: None,
         set_upstream: false,
         force_with_lease: false,
+        review: None,
         push_follow_tags: service.get_settings().push_follow_tags,
     };
     let result = if let Some(expected) = expected_snapshot {
@@ -310,8 +311,14 @@ pub fn execute(service: &GitService, action: &ShellStartupAction) -> Result<Stri
                             false,
                             Arc::new(|_| {}),
                         )
-                        .map_err(|error| error.to_string())?
-                    {
+                        .map_err(|error| {
+                            let detail = error.to_string();
+                            if detail.contains("GITMUN_INTEGRATION_COLLISION") {
+                                "shell.ignoredFile".into()
+                            } else {
+                                detail
+                            }
+                        })? {
                         GitHookAttemptResult::Completed {
                             result,
                             hook_warning: None,
@@ -384,6 +391,23 @@ mod tests {
         );
         git(&root, &["push", "-u", "origin", "main"]);
         (temp, root.canonicalize().unwrap(), remote)
+    }
+
+    fn clone_peer(parent: &Path, remote: &Path) -> PathBuf {
+        let peer = parent.join("peer");
+        git(
+            parent,
+            &[
+                "clone",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+                peer.to_str().unwrap(),
+            ],
+        );
+        git(&peer, &["config", "user.name", "Test"]);
+        git(&peer, &["config", "user.email", "test@example.invalid"]);
+        peer
     }
 
     fn action(
@@ -586,19 +610,7 @@ git add hook.txt
     #[test]
     fn update_fast_forwards_and_rejects_divergence() {
         let (temp, root, remote) = repository();
-        let peer = temp.path().join("peer");
-        git(
-            temp.path(),
-            &[
-                "clone",
-                "-b",
-                "main",
-                remote.to_str().unwrap(),
-                peer.to_str().unwrap(),
-            ],
-        );
-        git(&peer, &["config", "user.name", "Test"]);
-        git(&peer, &["config", "user.email", "test@example.invalid"]);
+        let peer = clone_peer(temp.path(), &remote);
         std::fs::write(peer.join("peer.txt"), "peer\n").unwrap();
         git(&peer, &["add", "peer.txt"]);
         git(&peer, &["commit", "-m", "Peer"]);
@@ -627,5 +639,26 @@ git add hook.txt
         );
         assert_eq!(execute(&service, &update).unwrap_err(), "shell.divergent");
         assert_eq!(before, git(&root, &["rev-parse", "HEAD"]));
+    }
+
+    #[test]
+    fn update_explains_an_ignored_file_that_would_be_overwritten() {
+        let (temp, root, remote) = repository();
+        let peer = clone_peer(temp.path(), &remote);
+        std::fs::write(peer.join("local.cfg"), "tracked\n").unwrap();
+        git(&peer, &["add", "local.cfg"]);
+        git(&peer, &["commit", "-m", "Track configuration"]);
+        git(&peer, &["push"]);
+        std::fs::write(root.join(".git/info/exclude"), "local.cfg\n").unwrap();
+        std::fs::write(root.join("local.cfg"), "private\n").unwrap();
+        let update = action(&root, ContextAction::Update, None);
+        assert_eq!(
+            execute(&GitService::new(), &update).unwrap_err(),
+            "shell.ignoredFile"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("local.cfg")).unwrap(),
+            "private\n"
+        );
     }
 }

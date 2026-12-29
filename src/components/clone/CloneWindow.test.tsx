@@ -364,6 +364,33 @@ describe("CloneWindow branch field", () => {
     });
   });
 
+  it("explains that the destination changed while cloning", async () => {
+    const previous = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation((command: string) => command === "clone_repo"
+      ? Promise.reject<never>("GITMUN_CLONE_DESTINATION")
+      : previous(command));
+    render(<CloneWindow />);
+    fireEvent.change(await screen.findByPlaceholderText("https://example.com/user/repo.git or git@example.com:user/repo.git"), {
+      target: {value: "https://example.test/repo.git"},
+    });
+    fireEvent.click(screen.getByRole("button", {name: "Clone"}));
+    expect(await screen.findByText(/Its contents were left unchanged/)).toBeInTheDocument();
+  });
+
+  it("shows where an unfinished clone was kept", async () => {
+    const kept = "C:/cancelled & old/.gitmun-clone-a1/repository";
+    const previous = mocks.invoke.getMockImplementation()!;
+    mocks.invoke.mockImplementation((command: string) => command === "clone_repo"
+      ? Promise.reject<never>(`GITMUN_CLONE_KEPT:${kept}`)
+      : previous(command));
+    render(<CloneWindow />);
+    fireEvent.change(await screen.findByPlaceholderText("https://example.com/user/repo.git or git@example.com:user/repo.git"), {
+      target: {value: "https://example.test/repo.git"},
+    });
+    fireEvent.click(screen.getByRole("button", {name: "Clone"}));
+    expect(await screen.findByText(text => text.includes(`kept in ${kept},`))).toBeInTheDocument();
+  });
+
   it("disables Clone and shows the branch error for an invalid branch name", async () => {
     render(<CloneWindow />);
 

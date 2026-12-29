@@ -57,8 +57,8 @@
   },
   "confirmRevert": {
     "dontAsk": "Don't ask again",
-    "message_one": "All uncommitted changes to {{file}} will be permanently lost.",
-    "message_other": "All uncommitted changes to these {{count}} files will be permanently lost.",
+    "message_one": "All uncommitted changes to {{file}} will be removed. Gitmun keeps a recovery copy and records its location in the Result Log.",
+    "message_other": "All uncommitted changes to these {{count}} files will be removed. Gitmun keeps recovery copies and records their location in the Result Log.",
     "revert": "Revert",
     "title": "Revert changes?"
   },

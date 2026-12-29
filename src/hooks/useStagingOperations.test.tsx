@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../api/commands", () => ({
+  previewDiscard: vi.fn(async () => "snapshot"),
   discardFiles: mocks.discardFiles,
   setConfirmRevert: vi.fn(),
   stageAll: vi.fn(),
@@ -74,23 +75,51 @@ describe("useStagingOperations", () => {
       refreshStatus, showToast: vi.fn(), startOperation, finishOperation,
     }));
 
-    act(() => result.current.discardFiles(["one", "two"]));
+    await act(async () => result.current.discardFiles(["one", "two"]));
     expect(result.current.revertPendingPaths).toEqual(["one", "two"]);
     expect(mocks.discardFiles).not.toHaveBeenCalled();
     await act(async () => { await result.current.confirmDiscard(false); });
     expect(startOperation).toHaveBeenCalledWith("revert", 2);
     expect(mocks.discardFiles).toHaveBeenCalledOnce();
-    expect(mocks.discardFiles).toHaveBeenCalledWith("/repo", ["one", "two"]);
+    expect(mocks.discardFiles).toHaveBeenCalledWith("/repo", ["one", "two"], "snapshot");
     expect(refreshStatus).toHaveBeenCalledOnce();
     expect(refreshStatus.mock.invocationCallOrder[0]).toBeLessThan(finishOperation.mock.invocationCallOrder[0]);
   });
 
-  it("cancels revert without issuing a request", () => {
+  it("records where the reverted files were kept", async () => {
+    localStorage.clear();
+    mocks.discardFiles.mockResolvedValueOnce({backendUsed: "git-cli", output: "C:/repo/.git/gitmun-recovery/1"});
+    const {result} = renderHook(() => useStagingOperations({
+      repoPath: "/repo", confirmRevert: false, onSetConfirmRevert: vi.fn(),
+      refreshStatus: vi.fn(), showToast: vi.fn(), finishOperation: vi.fn(),
+      startOperation: () => ({id: 1, kind: "revert", count: 1, startedAt: 1}),
+    }));
+    await act(async () => result.current.discardFile("notes"));
+    expect(mocks.appendResultLog).toHaveBeenCalledWith(
+      "info", "Reverted changes in notes. Recovery copies: C:/repo/.git/gitmun-recovery/1", "git-cli",
+    );
+  });
+
+  it("reports the recovery directory after a partial revert", async () => {
+    const showToast = vi.fn();
+    mocks.discardFiles.mockRejectedValueOnce("GITMUN_DISCARD_RECOVERY:C:/repo/.git/gitmun-revert-123");
+    const {result} = renderHook(() => useStagingOperations({
+      repoPath: "/repo", confirmRevert: false, onSetConfirmRevert: vi.fn(),
+      refreshStatus: vi.fn(), showToast, finishOperation: vi.fn(),
+      startOperation: () => ({id: 1, kind: "revert", count: 1, startedAt: 1}),
+    }));
+    await act(async () => result.current.discardFile("notes"));
+    expect(showToast).toHaveBeenCalledWith(
+      "Revert stopped. Check C:/repo/.git/gitmun-revert-123 for files already moved.", "error",
+    );
+  });
+
+  it("cancels revert without issuing a request", async () => {
     const {result} = renderHook(() => useStagingOperations({
       repoPath: "/repo", confirmRevert: false, onSetConfirmRevert: vi.fn(),
       refreshStatus: vi.fn(), showToast: vi.fn(), startOperation: vi.fn(), finishOperation: vi.fn(),
     }));
-    act(() => result.current.discardAll(["one"]));
+    await act(async () => result.current.discardAll(["one"]));
     expect(result.current.revertPendingPaths).toEqual(["one"]);
     act(() => result.current.cancelDiscard());
     expect(result.current.revertPendingPaths).toBeNull();
@@ -107,7 +136,7 @@ describe("useStagingOperations", () => {
       repoPath: "/repo", confirmRevert: true, onSetConfirmRevert: vi.fn(),
       refreshStatus, showToast, startOperation: vi.fn(() => operation), finishOperation,
     }));
-    act(() => result.current.discardFile("one"));
+    await act(async () => result.current.discardFile("one"));
     await act(async () => { await result.current.confirmDiscard(false); });
     expect(showToast).toHaveBeenCalledWith("Revert failed. Some files may already have been reverted.", "error");
     expect(refreshStatus).toHaveBeenCalledOnce();
@@ -121,7 +150,7 @@ describe("useStagingOperations", () => {
       repoPath: "/repo", confirmRevert: true, onSetConfirmRevert: vi.fn(),
       refreshStatus, showToast: vi.fn(), startOperation: vi.fn(() => null), finishOperation: vi.fn(),
     }));
-    act(() => result.current.discardFile("one"));
+    await act(async () => result.current.discardFile("one"));
     await act(async () => { await result.current.confirmDiscard(false); });
     expect(mocks.discardFiles).not.toHaveBeenCalled();
     expect(refreshStatus).not.toHaveBeenCalled();
@@ -135,8 +164,8 @@ describe("useStagingOperations", () => {
       repoPath: "/repo", confirmRevert: true, onSetConfirmRevert: vi.fn(),
       refreshStatus: vi.fn(async () => {}), showToast, startOperation: vi.fn(() => operation), finishOperation: vi.fn(),
     }));
-    act(() => result.current.discardFile("one"));
+    await act(async () => result.current.discardFile("one"));
     await act(async () => { await result.current.confirmDiscard(false); });
-    expect(showToast).toHaveBeenCalledWith("Revert stopped because the selection contains an unsafe or ambiguous path.", "error");
+    expect(showToast).toHaveBeenCalledWith("Revert stopped because a selected path changed or cannot be reverted safely. Refresh and check your changes before retrying.", "error");
   });
 });

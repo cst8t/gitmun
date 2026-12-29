@@ -40,6 +40,8 @@
     "busy": "Another copy or clone is already in progress.",
     "cancelled": "Local Copy was cancelled.",
     "destinationChanged": "The destination changed while copying. The operation has been aborted to protect your data.",
+    "cloneDestination": "The destination is unavailable or changed while cloning. Its contents were left unchanged. Choose another folder and try again.",
+    "cloneKept": "The destination changed while the clone was being moved into place. The clone was kept in {{path}}, along with any files added to it meanwhile. Anything that could not be moved back is still in the destination. Check both before you delete either.",
     "destinationExists": "Complete repository copies require a new destination folder.",
     "externalWorktree": "The destination repository has an external core.worktree that is not supported.",
     "featureDisabled": "Local Copy is disabled. Enable it in Experimental settings to use this feature.",

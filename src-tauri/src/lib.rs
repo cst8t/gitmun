@@ -2,6 +2,7 @@ pub mod ai;
 mod avatar;
 pub mod commands;
 mod config_file;
+mod file_move;
 pub mod git;
 mod instance_coordinator;
 pub mod shell;
@@ -1829,7 +1830,8 @@ pub fn run() {
             commands::repo::stage_all,
             commands::repo::stage_hunk,
             commands::repo::unstage_hunk,
-            commands::repo::discard_file,
+            commands::repo::preview_discard,
+            commands::repo::review_remote,
             commands::repo::discard_files,
             commands::repo::submodule_init,
             commands::repo::submodule_update,

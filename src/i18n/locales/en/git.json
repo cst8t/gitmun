@@ -12,7 +12,7 @@
     "publish": "Publish",
     "repairUpstream": "Repair Upstream",
     "detachedTitle": "Push is unavailable while HEAD is detached.",
-    "forceWithLeaseTitle": "Next push will use --force-with-lease because this branch was rebased.",
+    "forceWithLeaseTitle": "This branch was rebased. Use Force push with lease to review a rewrite.",
     "repairUpstreamTitle": "The configured upstream branch is missing. Repair it before pushing."
   },
   "submoduleState": {

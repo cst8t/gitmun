@@ -1,3 +1,4 @@
+import {ask} from "@tauri-apps/plugin-dialog";
 import {useCallback, useRef, useState} from "react";
 import type {TFunction} from "i18next";
 import {useTranslation} from "react-i18next";
@@ -13,20 +14,12 @@ import type {
   PushResult,
 } from "../types";
 import {buildPushFailureDisplay} from "../utils/gitErrorDisplay";
+import {localiseGitSafetyError, localiseMergeHookRollbackError} from "../utils/gitSafetyError";
 import {splitUpstreamRef, type RemoteActionKind} from "../utils/remoteActionState";
 import {appendResultLog} from "../utils/resultLog";
 import type {ToastType} from "./useToast";
 
 const AUTO_FETCH_TIMEOUT_MS = 90_000;
-const MERGE_HOOK_ROLLBACK_FAILED = "GITMUN_MERGE_HOOK_ROLLBACK_FAILED";
-const MERGE_HOOK_ROLLBACK_INCOMPLETE = "GITMUN_MERGE_HOOK_ROLLBACK_INCOMPLETE";
-
-function localiseMergeHookRollbackError(error: unknown, t: TFunction<"projectView">): string {
-  const message = String(error);
-  if (message.includes(MERGE_HOOK_ROLLBACK_FAILED)) return t("toast.mergeHookRollbackFailed");
-  if (message.includes(MERGE_HOOK_ROLLBACK_INCOMPLETE)) return t("toast.mergeHookRollbackIncomplete");
-  return message;
-}
 
 function localiseBranchRemoteError(error: unknown, branchName: string, t: TFunction<"projectView">): string {
   const rawMessage = String(error);
@@ -73,6 +66,9 @@ export function buildPushRequestForCurrentBranch(
     remoteBranch: upstream.branch,
   };
 }
+
+// Native message boxes do not scroll, so a long list would hide the buttons.
+const REVIEWED_COMMIT_LIMIT = 15;
 
 export function useRemoteOperations({
   repoPath,
@@ -198,10 +194,10 @@ export function useRemoteOperations({
       appendResultLog(level, message, result.backendUsed, undefined, details);
       await refreshAll();
     } catch (error) {
-      const message = String(error);
+      const message = localiseMergeHookRollbackError(error, t);
       await refreshAll().catch(() => undefined);
-      const code = message.match(/GITMUN_QUICK_PULL_(PENDING|CHANGED|STASH_FAILED)/)?.[1];
-      showToast(code ? t(`quickPull.errors.${code}`) : localiseMergeHookRollbackError(error, t), "error");
+      const code = String(error).match(/GITMUN_QUICK_PULL_(PENDING|CHANGED|STASH_FAILED)/)?.[1];
+      showToast(code ? t(`quickPull.errors.${code}`) : message, "error");
       appendResultLog("error", t("log.pullFailed", {message}), "unknown");
     } finally {
       onFetchAttemptComplete?.(repoPath);
@@ -308,7 +304,7 @@ export function useRemoteOperations({
     } catch (error) {
       const message = request.branchName
         ? localiseBranchRemoteError(error, request.branchName, t)
-        : String(error);
+        : localiseGitSafetyError(error, t);
       showToast(message, "error");
       appendResultLog("error", t("log.pushFailed", {prefix: failurePrefix, message}), "unknown");
     } finally {
@@ -317,7 +313,7 @@ export function useRemoteOperations({
     }
   }, [tGitAdvice, forceWithLeaseAfterRebase, isMutationBlocked, handlePushFailure, onForcePushComplete, pushChanges, refreshAll, refreshAfterPush, remoteOp, repoPath, showToast, t]);
 
-  const push = useCallback(async (mode?: "force-with-lease" | "normal", commitAndPushId?: number) => {
+  const push = useCallback(async (mode?: "force-with-lease", commitAndPushId?: number) => {
     if (!repoPath || remoteOpRef.current || isMutationBlocked?.(commitAndPushId)) return;
     if (remoteActionKind === "publish") {
       setPushRejectionAnalysis(null);
@@ -333,13 +329,39 @@ export function useRemoteOperations({
       showToast(remoteActionTitle ?? t("toast.pushDetached"), "error");
       return;
     }
+    const request = buildPushRequestForCurrentBranch(repoPath, currentBranchInfo, mode === "force-with-lease", pushFollowTags);
+    if (request.forceWithLease) {
+      if (!request.remote || !request.remoteBranch) return;
+      try {
+        const review = await api.reviewRemote(repoPath, request.remote, `refs/heads/${request.remoteBranch}`, true);
+        if (review.branch !== `refs/heads/${currentBranchInfo?.name}`) {
+          showToast(t("rewrite.branchChanged"), "error");
+          return;
+        }
+        const commits = review.commits ? review.commits.split("\n") : [t("rewrite.none")];
+        const hidden = commits.length - REVIEWED_COMMIT_LIMIT;
+        if (hidden > 0) commits.splice(REVIEWED_COMMIT_LIMIT, hidden, t("rewrite.moreCommits", {count: hidden}));
+        const message = t("rewrite.message", {
+          remote: review.remote, destination: review.destination, oid: review.oid,
+          branch: review.branch, source: review.source, commits: commits.join("\n"),
+        });
+        if (!await ask(message, {
+          kind: "warning", title: t("rewrite.title"),
+          okLabel: t("rewrite.confirm"), cancelLabel: t("actions.cancel"),
+        })) return;
+        request.review = review;
+      } catch (error) {
+        showToast(localiseGitSafetyError(error, t), "error");
+        return;
+      }
+    }
     await runPushRequest(
-      buildPushRequestForCurrentBranch(repoPath, currentBranchInfo, mode === "force-with-lease" || (mode !== "normal" && forceWithLeaseAfterRebase), pushFollowTags),
+      request,
       t("toast.pushComplete"),
       t("toast.pushFailed"),
       commitAndPushId,
     );
-  }, [isMutationBlocked, currentBranchInfo, forceWithLeaseAfterRebase, pushFollowTags, remoteActionKind, remoteActionTitle, remoteOp, repoPath, runPushRequest, showToast, t]);
+  }, [isMutationBlocked, currentBranchInfo, pushFollowTags, remoteActionKind, remoteActionTitle, remoteOp, repoPath, runPushRequest, showToast, t]);
 
   const beginBranchOperation = useCallback((branch: BranchInfo, kind: BranchRemoteOperation["kind"]) => {
     if (!repoPath || remoteOpRef.current || branchBusyRef.current || isMutationBlocked?.() || isBranchMutationBlocked?.()) return false;

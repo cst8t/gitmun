@@ -6,6 +6,8 @@ import "../i18n";
 import {useRemoteOperations} from "./useRemoteOperations";
 
 const mocks = vi.hoisted(() => ({
+  ask: vi.fn(),
+  reviewRemote: vi.fn(),
   fetchRemote: vi.fn(),
   analyzePull: vi.fn(),
   pullWithStrategy: vi.fn(),
@@ -15,7 +17,9 @@ const mocks = vi.hoisted(() => ({
   appendResultLog: vi.fn(),
 }));
 
+vi.mock("@tauri-apps/plugin-dialog", () => ({ask: mocks.ask}));
 vi.mock("../api/commands", () => ({
+  reviewRemote: mocks.reviewRemote,
   analyzePull: mocks.analyzePull,
   fetchRemote: mocks.fetchRemote,
   pullWithStrategy: mocks.pullWithStrategy,
@@ -179,6 +183,25 @@ describe("useRemoteOperations", () => {
     expect(onFetchAttemptComplete).toHaveBeenCalledTimes(2);
   });
 
+  it("names the ignored file that stops a pull", async () => {
+    mocks.analyzePull.mockResolvedValue({state: "behind_only"});
+    mocks.pullWithStrategy.mockRejectedValue("Invalid input: GITMUN_INTEGRATION_COLLISION:.env");
+    const showToast = vi.fn();
+    const {result} = renderHook(() => useRemoteOperations({
+      repoPath: "/repo", currentBranchInfo: null, remoteActionKind: "push",
+      forceWithLeaseAfterRebase: false, pushFollowTags: false,
+      refreshAll: vi.fn(async () => {}), showToast,
+      onForcePushComplete: vi.fn(), onFetchAttemptComplete: vi.fn(),
+      pushChanges: mocks.pushChanges, pullWithStrategy: mocks.pullWithStrategy,
+    }));
+
+    await act(async () => { await result.current.pull(); });
+
+    const message = "This operation would overwrite the ignored file .env. Move it aside and try again.";
+    expect(showToast).toHaveBeenCalledWith(message, "error");
+    expect(mocks.appendResultLog).toHaveBeenCalledWith("error", `Pull failed: ${message}`, "unknown");
+  });
+
   it("throttles pull attempts but not push attempts", async () => {
     mocks.analyzePull.mockResolvedValue({state: "behind_only"});
     mocks.pullWithStrategy.mockResolvedValue({message: "Pulled", backendUsed: "git-cli"});
@@ -235,22 +258,75 @@ function branchOptions() {
 describe("branch remote operations", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("does not apply the automatic lease when a normal push is requested", async () => {
+  it("keeps default push non-forcing after rebase", async () => {
     mocks.pushChanges.mockResolvedValue({success: true, backendUsed: "git-cli"});
     const {result} = renderHook(() => useRemoteOperations(branchOptions()));
-    await act(async () => { await result.current.push("normal"); });
+    await act(async () => { await result.current.push(); });
     expect(mocks.pushChanges).toHaveBeenCalledWith(expect.objectContaining({forceWithLease: false}));
+  });
+
+  it("cancels a rewrite after showing the remote destination and lost commits", async () => {
+    mocks.reviewRemote.mockResolvedValue({branch: "refs/heads/main", remote: "origin", destination: "refs/heads/main", commits: "peer change"});
+    mocks.ask.mockResolvedValue(false);
+    const {result} = renderHook(() => useRemoteOperations(branchOptions()));
+    await act(async () => { await result.current.push("force-with-lease"); });
+    expect(mocks.ask).toHaveBeenCalledWith(expect.stringContaining("origin refs/heads/main"), expect.anything());
+    expect(mocks.ask).toHaveBeenCalledWith(expect.stringContaining("peer change"), expect.anything());
+    expect(mocks.pushChanges).not.toHaveBeenCalled();
+  });
+
+  it("labels the native confirmation and explains an empty commit list", async () => {
+    mocks.reviewRemote.mockResolvedValue({branch: "refs/heads/main", remote: "origin",
+      destination: "refs/heads/main", oid: "old", source: "new", commits: ""});
+    mocks.ask.mockResolvedValue(false);
+    const {result} = renderHook(() => useRemoteOperations(branchOptions()));
+    await act(async () => { await result.current.push("force-with-lease"); });
+    expect(mocks.ask).toHaveBeenCalledWith(
+      "origin refs/heads/main at old\nReplace with refs/heads/main at new?\n\nCommits leaving this branch\nNone",
+      {title: "Force push with lease", kind: "warning", okLabel: "Force push", cancelLabel: "Cancel"},
+    );
+    expect(mocks.pushChanges).not.toHaveBeenCalled();
+  });
+
+  it("keeps the confirmation buttons reachable when many commits leave the branch", async () => {
+    const commits = Array.from({length: 40}, (_, index) => `${index} change`).join("\n");
+    mocks.reviewRemote.mockResolvedValue({branch: "refs/heads/main", remote: "origin",
+      destination: "refs/heads/main", oid: "old", source: "new", commits});
+    mocks.ask.mockResolvedValue(false);
+    const {result} = renderHook(() => useRemoteOperations(branchOptions()));
+    await act(async () => { await result.current.push("force-with-lease"); });
+    const message = mocks.ask.mock.calls[0][0] as string;
+    expect(message.split("\n").length).toBeLessThan(25);
+    expect(message).toContain("0 change");
+    expect(message).toContain("and 25 more commits");
+  });
+
+  it("localises review errors before confirmation and when checking the lease", async () => {
+    const options = branchOptions();
+    mocks.reviewRemote.mockRejectedValueOnce("Invalid input: GITMUN_REVIEW_FETCH")
+      .mockResolvedValueOnce({branch: "refs/heads/main", commits: ""});
+    mocks.ask.mockResolvedValue(true);
+    mocks.pushChanges.mockRejectedValueOnce("Invalid input: GITMUN_REVIEW_CHANGED");
+    const {result} = renderHook(() => useRemoteOperations(options));
+    await act(async () => { await result.current.push("force-with-lease"); });
+    expect(mocks.ask).not.toHaveBeenCalled();
+    expect(options.showToast).toHaveBeenCalledWith("Fetch the remote branch before reviewing a force push.", "error");
+    await act(async () => { await result.current.push("force-with-lease"); });
+    expect(options.showToast).toHaveBeenCalledWith("The branch or remote changed. Review the operation again.", "error");
   });
 
   it("uses a manual lease only for the selected push to the tracked upstream", async () => {
     mocks.pushChanges.mockResolvedValue({success: true, backendUsed: "git-cli"});
+    const review = {branch: "refs/heads/main", destination: "refs/heads/review", commits: "peer change"};
+    mocks.reviewRemote.mockResolvedValue(review);
+    mocks.ask.mockResolvedValue(true);
     const options = {...branchOptions(), forceWithLeaseAfterRebase: false,
       currentBranchInfo: {...mainBranch, upstream: "upstream/review"}};
     const {result} = renderHook(() => useRemoteOperations(options));
     await act(async () => { await result.current.push("force-with-lease"); });
     await act(async () => { await result.current.push(); });
     const target = {repoPath: "/repo", remote: "upstream", remoteBranch: "review", pushFollowTags: true};
-    expect(mocks.pushChanges).toHaveBeenNthCalledWith(1, {...target, forceWithLease: true});
+    expect(mocks.pushChanges).toHaveBeenNthCalledWith(1, {...target, forceWithLease: true, review});
     expect(mocks.pushChanges).toHaveBeenNthCalledWith(2, {...target, forceWithLease: false});
     expect(options.onForcePushComplete).not.toHaveBeenCalled();
   });

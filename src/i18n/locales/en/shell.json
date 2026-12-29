@@ -16,6 +16,7 @@
   "addComplete": "Selected changes staged.",
   "stageFailed": "Could not stage the selected changes.",
   "branchChanged": "The current branch changed. Review it in Gitmun.",
+  "ignoredFile": "This update would overwrite an ignored file. Pull in Gitmun to see which file, then move it aside.",
   "upToDate": "The current branch is up to date.",
   "divergent": "The branches have diverged. Open Gitmun to review the changes.",
   "operationInProgress": "Finish the current Git operation in Gitmun.",

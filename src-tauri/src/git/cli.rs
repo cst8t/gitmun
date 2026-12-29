@@ -8,6 +8,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use self::ignored_files::Incoming;
+use self::pull::PreparedPull;
 use super::error::{GitError, GitResult};
 use super::error_interpretation::{GitErrorCategory, InterpretedGitError, interpret_cli_error};
 use super::handler::GitOperationHandler;
@@ -36,8 +38,16 @@ use super::types::{
 
 mod current_pull;
 mod hook_trace;
+mod ignored_files;
 mod submodule_status;
 mod discard;
+mod pull;
+mod review;
+mod safety;
+#[cfg(test)]
+mod safety_tests;
+mod shared_file;
+mod stash_cleanup;
 pub mod quick_pull;
 
 pub struct CliGitHandler;
@@ -70,13 +80,6 @@ struct HookCommandOutput {
     output: Option<String>,
     output_truncated: bool,
     hooks: Vec<(String, String, Option<i32>)>,
-}
-
-#[derive(Clone, Copy)]
-enum PullIntegrationKind {
-    Auto,
-    Merge,
-    Rebase,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +223,8 @@ impl CliGitHandler {
         "GITMUN_ERROR_PATCH_EXPORT_COMMIT_HASH_INVALID";
     const PATCH_EXPORT_COMMIT_HASH_INVALID_CHARACTER: &'static str =
         "GITMUN_ERROR_PATCH_EXPORT_COMMIT_HASH_INVALID_CHARACTER";
+    const PATCH_EXPORT_FILENAME_ENCODING: &'static str =
+        "GITMUN_ERROR_PATCH_EXPORT_FILENAME_ENCODING";
     const PATCH_EXPORT_NO_CHANGES: &'static str = "GITMUN_ERROR_PATCH_EXPORT_NO_CHANGES";
     const PATCH_EXPORT_NO_COMMITS_SELECTED: &'static str =
         "GITMUN_ERROR_PATCH_EXPORT_NO_COMMITS_SELECTED";
@@ -517,27 +522,18 @@ impl CliGitHandler {
     }
 
     fn run_git_bytes(args: &[&str], current_dir: Option<&Path>) -> GitResult<Vec<u8>> {
-        let mut command = crate::git_command();
-        Self::configure_command(&mut command);
-        command.args(args);
+        Self::git_output_bytes(args, current_dir, &[], true)
+    }
 
-        if let Some(path) = current_dir {
-            command.current_dir(path);
+    fn command_failed(args: &[&str], output: &std::process::Output) -> GitError {
+        GitError::CommandFailed {
+            command: format!("git {}", args.join(" ")),
+            stderr: Self::append_auth_help(
+                args,
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ),
+            exit_code: output.status.code(),
         }
-
-        let output = command.output()?;
-        if !output.status.success() {
-            let stderr =
-                Self::append_auth_help(String::from_utf8_lossy(&output.stderr).trim().to_string());
-            let joined = format!("git {}", args.join(" "));
-            return Err(GitError::CommandFailed {
-                command: joined,
-                stderr,
-                exit_code: output.status.code(),
-            });
-        }
-
-        Ok(output.stdout)
     }
 
     /// Returns `-c key=value` override args for tools that git doesn't know
@@ -657,15 +653,7 @@ impl CliGitHandler {
                         .unwrap_or(false);
 
                 if !exit_ok {
-                    let stderr = Self::append_auth_help(
-                        String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                    );
-                    let joined = format!("git {}", args.join(" "));
-                    return Err(GitError::CommandFailed {
-                        command: joined,
-                        stderr,
-                        exit_code: output.status.code(),
-                    });
+                    return Err(Self::command_failed(args, &output));
                 }
 
                 return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
@@ -694,6 +682,16 @@ impl CliGitHandler {
         extra_ok_codes: &[i32],
         optional_locks: bool,
     ) -> GitResult<String> {
+        let bytes = Self::git_output_bytes(args, current_dir, extra_ok_codes, optional_locks)?;
+        Ok(String::from_utf8_lossy(&bytes).trim_end_matches(['\n', '\r']).to_string())
+    }
+
+    fn git_output_bytes(
+        args: &[&str],
+        current_dir: Option<&Path>,
+        extra_ok_codes: &[i32],
+        optional_locks: bool,
+    ) -> GitResult<Vec<u8>> {
         let mut command = crate::git_command();
         Self::configure_command(&mut command);
         if !optional_locks {
@@ -715,20 +713,10 @@ impl CliGitHandler {
                 .unwrap_or(false);
 
         if !exit_ok {
-            let stderr =
-                Self::append_auth_help(String::from_utf8_lossy(&output.stderr).trim().to_string());
-            let joined = format!("git {}", args.join(" "));
-            return Err(GitError::CommandFailed {
-                command: joined,
-                stderr,
-                exit_code: output.status.code(),
-            });
+            return Err(Self::command_failed(args, &output));
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout)
-            .trim_end_matches(['\n', '\r'])
-            .to_string();
-        Ok(stdout)
+        Ok(output.stdout)
     }
 
     fn path_to_string(path: &Path) -> String {
@@ -1251,20 +1239,19 @@ impl CliGitHandler {
             .to_string()
     }
 
-    fn validate_repo_relative_path(path: &str) -> GitResult<String> {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
+    fn validate_repo_relative_path(path: &str) -> GitResult<()> {
+        if path.is_empty() {
             return Err(GitError::InvalidInput(
                 "File path cannot be empty".to_string(),
             ));
         }
-        if trimmed.contains('\0') {
+        if path.contains('\0') {
             return Err(GitError::InvalidInput(
                 "File path contains an invalid character".to_string(),
             ));
         }
 
-        let candidate = Path::new(trimmed);
+        let candidate = Path::new(path);
         if candidate.is_absolute()
             || candidate.components().any(|component| {
                 matches!(
@@ -1276,11 +1263,11 @@ impl CliGitHandler {
             })
         {
             return Err(GitError::InvalidInput(format!(
-                "Invalid file path: {trimmed}"
+                "Invalid file path: {path}"
             )));
         }
 
-        Ok(trimmed.replace('\\', "/"))
+        Ok(())
     }
 
     fn validate_patch_path(patch_path: &str) -> GitResult<PathBuf> {
@@ -1329,12 +1316,18 @@ impl CliGitHandler {
         Ok(resolved.to_string())
     }
 
-    fn git_diff_for_paths(repo_path: &Path, staged: bool, paths: &[String]) -> GitResult<String> {
+    fn git_diff_for_paths(repo_path: &Path, staged: bool, paths: &[String]) -> GitResult<Vec<u8>> {
         if paths.is_empty() {
-            return Ok(String::new());
+            return Ok(Vec::new());
         }
+        Self::export_diff(repo_path, staged, paths)
+    }
 
-        let mut args: Vec<&str> = vec!["diff"];
+    /// Without paths this exports every change.
+    fn export_diff(repo_path: &Path, staged: bool, paths: &[String]) -> GitResult<Vec<u8>> {
+        let mut args: Vec<&str> = vec!["--literal-pathspecs", "diff"];
+        args.extend(Self::PORTABLE_PATCH);
+        args.push(Self::EXPORT_CONTEXT);
         if staged {
             args.push("--cached");
         }
@@ -1342,39 +1335,21 @@ impl CliGitHandler {
         args.push("--binary");
         args.push("--");
         args.extend(paths.iter().map(String::as_str));
-        Self::run_git_allow_exit_codes_without_optional_locks(&args, Some(repo_path), &[1])
+        Self::git_output_bytes(&args, Some(repo_path), &[], false)
     }
 
-    fn git_diff_for_all(repo_path: &Path, staged: bool) -> GitResult<String> {
-        let mut args = vec!["diff"];
-        if staged {
-            args.push("--cached");
-        }
-        args.push("--full-index");
-        args.push("--binary");
-        args.push("--");
-        Self::run_git_allow_exit_codes_without_optional_locks(&args, Some(repo_path), &[1])
-    }
-
-    fn git_untracked_patch(repo_path: &Path, path: &str) -> GitResult<String> {
+    fn git_untracked_patch(repo_path: &Path, path: &str) -> GitResult<Vec<u8>> {
         let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        let output = Self::run_git_allow_exit_codes(
-            &[
-                "diff",
-                "--no-index",
-                "--full-index",
-                "--binary",
-                "--",
-                null_device,
-                path,
-            ],
-            Some(repo_path),
-            &[1],
-        )?;
+        let mut args = vec!["diff"];
+        args.extend(Self::PORTABLE_PATCH);
+        args.extend(["--no-index", "--full-index", "--binary", "--", null_device, path]);
+        Self::git_output_bytes(&args, Some(repo_path), &[1], false)
+    }
 
-        Ok(output
-            .replace("a/dev/null", "/dev/null")
-            .replace("a/NUL", "/dev/null"))
+    fn nul_paths(bytes: &[u8]) -> GitResult<Vec<String>> {
+        bytes.split(|byte| *byte == 0).filter(|name| !name.is_empty() && !name.ends_with(b"/"))
+            .map(|name| String::from_utf8(name.to_vec()).map_err(|_| GitError::InvalidInput(Self::PATCH_EXPORT_FILENAME_ENCODING.into())))
+            .collect()
     }
 
     fn tracked_paths(repo_path: &Path, paths: &[String]) -> GitResult<HashSet<String>> {
@@ -1382,18 +1357,25 @@ impl CliGitHandler {
             return Ok(HashSet::new());
         }
 
-        let mut args: Vec<&str> = vec!["ls-files", "--"];
+        let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
         args.extend(paths.iter().map(String::as_str));
-        let output = Self::run_git_allow_exit_codes(&args, Some(repo_path), &[1])?;
-        Ok(output.lines().map(|line| line.to_string()).collect())
+        Ok(Self::nul_paths(&Self::run_git_bytes(&args, Some(repo_path))?)?.into_iter().collect())
+    }
+
+    fn untracked_output(repo_path: &Path) -> GitResult<Vec<u8>> {
+        Self::run_git_bytes(
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            Some(repo_path),
+        )
     }
 
     fn untracked_paths(repo_path: &Path) -> GitResult<Vec<String>> {
-        let output = Self::run_git_bytes(
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-            Some(repo_path),
-        )?;
-        Ok(output
+        Self::nul_paths(&Self::untracked_output(repo_path)?)
+    }
+
+    /// Lists every file, so one name that is not UTF-8 does not hide the others.
+    fn stashable_untracked_paths(repo_path: &Path) -> GitResult<Vec<String>> {
+        Ok(Self::untracked_output(repo_path)?
             .split(|byte| *byte == b'\0')
             .filter(|path| !path.is_empty() && !path.ends_with(b"/"))
             .map(|path| String::from_utf8_lossy(path).into_owned())
@@ -1512,34 +1494,12 @@ impl CliGitHandler {
     }
 
     fn changed_unstaged_paths(repo_path: &Path) -> GitResult<Vec<String>> {
-        let output = Self::run_git_allow_exit_codes_without_optional_locks(
-            &["diff", "--name-only", "--"],
-            Some(repo_path),
-            &[1],
-        )?;
-        Ok(output
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(ToString::to_string)
-            .collect())
+        Self::nul_paths(&Self::run_git_bytes(
+            &["--no-optional-locks", "diff", "--name-only", "-z", "--"], Some(repo_path),
+        )?)
     }
 
-    fn append_patch(target: &mut String, patch: &str) {
-        // Strip trailing newlines only: a final blank context line is a single
-        // space that must survive so git can parse the hunk.
-        let patch = patch.trim_end_matches(['\n', '\r']);
-        if patch.is_empty() {
-            return;
-        }
-        if !target.is_empty() {
-            target.push('\n');
-        }
-        target.push_str(patch);
-        target.push('\n');
-    }
-
-    fn git_plain_patch_for_commit(repo_path: &Path, commit_hash: &str) -> GitResult<String> {
+    fn git_plain_patch_for_commit(repo_path: &Path, commit_hash: &str) -> GitResult<Vec<u8>> {
         let parents_output = Self::run_git(
             &["rev-list", "--parents", "-n", "1", commit_hash],
             Some(repo_path),
@@ -1548,37 +1508,27 @@ impl CliGitHandler {
         let resolved_hash = parts.next().unwrap_or(commit_hash);
         let base_hash = parts.next().unwrap_or(Self::EMPTY_TREE_HASH);
 
-        Self::run_git_allow_exit_codes(
-            &[
-                "diff",
-                "--full-index",
-                "--binary",
-                base_hash,
-                resolved_hash,
-                "--",
-            ],
-            Some(repo_path),
-            &[1],
-        )
+        let mut args = vec!["diff"];
+        args.extend(Self::PORTABLE_PATCH);
+        args.push(Self::EXPORT_CONTEXT);
+        args.extend(["--full-index", "--binary", base_hash, resolved_hash, "--"]);
+        Self::run_git_bytes(&args, Some(repo_path))
     }
 
     fn build_commit_patch(
         request: &ExportCommitPatchRequest,
         repo_path: &Path,
-    ) -> GitResult<String> {
+    ) -> GitResult<Vec<u8>> {
         if request.commit_hashes.is_empty() {
             return Err(GitError::InvalidInput(
                 Self::PATCH_EXPORT_NO_COMMITS_SELECTED.to_string(),
             ));
         }
 
-        let mut output = String::new();
+        let mut output = Vec::new();
         for commit_hash in request.commit_hashes.iter().rev() {
             let resolved_hash = Self::validate_commit_hash(repo_path, commit_hash)?;
-            Self::append_patch(
-                &mut output,
-                &Self::git_plain_patch_for_commit(repo_path, &resolved_hash)?,
-            );
+            output.extend(Self::git_plain_patch_for_commit(repo_path, &resolved_hash)?);
         }
 
         Ok(output)
@@ -1588,16 +1538,16 @@ impl CliGitHandler {
         let mut paths = Vec::new();
         let mut seen = HashSet::new();
         for file in files.iter().filter(|file| file.staged == staged) {
-            let path = Self::validate_repo_relative_path(&file.path)?;
-            if seen.insert(path.clone()) {
-                paths.push(path);
+            Self::validate_repo_relative_path(&file.path)?;
+            if seen.insert(&file.path) {
+                paths.push(file.path.clone());
             }
         }
         Ok(paths)
     }
 
-    fn build_unstaged_patch(repo_path: &Path, paths: &[String]) -> GitResult<String> {
-        let mut output = String::new();
+    fn build_unstaged_patch(repo_path: &Path, paths: &[String]) -> GitResult<Vec<u8>> {
+        let mut output = Vec::new();
         let tracked = Self::tracked_paths(repo_path, paths)?;
         let tracked_paths: Vec<String> = paths
             .iter()
@@ -1605,47 +1555,38 @@ impl CliGitHandler {
             .cloned()
             .collect();
 
-        Self::append_patch(
-            &mut output,
-            &Self::git_diff_for_paths(repo_path, false, &tracked_paths)?,
-        );
+        output.extend(Self::git_diff_for_paths(repo_path, false, &tracked_paths)?);
 
         for path in paths.iter().filter(|path| !tracked.contains(*path)) {
-            Self::append_patch(&mut output, &Self::git_untracked_patch(repo_path, path)?);
+            output.extend(Self::git_untracked_patch(repo_path, path)?);
         }
 
         Ok(output)
     }
 
-    fn build_patch(request: &ExportPatchRequest, repo_path: &Path) -> GitResult<String> {
-        let mut output = String::new();
+    fn build_patch(request: &ExportPatchRequest, repo_path: &Path) -> GitResult<Vec<u8>> {
+        let mut output = Vec::new();
 
         match request.scope {
             ExportPatchScope::Staged => {
-                Self::append_patch(&mut output, &Self::git_diff_for_all(repo_path, true)?);
+                output.extend(Self::export_diff(repo_path, true, &[])?);
             }
             ExportPatchScope::Unstaged => {
                 let mut paths = Self::changed_unstaged_paths(repo_path)?;
                 paths.extend(Self::untracked_paths(repo_path)?);
-                Self::append_patch(&mut output, &Self::build_unstaged_patch(repo_path, &paths)?);
+                output.extend(Self::build_unstaged_patch(repo_path, &paths)?);
             }
             ExportPatchScope::All => {
-                Self::append_patch(&mut output, &Self::git_diff_for_all(repo_path, true)?);
+                output.extend(Self::export_diff(repo_path, true, &[])?);
                 let mut paths = Self::changed_unstaged_paths(repo_path)?;
                 paths.extend(Self::untracked_paths(repo_path)?);
-                Self::append_patch(&mut output, &Self::build_unstaged_patch(repo_path, &paths)?);
+                output.extend(Self::build_unstaged_patch(repo_path, &paths)?);
             }
             ExportPatchScope::Selected => {
                 let staged_paths = Self::selected_paths(&request.files, true)?;
                 let unstaged_paths = Self::selected_paths(&request.files, false)?;
-                Self::append_patch(
-                    &mut output,
-                    &Self::git_diff_for_paths(repo_path, true, &staged_paths)?,
-                );
-                Self::append_patch(
-                    &mut output,
-                    &Self::build_unstaged_patch(repo_path, &unstaged_paths)?,
-                );
+                output.extend(Self::git_diff_for_paths(repo_path, true, &staged_paths)?);
+                output.extend(Self::build_unstaged_patch(repo_path, &unstaged_paths)?);
             }
         }
 
@@ -1732,7 +1673,7 @@ impl CliGitHandler {
 
     fn submodule_index_commit(repo_path: &Path, path: &str) -> Option<String> {
         let output = Self::run_git_allow_exit_codes(
-            &["ls-files", "--stage", "--", path],
+            &["--literal-pathspecs", "ls-files", "--stage", "--", path],
             Some(repo_path),
             &[1],
         )
@@ -1748,7 +1689,7 @@ impl CliGitHandler {
 
     fn submodule_head_commit(repo_path: &Path, path: &str) -> Option<String> {
         let output = Self::run_git_allow_exit_codes(
-            &["ls-tree", "HEAD", "--", path],
+            &["--literal-pathspecs", "ls-tree", "HEAD", "--", path],
             Some(repo_path),
             &[128],
         )
@@ -1946,7 +1887,7 @@ impl CliGitHandler {
             .iter()
             .map(|path| UnversionedItem {
                 path: path.clone(),
-                kind: if repo_path.join(path).is_dir() {
+                kind: if repo_path.join(path.trim_end_matches('/')).symlink_metadata().is_ok_and(|entry| entry.is_dir()) {
                     UnversionedItemKind::Directory
                 } else {
                     UnversionedItemKind::File
@@ -2200,18 +2141,22 @@ impl CliGitHandler {
     fn execute_pull_command(
         &self,
         repo_path: &Path,
-        args: &[&str],
+        pull: &PreparedPull,
         success_message: &str,
         conflict_message: &str,
     ) -> GitResult<OperationResult> {
-        match Self::run_git(args, Some(repo_path)) {
-            Ok(output) => Ok(OperationResult {
-                message: success_message.to_string(),
-                output: (!output.is_empty()).then_some(output),
-                repo_path: Some(Self::path_to_string(repo_path)),
-                backend_used: "git-cli".to_string(),
-                interpreted_error: None,
-            }),
+        let args = pull.args.iter().map(String::as_str).collect::<Vec<_>>();
+        match Self::run_git(&args, Some(repo_path)) {
+            Ok(output) => {
+                Self::update_pulled_submodules(repo_path, pull)?;
+                Ok(OperationResult {
+                    message: success_message.to_string(),
+                    output: (!output.is_empty()).then_some(output),
+                    repo_path: Some(Self::path_to_string(repo_path)),
+                    backend_used: "git-cli".to_string(),
+                    interpreted_error: None,
+                })
+            }
             Err(GitError::CommandFailed { stderr, .. }) => {
                 let status = self.get_repo_status(&Self::repo_request(repo_path))?;
                 if status.merge_in_progress || status.rebase_in_progress {
@@ -2237,25 +2182,19 @@ impl CliGitHandler {
     fn execute_pull_command_with_progress(
         &self,
         repo_path: &Path,
-        mut args: Vec<String>,
+        pull: &PreparedPull,
         success_message: &str,
         conflict_message: &str,
-        integration_kind: PullIntegrationKind,
         skip_hooks: bool,
         on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
     ) -> GitResult<GitHookAttemptResult<OperationResult>> {
-        if skip_hooks {
+        let mut args = pull.args.clone();
+        let is_rebase_pull = pull.rebases;
+        if skip_hooks && !is_rebase_pull {
             args.push("--no-verify".to_string());
         }
 
         let outcome = Self::run_git_with_hook_progress(repo_path, &args, on_progress)?;
-        let is_rebase_pull = matches!(integration_kind, PullIntegrationKind::Rebase)
-            || matches!(integration_kind, PullIntegrationKind::Auto)
-                && (outcome
-                    .hooks
-                    .iter()
-                    .any(|(name, _, _)| name == "pre-rebase")
-                    || Self::is_rebase_in_progress(repo_path));
 
         if !is_rebase_pull
             && let Some(failure) = Self::latest_hook_failure(
@@ -2300,6 +2239,7 @@ impl CliGitHandler {
         let hook_warning =
             Self::latest_hook_failure(&outcome, &["post-merge", "post-rewrite"], &[]);
         if outcome.status.success() || hook_warning.is_some() {
+            Self::update_pulled_submodules(repo_path, pull)?;
             return Ok(GitHookAttemptResult::Completed {
                 result: OperationResult {
                     message: success_message.to_string(),
@@ -2572,40 +2512,8 @@ impl CliGitHandler {
         current_dir: &Path,
         stdin_data: &[u8],
     ) -> GitResult<String> {
-        let mut command = crate::git_command();
-        Self::configure_command(&mut command);
-        command
-            .args(args)
-            .current_dir(current_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = command.spawn()?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(stdin_data)
-                .map_err(|e| GitError::IoError(e.to_string()))?;
-        }
-
-        let output = child.wait_with_output()?;
-
-        if !output.status.success() {
-            let stderr =
-                Self::append_auth_help(String::from_utf8_lossy(&output.stderr).trim().to_string());
-            let joined = format!("git {}", args.join(" "));
-            return Err(GitError::CommandFailed {
-                command: joined,
-                stderr,
-                exit_code: output.status.code(),
-            });
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout)
-            .trim_end()
-            .to_string();
-        Ok(stdout)
+        let stdout = Self::run_git_bytes_with_stdin(args, current_dir, stdin_data)?;
+        Ok(String::from_utf8_lossy(&stdout).trim_end().to_string())
     }
 
     fn run_git_bytes_with_stdin(
@@ -2633,14 +2541,7 @@ impl CliGitHandler {
         let output = child.wait_with_output()?;
 
         if !output.status.success() {
-            let stderr =
-                Self::append_auth_help(String::from_utf8_lossy(&output.stderr).trim().to_string());
-            let joined = format!("git {}", args.join(" "));
-            return Err(GitError::CommandFailed {
-                command: joined,
-                stderr,
-                exit_code: output.status.code(),
-            });
+            return Err(Self::command_failed(args, &output));
         }
 
         Ok(output.stdout)
@@ -2800,7 +2701,19 @@ impl CliGitHandler {
         }
     }
 
-    fn append_auth_help(stderr: String) -> String {
+    fn append_auth_help(args: &[&str], stderr: String) -> String {
+        // Skip leading `-c key=value` pairs and global flags to find the subcommand.
+        let mut words = args.iter();
+        let command = loop {
+            match words.next() {
+                Some(&"-c") => drop(words.next()),
+                Some(word) if word.starts_with('-') => {}
+                other => break other,
+            }
+        };
+        if !matches!(command, Some(&("clone" | "fetch" | "pull" | "push" | "ls-remote" | "submodule" | "remote"))) {
+            return stderr;
+        }
         let lower = stderr.to_lowercase();
 
         let hint = if lower.contains("permission denied (publickey)")
@@ -2814,7 +2727,8 @@ impl CliGitHandler {
             || lower.contains("authentication failed")
             || lower.contains("http basic")
             || lower.contains("access denied")
-            || lower.contains("403")
+            || lower.contains("requested url returned error: 403")
+            || lower.contains("http 403")
         {
             Some(
                 "Authentication hint: HTTPS auth failed. Check your credential helper/token (`git config --global credential.helper`, `gh auth status`).".to_string(),
@@ -3038,6 +2952,7 @@ impl CliGitHandler {
     fn staged_file_has_previous_version(repo_path: &Path, file_path: &str) -> GitResult<bool> {
         let output = Self::run_git_allow_exit_codes(
             &[
+                "--literal-pathspecs",
                 "diff",
                 "--cached",
                 "--name-status",
@@ -3340,7 +3255,7 @@ impl CliGitHandler {
         Self::ensure_valid_tag_name(&repo_path, tag_name)?;
         Self::push_hook_operation(
             &repo_path,
-            vec!["push".to_string(), remote.to_string(), tag_name.to_string()],
+            vec!["push".to_string(), remote.to_string(), format!("refs/tags/{tag_name}:refs/tags/{tag_name}")],
             format!("Pushed tag '{tag_name}' to '{remote}'"),
             skip_hooks,
             on_progress,
@@ -3360,7 +3275,7 @@ impl CliGitHandler {
         Self::ensure_valid_tag_name(&repo_path, tag_name)?;
         Self::push_hook_operation(
             &repo_path,
-            vec!["push".to_string(), remote.to_string(), "--delete".to_string(), tag_name.to_string()],
+            Self::deletion_args(&repo_path, remote, &format!("refs/tags/{tag_name}"), &request.review)?,
             format!("Deleted tag '{tag_name}' from remote '{remote}'"),
             skip_hooks,
             on_progress,
@@ -3382,7 +3297,7 @@ impl CliGitHandler {
         Self::ensure_valid_remote_name(&repo_path, remote)?;
         match Self::push_hook_operation(
             &repo_path,
-            vec!["push".to_string(), remote.to_string(), format!(":{branch}")],
+            Self::deletion_args(&repo_path, remote, &format!("refs/heads/{branch}"), &request.review)?,
             format!("Deleted remote branch '{remote}/{branch}'"),
             skip_hooks,
             on_progress,
@@ -3409,7 +3324,7 @@ impl CliGitHandler {
             return Err(GitError::InvalidInput("Branch name cannot be empty".to_string()));
         }
         Self::ensure_no_active_branch_operation(&repo_path, "switch branches")?;
-        let args = vec!["switch".to_string(), branch_name.to_string()];
+        let args = vec!["switch".to_string(), "--no-overwrite-ignore".into(), branch_name.to_string()];
         let outcome = Self::run_git_with_hook_progress(&repo_path, &args, Arc::clone(&on_progress))?;
         let unavailable = !outcome.status.success()
             && outcome.hooks.is_empty()
@@ -3417,7 +3332,7 @@ impl CliGitHandler {
         if unavailable {
             return Self::completed_hook_operation(
                 &repo_path,
-                vec!["checkout".to_string(), branch_name.to_string()],
+                vec!["checkout".to_string(), "--no-overwrite-ignore".into(), branch_name.to_string()],
                 format!("Switched to branch '{branch_name}'"),
                 Some("post-checkout"),
                 on_progress,
@@ -3677,8 +3592,9 @@ impl CliGitHandler {
         if skip_hooks {
             args.push("--no-verify".to_string());
         }
-        if request.force_with_lease && request.branch_name.is_none() {
-            args.push("--force-with-lease".to_string());
+        let rewrite = Self::rewrite_args(&repo_path, request, &current_branch)?;
+        if let Some((lease, _)) = &rewrite {
+            args.push(lease.clone());
         }
         if request.push_follow_tags {
             args.push("--follow-tags".to_string());
@@ -3686,7 +3602,10 @@ impl CliGitHandler {
         if request.set_upstream {
             args.push("--set-upstream".to_string());
         }
-        let source = commit.map_or_else(|| format!("refs/heads/{current_branch}"), str::to_owned);
+        let source = rewrite.as_ref()
+            .map(|(_, oid)| oid.as_str())
+            .or(commit)
+            .map_or_else(|| format!("refs/heads/{current_branch}"), str::to_owned);
         let refspec = match (remote, target_remote_branch.as_deref()) {
             (Some(_), Some(target_branch)) => Some(format!("{source}:refs/heads/{target_branch}")),
             _ => None,
@@ -3780,7 +3699,7 @@ impl CliGitHandler {
             return Err(GitError::InvalidInput("Branch name cannot be empty".to_string()));
         }
         Self::ensure_valid_branch_name(&repo_path, &branch_name)?;
-        let mut args = vec!["checkout".to_string(), "-b".to_string(), branch_name.clone()];
+        let mut args = vec!["checkout".to_string(), "--no-overwrite-ignore".into(), "-b".to_string(), branch_name.clone()];
         if let Some(base_ref) = base_ref { args.push(base_ref.to_string()); }
         let outcome = Self::run_git_with_hook_progress(&repo_path, &args, on_progress)?;
         let hook_warning = Self::hook_failure(&outcome, "post-checkout", false);
@@ -3822,10 +3741,9 @@ impl CliGitHandler {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
         self.execute_pull_command_with_progress(
             &repo_path,
-            vec!["pull".to_string()],
+            &Self::prepare_pull(&repo_path, None)?,
             &format!("Pulled latest changes in {}", repo_path.display()),
             "Pull started a conflict resolution flow. Resolve the conflicts, then continue or complete the operation.",
-            PullIntegrationKind::Auto,
             skip_hooks,
             on_progress,
         )
@@ -3838,65 +3756,68 @@ impl CliGitHandler {
         on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
     ) -> GitResult<GitHookAttemptResult<OperationResult>> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let analysis = self.build_pull_analysis(&repo_path)?;
-        let (args, success_message, conflict_message, integration_kind) = match request.strategy {
-            PullStrategy::FfOnly => {
-                if !matches!(analysis.state, PullState::BehindOnly) {
-                    return Err(GitError::InvalidInput(
-                        "Fast-forward pull is only available when the branch is behind its upstream."
-                            .to_string(),
-                    ));
-                }
-                (
-                    vec![
-                        "pull".to_string(),
-                        "--ff-only".to_string(),
-                        "--no-rebase".to_string(),
-                        "--no-autostash".to_string(),
-                    ],
-                    "Fast-forward pull complete.",
-                    "Pull started a conflict resolution flow. Resolve the conflicts, then continue or complete the operation.",
-                    PullIntegrationKind::Merge,
-                )
-            }
-            PullStrategy::Rebase => {
-                if !matches!(analysis.state, PullState::BehindOnly | PullState::Divergent) {
-                    return Err(GitError::InvalidInput(
-                        "Rebase pull is only available when remote changes need to be integrated."
-                            .to_string(),
-                    ));
-                }
-                (
-                    vec!["pull".to_string(), "--rebase".to_string()],
-                    "Rebase pull complete.",
-                    "Rebase started and needs conflict resolution. Resolve the conflicts, then continue the rebase.",
-                    PullIntegrationKind::Rebase,
-                )
-            }
-            PullStrategy::Merge => {
-                if !matches!(analysis.state, PullState::BehindOnly | PullState::Divergent) {
-                    return Err(GitError::InvalidInput(
-                        "Merge pull is only available when remote changes need to be integrated."
-                            .to_string(),
-                    ));
-                }
-                (
-                    vec!["pull".to_string(), "--no-rebase".to_string()],
-                    "Merge pull complete.",
-                    "Merge started and needs conflict resolution. Resolve the conflicts, then complete or abort the merge.",
-                    PullIntegrationKind::Merge,
-                )
-            }
-        };
+        self.ensure_pull_available(&repo_path, &request.strategy)?;
+        let pull = Self::prepare_pull(&repo_path, Some(request.strategy))?;
+        self.run_prepared_pull(&repo_path, &request.strategy, &pull, skip_hooks, on_progress)
+    }
+
+    fn run_prepared_pull(
+        &self,
+        repo_path: &Path,
+        strategy: &PullStrategy,
+        pull: &PreparedPull,
+        skip_hooks: bool,
+        on_progress: Arc<dyn Fn(CommitProgressEvent) + Send + Sync>,
+    ) -> GitResult<GitHookAttemptResult<OperationResult>> {
+        let (success_message, conflict_message) = Self::pull_messages(strategy);
         self.execute_pull_command_with_progress(
-            &repo_path,
-            args,
+            repo_path,
+            pull,
             success_message,
             conflict_message,
-            integration_kind,
             skip_hooks,
             on_progress,
         )
+    }
+
+    fn ensure_pull_available(&self, repo_path: &Path, strategy: &PullStrategy) -> GitResult<()> {
+        let state = self.build_pull_analysis(repo_path)?.state;
+        let (available, reason) = match strategy {
+            PullStrategy::FfOnly => (
+                matches!(state, PullState::BehindOnly),
+                "Fast-forward pull is only available when the branch is behind its upstream.",
+            ),
+            PullStrategy::Rebase => (
+                matches!(state, PullState::BehindOnly | PullState::Divergent),
+                "Rebase pull is only available when remote changes need to be integrated.",
+            ),
+            PullStrategy::Merge => (
+                matches!(state, PullState::BehindOnly | PullState::Divergent),
+                "Merge pull is only available when remote changes need to be integrated.",
+            ),
+        };
+        if available {
+            Ok(())
+        } else {
+            Err(GitError::InvalidInput(reason.to_string()))
+        }
+    }
+
+    fn pull_messages(strategy: &PullStrategy) -> (&'static str, &'static str) {
+        match strategy {
+            PullStrategy::FfOnly => (
+                "Fast-forward pull complete.",
+                "Pull started a conflict resolution flow. Resolve the conflicts, then continue or complete the operation.",
+            ),
+            PullStrategy::Rebase => (
+                "Rebase pull complete.",
+                "Rebase started and needs conflict resolution. Resolve the conflicts, then continue the rebase.",
+            ),
+            PullStrategy::Merge => (
+                "Merge pull complete.",
+                "Merge started and needs conflict resolution. Resolve the conflicts, then complete or abort the merge.",
+            ),
+        }
     }
 
     pub fn merge_branch_with_progress(
@@ -3936,6 +3857,7 @@ impl CliGitHandler {
             args.push(message.clone());
         }
         args.push(request.branch_name.clone());
+        Self::check_ignored_files(&repo_path, Incoming::Merge, &request.branch_name)?;
         let outcome = Self::run_git_with_hook_progress(&repo_path, &args, on_progress)?;
         if let Some(failure) = Self::latest_hook_failure(
             &outcome,
@@ -4073,6 +3995,7 @@ impl CliGitHandler {
                 "Rebase target cannot be empty".to_string(),
             ));
         }
+        Self::check_ignored_files(&repo_path, Incoming::Rebase, onto)?;
         let args = vec!["rebase".to_string(), onto.to_string()];
         let outcome = Self::run_git_with_hook_progress(&repo_path, &args, on_progress)?;
         Self::rebase_hook_attempt_result(
@@ -4328,19 +4251,19 @@ impl GitOperationHandler for CliGitHandler {
 
     fn get_numstat(&self, request: &NumstatRequest) -> GitResult<NumstatResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let file_path = request.file_path.trim();
+        let file_path = request.file_path.as_str();
         if file_path.is_empty() {
             return Err(GitError::InvalidInput("File path is required".to_string()));
         }
 
         let output = if request.staged {
             Self::run_git_without_optional_locks(
-                &["diff", "--cached", "--numstat", "--", file_path],
+                &["--literal-pathspecs", "diff", "--cached", "--numstat", "--", file_path],
                 Some(&repo_path),
             )?
         } else {
             Self::run_git_without_optional_locks(
-                &["diff-files", "--numstat", "--", file_path],
+                &["--literal-pathspecs", "diff-files", "--numstat", "--", file_path],
                 Some(&repo_path),
             )?
         };
@@ -4388,7 +4311,7 @@ impl GitOperationHandler for CliGitHandler {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
         self.execute_pull_command(
             &repo_path,
-            &["pull"],
+            &Self::prepare_pull(&repo_path, None)?,
             &format!("Pulled latest changes in {}", repo_path.display()),
             "Pull started a conflict resolution flow. Resolve the conflicts, then continue or complete the operation.",
         )
@@ -4396,55 +4319,10 @@ impl GitOperationHandler for CliGitHandler {
 
     fn pull_with_strategy(&self, request: &PullStrategyRequest) -> GitResult<OperationResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let analysis = self.build_pull_analysis(&repo_path)?;
-
-        match request.strategy {
-            PullStrategy::FfOnly => {
-                if !matches!(analysis.state, PullState::BehindOnly) {
-                    return Err(GitError::InvalidInput(
-                        "Fast-forward pull is only available when the branch is behind its upstream."
-                            .to_string(),
-                    ));
-                }
-
-                self.execute_pull_command(
-                    &repo_path,
-                    &["pull", "--ff-only"],
-                    "Fast-forward pull complete.",
-                    "Pull started a conflict resolution flow. Resolve the conflicts, then continue or complete the operation.",
-                )
-            }
-            PullStrategy::Rebase => {
-                if !matches!(analysis.state, PullState::BehindOnly | PullState::Divergent) {
-                    return Err(GitError::InvalidInput(
-                        "Rebase pull is only available when remote changes need to be integrated."
-                            .to_string(),
-                    ));
-                }
-
-                self.execute_pull_command(
-                    &repo_path,
-                    &["pull", "--rebase"],
-                    "Rebase pull complete.",
-                    "Rebase started and needs conflict resolution. Resolve the conflicts, then continue the rebase.",
-                )
-            }
-            PullStrategy::Merge => {
-                if !matches!(analysis.state, PullState::BehindOnly | PullState::Divergent) {
-                    return Err(GitError::InvalidInput(
-                        "Merge pull is only available when remote changes need to be integrated."
-                            .to_string(),
-                    ));
-                }
-
-                self.execute_pull_command(
-                    &repo_path,
-                    &["pull", "--no-rebase"],
-                    "Merge pull complete.",
-                    "Merge started and needs conflict resolution. Resolve the conflicts, then complete or abort the merge.",
-                )
-            }
-        }
+        self.ensure_pull_available(&repo_path, &request.strategy)?;
+        let pull = Self::prepare_pull(&repo_path, Some(request.strategy))?;
+        let (success_message, conflict_message) = Self::pull_messages(&request.strategy);
+        self.execute_pull_command(&repo_path, &pull, success_message, conflict_message)
     }
 
     fn commit_changes(&self, request: &CommitRequest) -> GitResult<OperationResult> {
@@ -4553,7 +4431,7 @@ impl GitOperationHandler for CliGitHandler {
         let files: Vec<&str> = request
             .files
             .iter()
-            .map(|file| file.trim())
+            .map(String::as_str)
             .filter(|file| !file.is_empty())
             .collect();
 
@@ -4565,11 +4443,12 @@ impl GitOperationHandler for CliGitHandler {
 
         let mut pathspecs = Vec::new();
         for file in &files {
+            Self::validate_repo_relative_path(file)?;
             pathspecs.extend_from_slice(file.as_bytes());
             pathspecs.push(0);
         }
         Self::run_git_with_stdin(
-            &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            &["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"],
             &repo_path,
             &pathspecs,
         )?;
@@ -4759,13 +4638,13 @@ impl GitOperationHandler for CliGitHandler {
         let patch_path = Self::validate_patch_path(&request.patch_path)?;
         let output = Self::build_patch(request, &repo_path)?;
 
-        if output.trim().is_empty() {
+        if output.is_empty() {
             return Err(GitError::InvalidInput(
                 Self::PATCH_EXPORT_NO_CHANGES.to_string(),
             ));
         }
 
-        fs::write(&patch_path, output.as_bytes())?;
+        fs::write(&patch_path, output)?;
 
         Ok(OperationResult {
             message: Self::PATCH_EXPORT_WRITTEN.to_string(),
@@ -4784,13 +4663,13 @@ impl GitOperationHandler for CliGitHandler {
         let patch_path = Self::validate_patch_path(&request.patch_path)?;
         let output = Self::build_commit_patch(request, &repo_path)?;
 
-        if output.trim().is_empty() {
+        if output.is_empty() {
             return Err(GitError::InvalidInput(
                 Self::PATCH_EXPORT_NO_CHANGES.to_string(),
             ));
         }
 
-        fs::write(&patch_path, output.as_bytes())?;
+        fs::write(&patch_path, output)?;
 
         Ok(OperationResult {
             message: Self::PATCH_EXPORT_WRITTEN.to_string(),
@@ -5091,30 +4970,15 @@ impl GitOperationHandler for CliGitHandler {
 
     fn get_diff(&self, request: &DiffRequest) -> GitResult<FileDiff> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let file_path = request.file_path.trim();
+        let file_path = request.file_path.as_str();
+        Self::validate_repo_relative_path(file_path)?;
         Self::reject_gitlink_file_operation(&repo_path, file_path)?;
         let line_ending = Self::detect_line_ending(&repo_path, file_path, request.staged);
         let detected_file_type =
             Self::detect_file_type_label(&repo_path, file_path, request.staged);
 
-        let mut args = vec!["diff"];
-        if request.staged {
-            args.push("--cached");
-        }
-        args.push("--");
-        args.push(file_path);
-
-        let output = match Self::run_git_without_optional_locks(&args, Some(&repo_path)) {
-            Ok(stdout) => stdout,
-            Err(GitError::CommandFailed {
-                command: _, stderr, ..
-            }) if stderr.is_empty() => {
-                // Empty stderr + non-zero exit: no tracked changes. Fall through to check
-                // whether this is an untracked new file that we can diff with --no-index.
-                String::new()
-            }
-            Err(error) => return Err(error),
-        };
+        let (raw, version) = Self::hunk_diff(&repo_path, file_path, request.staged)?;
+        let output = String::from_utf8_lossy(&raw).into_owned();
 
         // If we got no diff output, only synthesize an all-added diff for files that are truly
         // new (untracked in working tree, or added in index). Otherwise leave it empty.
@@ -5162,6 +5026,7 @@ impl GitOperationHandler for CliGitHandler {
 
         if output.is_empty() {
             return Ok(FileDiff {
+                version: None,
                 file_path: file_path.to_string(),
                 hunks: Vec::new(),
                 is_binary: false,
@@ -5177,6 +5042,7 @@ impl GitOperationHandler for CliGitHandler {
 
         if is_binary_diff {
             return Ok(FileDiff {
+                version: None,
                 file_path: file_path.to_string(),
                 hunks: Vec::new(),
                 is_binary: true,
@@ -5188,6 +5054,8 @@ impl GitOperationHandler for CliGitHandler {
         let hunks = Self::parse_diff_hunks(&output);
 
         Ok(FileDiff {
+            // Hunks shown for an untracked file are not in the diff that staging reads.
+            version: (!raw.is_empty() && !Self::has_several_file_headers(&raw)).then_some(version),
             file_path: file_path.to_string(),
             hunks,
             is_binary: false,
@@ -5257,20 +5125,9 @@ impl GitOperationHandler for CliGitHandler {
     }
 
     fn unstage_file(&self, request: &FileRequest) -> GitResult<OperationResult> {
-        let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let file_path = request.file_path.trim();
-        if Self::has_head_commit(&repo_path)? {
-            Self::run_git(&["restore", "--staged", "--", file_path], Some(&repo_path))?;
-        } else {
-            Self::run_git(&["rm", "--cached", "-f", "--", file_path], Some(&repo_path))?;
-        }
-
-        Ok(OperationResult {
-            message: format!("Unstaged {file_path}"),
-            output: None,
-            repo_path: Some(Self::path_to_string(&repo_path)),
-            backend_used: "git-cli".to_string(),
-            interpreted_error: None,
+        self.unstage_files(&StageFilesRequest {
+            repo_path: request.repo_path.clone(),
+            files: vec![request.file_path.clone()],
         })
     }
 
@@ -5371,95 +5228,19 @@ impl GitOperationHandler for CliGitHandler {
     }
 
     fn stage_hunk(&self, request: &HunkStageRequest) -> GitResult<OperationResult> {
-        let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let file_path = request.file_path.trim();
-        Self::reject_gitlink_file_operation(&repo_path, file_path)?;
-
-        // Get the full diff for the file
-        let diff_output =
-            Self::run_git_without_optional_locks(&["diff", "--", file_path], Some(&repo_path))?;
-
-        if diff_output.is_empty() {
-            return Err(GitError::InvalidInput(
-                "No unstaged changes for this file".to_string(),
-            ));
-        }
-
-        // Extract the diff header (everything before the first hunk)
-        let header = Self::extract_diff_header(&diff_output);
-
-        // Parse hunks from the raw diff
-        let raw_hunks = Self::extract_raw_hunks(&diff_output);
-
-        if request.hunk_index >= raw_hunks.len() {
-            return Err(GitError::InvalidInput(format!(
-                "Hunk index {} out of range (file has {} hunks)",
-                request.hunk_index,
-                raw_hunks.len()
-            )));
-        }
-
-        // Build a patch: header + single hunk
-        let patch = format!("{}\n{}\n", header, raw_hunks[request.hunk_index]);
-
-        Self::run_git_with_stdin(&["apply", "--cached"], &repo_path, patch.as_bytes())?;
-
-        Ok(OperationResult {
-            message: format!("Staged hunk {} of {file_path}", request.hunk_index),
-            output: None,
-            repo_path: Some(Self::path_to_string(&repo_path)),
-            backend_used: "git-cli".to_string(),
-            interpreted_error: None,
-        })
+        Self::apply_reviewed_hunk(request, false)
     }
 
     fn unstage_hunk(&self, request: &HunkStageRequest) -> GitResult<OperationResult> {
-        let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        let file_path = request.file_path.trim();
-        Self::reject_gitlink_file_operation(&repo_path, file_path)?;
-
-        // Get the staged diff for the file.
-        let diff_output = Self::run_git_without_optional_locks(
-            &["diff", "--cached", "--", file_path],
-            Some(&repo_path),
-        )?;
-
-        if diff_output.is_empty() {
-            return Err(GitError::InvalidInput(
-                "No staged changes for this file".to_string(),
-            ));
-        }
-
-        let header = Self::extract_diff_header(&diff_output);
-        let raw_hunks = Self::extract_raw_hunks(&diff_output);
-
-        if request.hunk_index >= raw_hunks.len() {
-            return Err(GitError::InvalidInput(format!(
-                "Hunk index {} out of range (file has {} hunks)",
-                request.hunk_index,
-                raw_hunks.len()
-            )));
-        }
-
-        // Reverse-apply the staged hunk to the index to unstage it.
-        let patch = format!("{}\n{}\n", header, raw_hunks[request.hunk_index]);
-        Self::run_git_with_stdin(&["apply", "-R", "--cached"], &repo_path, patch.as_bytes())?;
-
-        Ok(OperationResult {
-            message: format!("Unstaged hunk {} of {file_path}", request.hunk_index),
-            output: None,
-            repo_path: Some(Self::path_to_string(&repo_path)),
-            backend_used: "git-cli".to_string(),
-            interpreted_error: None,
-        })
+        Self::apply_reviewed_hunk(request, true)
     }
 
     fn discard_files(&self, request: &StageFilesRequest) -> GitResult<OperationResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        Self::discard_paths(&repo_path, &request.files)?;
+        let recovery = Self::discard_reviewed(&repo_path, &request.files, None)?;
         Ok(OperationResult {
             message: String::new(),
-            output: None,
+            output: recovery.map(|path| path.display().to_string()),
             repo_path: Some(Self::path_to_string(&repo_path)),
             backend_used: "git-cli".to_string(),
             interpreted_error: None,
@@ -5511,6 +5292,10 @@ impl GitOperationHandler for CliGitHandler {
             ));
         }
 
+        if let Some(target) = index_commit.as_deref() {
+            Self::check_submodule_checkout(&submodule_path, target, request.recursive)
+                .map_err(Self::submodule_collision)?;
+        }
         let mut args = vec!["-c", "protocol.file.allow=always", "submodule", "update", "--checkout"];
         if request.recursive {
             args.push("--init");
@@ -5594,11 +5379,13 @@ impl GitOperationHandler for CliGitHandler {
         }
         Self::reject_dirty_submodule(&repo_path, &submodule.path, request.recursive)?;
         let submodule_path = Self::ensure_submodule_initialised(&repo_path, &submodule)?;
+        Self::check_submodule_checkout(&submodule_path, &request.target_commit, request.recursive)
+            .map_err(Self::submodule_collision)?;
         let mut output = if current.already_checked_out {
             String::new()
         } else {
             Self::run_git(
-                &["checkout", "--detach", request.target_commit.as_str()],
+                &["checkout", "--no-overwrite-ignore", "--detach", request.target_commit.as_str()],
                 Some(&submodule_path),
             )?
         };
@@ -5752,7 +5539,11 @@ impl GitOperationHandler for CliGitHandler {
             )
         })?;
 
-        let output = Self::run_git(&["pull", "--ff-only"], Some(&submodule_path))?;
+        let pull = Self::prepare_pull(&submodule_path, Some(PullStrategy::FfOnly))
+            .map_err(Self::submodule_collision)?;
+        let args = pull.args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = Self::run_git(&args, Some(&submodule_path))?;
+        Self::update_pulled_submodules(&submodule_path, &pull)?;
 
         Ok(Self::operation_result(
             format!("Pulled submodule {} from {}", submodule.path, upstream),
@@ -5864,7 +5655,7 @@ impl GitOperationHandler for CliGitHandler {
                     .map(|path| String::from_utf8_lossy(path).into_owned())
                     .collect();
                 let untracked: HashSet<String> =
-                    Self::untracked_paths(&repo_path)?.into_iter().collect();
+                    Self::stashable_untracked_paths(&repo_path)?.into_iter().collect();
                 let indexed: HashSet<String> = index_paths
                     .split(|byte| *byte == b'\0')
                     .filter(|path| !path.is_empty())
@@ -6006,13 +5797,18 @@ impl GitOperationHandler for CliGitHandler {
 
     fn list_stash_untracked_paths(&self, request: &RepoRequest) -> GitResult<Vec<String>> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
-        Self::untracked_paths(&repo_path)
+        Self::stashable_untracked_paths(&repo_path)
     }
 
     fn stash_list(&self, request: &RepoRequest) -> GitResult<Vec<StashEntry>> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
+        // List what a restart will act on. If another operation holds the lock,
+        // or recovery fails, the next stash change reports it.
+        if Self::stash_cleanup_pending(&repo_path) {
+            drop(Self::lock_stashes(&repo_path));
+        }
         let output = match Self::run_git(
-            &["stash", "list", "--abbrev=7", "--format=%gd|%h|%s"],
+            &["stash", "list", "--format=%gd|%H|%s"],
             Some(&repo_path),
         ) {
             Ok(o) => o,
@@ -6032,15 +5828,14 @@ impl GitOperationHandler for CliGitHandler {
                     .strip_prefix("stash@{")
                     .and_then(|s| s.strip_suffix('}'))
                     .and_then(|s| s.parse().ok())?;
-                let short_hash = parts
-                    .get(1)
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_default();
+                let oid = parts.get(1)?.to_string();
+                let short_hash = oid.get(..7)?.to_string();
                 let message = parts
                     .get(2)
                     .map(|s| s.trim().to_string())
                     .unwrap_or_default();
                 Some(StashEntry {
+                    oid,
                     index,
                     message,
                     short_hash,
@@ -6054,8 +5849,8 @@ impl GitOperationHandler for CliGitHandler {
     fn stash_apply(&self, request: &StashRequest) -> GitResult<OperationResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
         let _lock = Self::lock_stashes(&repo_path)?;
-        let stash_ref = format!("stash@{{{}}}", request.stash_index);
-        let output = Self::run_git(&["stash", "apply", &stash_ref], Some(&repo_path))?;
+        let stash_ref = &request.oid;
+        let output = Self::apply_stash(&repo_path, &request.oid)?;
         Ok(OperationResult {
             message: format!("Applied {}", stash_ref),
             output: (!output.is_empty()).then_some(output),
@@ -6068,8 +5863,8 @@ impl GitOperationHandler for CliGitHandler {
     fn stash_pop(&self, request: &StashRequest) -> GitResult<OperationResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
         let _lock = Self::lock_stashes(&repo_path)?;
-        let stash_ref = format!("stash@{{{}}}", request.stash_index);
-        let output = Self::run_git(&["stash", "pop", &stash_ref], Some(&repo_path))?;
+        let stash_ref = &request.oid;
+        let output = Self::remove_stash(&repo_path, request, true)?;
         Ok(OperationResult {
             message: format!("Popped {}", stash_ref),
             output: (!output.is_empty()).then_some(output),
@@ -6082,8 +5877,8 @@ impl GitOperationHandler for CliGitHandler {
     fn stash_drop(&self, request: &StashRequest) -> GitResult<OperationResult> {
         let repo_path = Self::normalise_repo_path(&request.repo_path)?;
         let _lock = Self::lock_stashes(&repo_path)?;
-        let stash_ref = format!("stash@{{{}}}", request.stash_index);
-        let output = Self::run_git(&["stash", "drop", &stash_ref], Some(&repo_path))?;
+        let stash_ref = &request.oid;
+        let output = Self::remove_stash(&repo_path, request, false)?;
         Ok(OperationResult {
             message: format!("Dropped {}", stash_ref),
             output: (!output.is_empty()).then_some(output),
@@ -6485,8 +6280,9 @@ impl GitOperationHandler for CliGitHandler {
         };
 
         let mut args = vec!["push"];
-        if request.force_with_lease && request.branch_name.is_none() {
-            args.push("--force-with-lease");
+        let rewrite = Self::rewrite_args(&repo_path, request, &current_branch)?;
+        if let Some((lease, _)) = &rewrite {
+            args.push(lease.as_str());
         }
         if request.push_follow_tags {
             args.push("--follow-tags");
@@ -6495,10 +6291,10 @@ impl GitOperationHandler for CliGitHandler {
             args.push("--set-upstream");
         }
 
+        let source = rewrite.as_ref()
+            .map_or_else(|| format!("refs/heads/{current_branch}"), |(_, oid)| oid.clone());
         let refspec = match (remote, target_remote_branch.as_deref()) {
-            (Some(_), Some(target_branch)) => Some(format!(
-                "refs/heads/{current_branch}:refs/heads/{target_branch}"
-            )),
+            (Some(_), Some(target_branch)) => Some(format!("{source}:refs/heads/{target_branch}")),
             _ => None,
         };
 
@@ -6566,10 +6362,14 @@ impl GitOperationHandler for CliGitHandler {
 
         Self::ensure_no_active_branch_operation(&repo_path, "switch branches")?;
 
-        // `git switch` is available from git 2.23+; fall back to `git checkout` if it fails
-        let result = Self::run_git(&["switch", branch_name], Some(&repo_path));
-        if result.is_err() {
-            Self::run_git(&["checkout", branch_name], Some(&repo_path))?;
+        let result = Self::run_git(&["switch", "--no-overwrite-ignore", branch_name], Some(&repo_path));
+        match result {
+            Err(GitError::CommandFailed { stderr, .. })
+                if stderr.contains("'switch' is not a git command") =>
+            {
+                Self::run_git(&["checkout", "--no-overwrite-ignore", branch_name], Some(&repo_path))?;
+            }
+            other => { other?; }
         }
 
         Ok(OperationResult {
@@ -6675,7 +6475,7 @@ impl GitOperationHandler for CliGitHandler {
         let checkout = request.checkout_after_creation.unwrap_or(false);
 
         let mut args = if checkout {
-            vec!["checkout", "-b", branch_name.as_str()]
+            vec!["checkout", "--no-overwrite-ignore", "-b", branch_name.as_str()]
         } else {
             vec!["branch", branch_name.as_str()]
         };
@@ -6893,7 +6693,7 @@ impl GitOperationHandler for CliGitHandler {
         Self::ensure_valid_remote_name(&repo_path, remote)?;
         Self::ensure_valid_tag_name(&repo_path, tag_name)?;
 
-        Self::run_git(&["push", remote, tag_name], Some(&repo_path))?;
+        Self::run_git(&["push", remote, &format!("refs/tags/{tag_name}:refs/tags/{tag_name}")], Some(&repo_path))?;
 
         Ok(OperationResult {
             message: format!("Pushed tag '{tag_name}' to '{remote}'"),
@@ -6912,7 +6712,8 @@ impl GitOperationHandler for CliGitHandler {
         Self::ensure_valid_remote_name(&repo_path, remote)?;
         Self::ensure_valid_tag_name(&repo_path, tag_name)?;
 
-        Self::run_git(&["push", remote, "--delete", tag_name], Some(&repo_path))?;
+        let args = Self::deletion_args(&repo_path, remote, &format!("refs/tags/{tag_name}"), &request.review)?;
+        Self::run_git(&args.iter().map(String::as_str).collect::<Vec<_>>(), Some(&repo_path))?;
 
         Ok(OperationResult {
             message: format!("Deleted tag '{tag_name}' from remote '{remote}'"),
@@ -6939,8 +6740,8 @@ impl GitOperationHandler for CliGitHandler {
 
         Self::ensure_valid_remote_name(&repo_path, remote)?;
 
-        let refspec = format!(":{branch}");
-        match Self::run_git(&["push", remote, &refspec], Some(&repo_path)) {
+        let args = Self::deletion_args(&repo_path, remote, &format!("refs/heads/{branch}"), &request.review)?;
+        match Self::run_git(&args.iter().map(String::as_str).collect::<Vec<_>>(), Some(&repo_path)) {
             Ok(_) => {}
             Err(GitError::CommandFailed { ref stderr, .. })
                 if stderr.contains("remote ref does not exist") =>
@@ -7079,6 +6880,7 @@ impl GitOperationHandler for CliGitHandler {
         }
 
         args.push(&request.branch_name);
+        Self::check_ignored_files(&repo_path, Incoming::Merge, &request.branch_name)?;
 
         // Allow exit code 1 - git merge exits 1 on conflicts
         let result = Self::run_git_allow_exit_codes(&args, Some(&repo_path), &[1]);
@@ -7152,6 +6954,7 @@ impl GitOperationHandler for CliGitHandler {
             ));
         }
 
+        Self::check_ignored_files(&repo_path, Incoming::Rebase, onto)?;
         let output = Self::run_git_allow_exit_codes(&["rebase", onto], Some(&repo_path), &[1])?;
         let rebase_in_progress = Self::is_rebase_in_progress(&repo_path);
         let conflicted_files = if rebase_in_progress {
@@ -7255,6 +7058,7 @@ impl GitOperationHandler for CliGitHandler {
             ));
         }
 
+        Self::check_ignored_files(&repo_path, Incoming::Commit, commit_hash)?;
         let output =
             Self::run_git_allow_exit_codes(&["cherry-pick", commit_hash], Some(&repo_path), &[1])?;
         let cherry_pick_in_progress = Self::is_cherry_pick_in_progress(&repo_path);
@@ -7356,6 +7160,7 @@ impl GitOperationHandler for CliGitHandler {
             ));
         }
 
+        Self::check_ignored_files(&repo_path, Incoming::Revert, commit_hash)?;
         let output = Self::run_git_allow_exit_codes(
             &["revert", "--no-edit", commit_hash],
             Some(&repo_path),
@@ -7461,10 +7266,16 @@ impl GitOperationHandler for CliGitHandler {
             ResetMode::Mixed => "--mixed",
             ResetMode::Hard => "--hard",
         };
-        Self::run_git(
-            &["reset", mode_flag, request.target.trim()],
+        let target = Self::run_git(
+            &["rev-parse", "--verify", "--end-of-options", &format!("{}^{{commit}}", request.target.trim())],
             Some(&repo_path),
         )?;
+        if matches!(request.mode, ResetMode::Hard) {
+            Self::check_reset_paths(&repo_path, &target)?;
+            Self::run_git(&["reset", mode_flag, "--no-recurse-submodules", &target, "--"], Some(&repo_path))?;
+        } else {
+            Self::run_git(&["reset", mode_flag, &target, "--"], Some(&repo_path))?;
+        }
         let mode_label = match request.mode {
             ResetMode::Soft => "soft",
             ResetMode::Mixed => "mixed",
@@ -7679,7 +7490,7 @@ impl CliGitHandler {
         staged: bool,
     ) -> Option<LineEndingStyle> {
         let output =
-            Self::run_git(&["ls-files", "--eol", "--", file_path], Some(repo_path)).ok()?;
+            Self::run_git(&["--literal-pathspecs", "ls-files", "--eol", "--", file_path], Some(repo_path)).ok()?;
         let first_line = output.lines().find(|line| !line.trim().is_empty())?;
 
         let prefix = if staged { "i/" } else { "w/" };
@@ -7739,10 +7550,10 @@ impl CliGitHandler {
     fn is_untracked_file(repo_path: &Path, file_path: &str) -> bool {
         let output = match Self::run_git_without_optional_locks(
             &[
-                "-c",
-                "core.quotepath=false",
+                "--literal-pathspecs",
                 "status",
                 "--porcelain=v1",
+                "-z",
                 "--",
                 file_path,
             ],
@@ -7752,16 +7563,13 @@ impl CliGitHandler {
             Err(_) => return false,
         };
 
-        output.lines().any(|line| {
-            line.strip_prefix("?? ")
-                .map(|path| path.trim() == file_path)
-                .unwrap_or(false)
-        })
+        output.split('\0').any(|entry| entry.strip_prefix("?? ") == Some(file_path))
     }
 
     fn is_added_in_index(repo_path: &Path, file_path: &str) -> bool {
         let output = match Self::run_git(
             &[
+                "--literal-pathspecs",
                 "-c",
                 "core.quotepath=false",
                 "diff",
@@ -7825,6 +7633,7 @@ impl CliGitHandler {
         };
 
         FileDiff {
+            version: None,
             file_path: file_path.to_string(),
             hunks: vec![hunk],
             is_binary: false,
@@ -8307,42 +8116,6 @@ impl CliGitHandler {
         }
 
         (old_start, new_start)
-    }
-
-    fn extract_diff_header(diff_output: &str) -> String {
-        let mut header_lines = Vec::new();
-        for line in diff_output.lines() {
-            if line.starts_with("@@") {
-                break;
-            }
-            header_lines.push(line);
-        }
-        header_lines.join("\n")
-    }
-
-    fn extract_raw_hunks(diff_output: &str) -> Vec<String> {
-        let mut hunks = Vec::new();
-        let mut current_hunk_lines: Vec<&str> = Vec::new();
-        let mut in_hunk = false;
-
-        for line in diff_output.lines() {
-            if line.starts_with("@@") {
-                if in_hunk && !current_hunk_lines.is_empty() {
-                    hunks.push(current_hunk_lines.join("\n"));
-                    current_hunk_lines.clear();
-                }
-                in_hunk = true;
-                current_hunk_lines.push(line);
-            } else if in_hunk {
-                current_hunk_lines.push(line);
-            }
-        }
-
-        if !current_hunk_lines.is_empty() {
-            hunks.push(current_hunk_lines.join("\n"));
-        }
-
-        hunks
     }
 }
 

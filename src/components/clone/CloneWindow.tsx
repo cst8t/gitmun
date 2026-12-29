@@ -126,10 +126,14 @@ export function CloneWindow() {
       await getCurrentWindow().close();
     } catch (e) {
       const msg = String(e);
-      if (msg.includes("cancelled")) {
+      const keptPath = msg.match(/^GITMUN_CLONE_KEPT:([\s\S]+)$/)?.[1];
+      if (!keptPath && msg.includes("cancelled")) {
         setStatus(t("log.cloneCancelled"));
       } else {
-        const message = t("log.cloneFailed", { message: msg });
+        const message = t("log.cloneFailed", {
+          message: keptPath ? t("errors.cloneKept", { path: keptPath })
+            : msg.includes("GITMUN_CLONE_DESTINATION") ? t("errors.cloneDestination") : msg,
+        });
         setStatus(message);
         appendResultLog("error", message, "unknown", destinationValue);
       }

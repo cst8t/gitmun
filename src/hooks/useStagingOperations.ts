@@ -8,6 +8,7 @@ import type {ToastType} from "./useToast";
 type UseStagingOperationsOptions = {
   repoPath: string | null;
   confirmRevert: boolean;
+  directories?: string[];
   onSetConfirmRevert: (confirmRevert: boolean) => void;
   refreshStatus: (options?: {throwOnError?: boolean}) => Promise<void>;
   showToast: (message: string, type?: ToastType) => void;
@@ -22,6 +23,7 @@ function getFileName(path: string): string {
 export function useStagingOperations({
   repoPath,
   confirmRevert,
+  directories = [],
   onSetConfirmRevert,
   refreshStatus,
   showToast,
@@ -29,7 +31,8 @@ export function useStagingOperations({
   finishOperation,
 }: UseStagingOperationsOptions) {
   const {t} = useTranslation("projectView");
-  const [revertPendingPaths, setRevertPendingPaths] = useState<string[] | null>(null);
+  const [pending, setPending] = useState<{repo: string; paths: string[]; version: string} | null>(null);
+  const revertPendingPaths = pending?.repo === repoPath ? pending.paths : null;
 
   const runStagingOperation = useCallback(async (
     kind: StagingOperationKind,
@@ -101,15 +104,22 @@ export function useStagingOperations({
     });
   }, [repoPath, refreshStatus, runStagingOperation, showToast, t]);
 
-  const revertFiles = useCallback(async (paths: string[]) => {
+  const revertFiles = useCallback(async (paths: string[], version: string) => {
     if (!repoPath || paths.length === 0) return;
     await runStagingOperation("revert", paths.length, async () => {
       try {
-        const result = await api.discardFiles(repoPath, paths);
+        const result = await api.discardFiles(repoPath, paths, version);
         showToast(t("toast.revertedFiles", {count: paths.length, file: getFileName(paths[0])}), "error");
-        appendResultLog("info", t("log.revertedFiles", {count: paths.length, path: paths[0]}), result.backendUsed);
+        const message = t("log.revertedFiles", {count: paths.length, path: paths[0]});
+        appendResultLog(
+          "info",
+          result.output ? t("log.revertedFilesRecovery", {message, path: result.output}) : message,
+          result.backendUsed,
+        );
       } catch (error) {
-        const message = String(error).includes("GITMUN_DISCARD_UNSAFE")
+        const recovery = String(error).match(/^GITMUN_DISCARD_RECOVERY:([\s\S]+)$/);
+        const message = recovery ? t("toast.revertRecovery", {path: recovery[1]})
+          : String(error).includes("GITMUN_DISCARD_UNSAFE")
           ? t("toast.revertUnsafe")
           : t("toast.revertFailed");
         showToast(message, "error");
@@ -124,39 +134,32 @@ export function useStagingOperations({
     });
   }, [repoPath, refreshStatus, runStagingOperation, showToast, t]);
 
-  const discardFile = useCallback((path: string) => {
-    if (confirmRevert) {
-      setRevertPendingPaths([path]);
-    } else {
-      void revertFiles([path]);
+  const prepareDiscard = useCallback(async (paths: string[], alwaysConfirm = false) => {
+    if (!repoPath || !paths.length) return;
+    try {
+      const version = await api.previewDiscard(repoPath, paths, directories);
+      if (alwaysConfirm || confirmRevert || paths.length > 1) setPending({repo: repoPath, paths, version});
+      else await revertFiles(paths, version);
+    } catch {
+      showToast(t("toast.revertUnsafe"), "error");
     }
-  }, [confirmRevert, revertFiles]);
+  }, [repoPath, directories, confirmRevert, revertFiles, showToast, t]);
 
-  const discardFiles = useCallback((paths: string[]) => {
-    if (paths.length === 0) return;
-    if (confirmRevert || paths.length > 1) {
-      setRevertPendingPaths(paths);
-    } else {
-      void revertFiles(paths);
-    }
-  }, [confirmRevert, revertFiles]);
-
-  const discardAll = useCallback((paths: string[]) => {
-    if (paths.length > 0) setRevertPendingPaths(paths);
-  }, []);
+  const discardFile = (path: string) => prepareDiscard([path]);
+  const discardFiles = (paths: string[]) => prepareDiscard(paths);
+  const discardAll = (paths: string[]) => prepareDiscard(paths, true);
 
   const confirmDiscard = useCallback(async (dontShowAgain: boolean) => {
-    const paths = revertPendingPaths;
-    setRevertPendingPaths(null);
-    if (!paths) return;
+    setPending(null);
+    if (!pending || pending.repo !== repoPath) return;
     if (dontShowAgain) {
       onSetConfirmRevert(false);
       await api.setConfirmRevert(false).catch(() => {});
     }
-    await revertFiles(paths);
-  }, [onSetConfirmRevert, revertFiles, revertPendingPaths]);
+    await revertFiles(pending.paths, pending.version);
+  }, [onSetConfirmRevert, revertFiles, pending, repoPath]);
 
-  const cancelDiscard = useCallback(() => setRevertPendingPaths(null), []);
+  const cancelDiscard = useCallback(() => setPending(null), []);
 
   const stageAll = useCallback(async () => {
     if (!repoPath) return;

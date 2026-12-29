@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use super::ignored_files::Incoming;
 use super::{CliGitHandler, GitError, GitResult};
 
 pub(crate) const JOURNAL_NAME: &str = "gitmun-quick-pull.json";
@@ -248,6 +249,8 @@ pub fn finish(
     let Some((_, oid)) = stash(path, &current)? else {
         return Ok(RestoreOutcome::Retained);
     };
+    // Refusing before the phase changes leaves the saved changes restorable.
+    CliGitHandler::check_ignored_files(path, Incoming::Stash, &oid)?;
     current.phase = Phase::Applying;
     save(path, &current, false)?;
     if git(path, &["stash", "apply", "--index", &oid]).is_err() {
@@ -260,8 +263,11 @@ pub fn finish(
     save(path, &current, false)?;
     let dropped = match stash(path, &current)? {
         Some((reference, matching_oid)) if matching_oid == oid => {
-            git(path, &["rev-parse", "--verify", &reference]).is_ok_and(|value| value.trim() == oid)
-                && git(path, &["stash", "drop", &reference]).is_ok()
+            let before = CliGitHandler::stash_ids(path)?;
+            before.lines().enumerate().any(|(slot, id)| {
+                id == oid && reference == format!("stash@{{{slot}}}")
+                    && CliGitHandler::remove_stash_entry(path, &before, slot).is_ok()
+            })
         }
         _ => false,
     };
