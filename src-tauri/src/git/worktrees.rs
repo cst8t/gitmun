@@ -30,6 +30,7 @@ pub struct WorktreeInfo {
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeList {
     pub common_dir: PathBuf,
+    pub location_base: Option<String>,
     pub worktrees: Vec<WorktreeInfo>,
 }
 
@@ -57,11 +58,11 @@ fn invalid(code: &str) -> GitError {
     GitError::InvalidInput(format!("GITMUN_WORKTREE_{code}"))
 }
 
-fn parse(bytes: &[u8]) -> GitResult<Vec<WorktreeInfo>> {
+fn parse(bytes: &[u8], separator: char) -> GitResult<Vec<WorktreeInfo>> {
     // Preserve spaces and newlines in names. Never navigate via a lossy path.
     let output = std::str::from_utf8(bytes).map_err(|_| invalid("ENCODING"))?;
     let mut trees = Vec::new();
-    for field in output.split('\0').filter(|s| !s.is_empty()) {
+    for field in output.split(separator).filter(|s| !s.is_empty()) {
         let (key, value) = field.split_once(' ').unwrap_or((field, ""));
         if key == "worktree" {
             trees.push(WorktreeInfo {
@@ -95,10 +96,106 @@ fn parse(bytes: &[u8]) -> GitResult<Vec<WorktreeInfo>> {
 }
 
 pub(crate) fn registered(root: &Path) -> GitResult<Vec<WorktreeInfo>> {
-    parse(&CliGitHandler::run_git_bytes(
-        &["worktree", "list", "--porcelain", "-z"],
-        Some(root),
-    )?)
+    let list = |args: &[&str]| CliGitHandler::run_git_bytes(args, Some(root));
+    let mut trees = match list(&["worktree", "list", "--porcelain", "-z"]) {
+        Ok(output) => parse(&output, '\0')?,
+        // Git before 2.36 rejects -z with its usage exit code.
+        Err(GitError::CommandFailed {
+            exit_code: Some(129),
+            ..
+        }) => parse(&list(&["worktree", "list", "--porcelain"])?, '\n')?,
+        Err(error) => return Err(error),
+    };
+    let main = &mut trees[0];
+    if !main.is_bare
+        && !Path::new(&main.path).join(".git").exists()
+        && let Some(path) = configured_worktree(root)?
+    {
+        main.path = path;
+    }
+    Ok(trees)
+}
+
+// Git lists a submodule's main checkout as its directory under .git/modules.
+fn configured_worktree(root: &Path) -> GitResult<Option<String>> {
+    let common = common_dir(root)?;
+    let Ok(value) = CliGitHandler::run_git_bytes(
+        &["--git-dir=.", "config", "--get", "core.worktree"],
+        Some(&common),
+    ) else {
+        return Ok(None);
+    };
+    let value = std::str::from_utf8(&value).map_err(|_| invalid("ENCODING"))?;
+    let Ok(path) = canonical(&common.join(value.trim_end_matches('\n'))) else {
+        return Ok(None);
+    };
+    Ok(checked_path(&path).ok().map(|path| {
+        if cfg!(windows) {
+            path.replace('\\', "/")
+        } else {
+            path.to_owned()
+        }
+    }))
+}
+
+// A submodule's siblings are inside the superproject, so suggest a location beside that instead.
+fn location_base(main: &WorktreeInfo) -> GitResult<Option<String>> {
+    let path = Path::new(&main.path);
+    if main.is_bare || !path.join(".git").is_file() {
+        return Ok(None);
+    }
+    let mut outer = None;
+    let mut current = path.to_owned();
+    loop {
+        let output = CliGitHandler::run_git_bytes(
+            &["rev-parse", "--show-superproject-working-tree"],
+            Some(&current),
+        )?;
+        let parent = std::str::from_utf8(&output)
+            .map_err(|_| invalid("ENCODING"))?
+            .trim_end_matches('\n');
+        if parent.is_empty() {
+            break;
+        }
+        current = parent.into();
+        outer = Some(parent.to_owned());
+    }
+    let name = path.file_name().and_then(|name| name.to_str());
+    Ok(outer
+        .zip(name)
+        .map(|(outer, name)| format!("{outer}-{name}")))
+}
+
+/// Resolve a path to the ordinary form Git accepts, including on network shares.
+pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    dunce::canonicalize(path).map(plain)
+}
+
+/// Resolve as much of a path as still exists.
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let (Ok(base), Ok(rest)) = (canonical(ancestor), path.strip_prefix(ancestor)) {
+            return base.components().chain(rest.components()).collect();
+        }
+    }
+    plain(dunce::simplified(path).to_owned())
+}
+
+fn plain(path: PathBuf) -> PathBuf {
+    // dunce only simplifies drive paths. Keep long and unusual names in their verbatim form.
+    match path
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\UNC\"))
+    {
+        Some(share)
+            if cfg!(windows)
+                && share.len() < 250
+                && !share.split('\\').any(|name| name.ends_with(['.', ' '])) =>
+        {
+            format!(r"\\{share}").into()
+        }
+        _ => path,
+    }
 }
 
 fn common_dir(root: &Path) -> GitResult<PathBuf> {
@@ -107,9 +204,9 @@ fn common_dir(root: &Path) -> GitResult<PathBuf> {
         Some(root),
     )?;
     let path = std::str::from_utf8(&raw).map_err(|_| invalid("ENCODING"))?;
-    Ok(dunce::canonicalize(
+    Ok(canonical(Path::new(
         path.strip_suffix('\n').unwrap_or(path),
-    )?)
+    ))?)
 }
 
 fn checked_path(path: &Path) -> GitResult<&str> {
@@ -127,9 +224,19 @@ fn checked_path(path: &Path) -> GitResult<&str> {
 
 fn checkout_path(path: &Path) -> GitResult<PathBuf> {
     checked_path(path)?;
-    let resolved = dunce::canonicalize(path).map_err(|_| invalid("UNAVAILABLE"))?;
+    let resolved = canonical(path).map_err(|_| invalid("UNAVAILABLE"))?;
     checked_path(&resolved)?;
     Ok(resolved)
+}
+
+// Keep mapped and substituted drive letters rather than replacing them with their target.
+fn navigation_path(resolved: &Path, registered: &str) -> PathBuf {
+    let native = PathBuf::from(registered.replace('/', "\\"));
+    if cfg!(windows) && native.components().next() != resolved.components().next() {
+        native
+    } else {
+        resolved.to_owned()
+    }
 }
 
 fn destination(path: &Path, common: &Path) -> GitResult<()> {
@@ -147,7 +254,7 @@ fn destination(path: &Path, common: &Path) -> GitResult<()> {
         .ancestors()
         .find(|p| p.exists())
         .ok_or_else(|| invalid("PATH"))?;
-    let ancestor = dunce::canonicalize(existing)?;
+    let ancestor = canonical(existing)?;
     if !ancestor.is_dir()
         || ancestor.starts_with(common)
         || CliGitHandler::run_git_bytes(&["rev-parse", "--git-dir"], Some(&ancestor)).is_ok()
@@ -173,7 +280,7 @@ impl GitService {
                 });
                 tree.registration_id = dirs
                     .iter()
-                    .find(|(_, path)| path == Path::new(&tree.path))
+                    .find(|(_, path)| path.as_ref().is_ok_and(|p| p == Path::new(&tree.path)))
                     .map(|(id, _)| id.clone());
             }
             let Ok(path) = checkout_path(Path::new(&tree.path)) else {
@@ -184,6 +291,7 @@ impl GitService {
         }
         Ok(WorktreeList {
             common_dir,
+            location_base: location_base(&worktrees[0]).unwrap_or_default(),
             worktrees,
         })
     }
@@ -191,13 +299,18 @@ impl GitService {
     pub fn validate_worktree(&self, repo: &str, target: &str) -> GitResult<String> {
         let list = self.get_worktrees(repo)?;
         let path = checkout_path(Path::new(target))?;
-        if !list.worktrees.iter().any(|t| {
-            t.is_available
-                && dunce::canonicalize(&t.path).is_ok_and(|registered| registered == path)
-        }) || common_dir(&path)? != list.common_dir
-        {
+        let tree = list
+            .worktrees
+            .iter()
+            .find(|t| {
+                t.is_available
+                    && canonical(Path::new(&t.path)).is_ok_and(|registered| registered == path)
+            })
+            .ok_or_else(|| invalid("UNAVAILABLE"))?;
+        if common_dir(&path)? != list.common_dir {
             return Err(invalid("UNAVAILABLE"));
         }
+        let path = navigation_path(&path, &tree.path);
         let target = checked_path(&path)?;
         self.validate_repo_path(target)?;
         Ok(target.to_owned())
@@ -233,6 +346,7 @@ impl GitService {
         }
         let exists = git(&["show-ref", "--verify", "--quiet", &reference]).is_ok();
         let dest = request.destination.as_str();
+        let mut start = None;
         let args = match &request.mode {
             Mode::Existing => {
                 if !exists {
@@ -247,17 +361,17 @@ impl GitService {
                 let valid_ref = (start_point.starts_with("refs/heads/")
                     || start_point.starts_with("refs/remotes/"))
                     && git(&["check-ref-format", start_point]).is_ok();
-                if (start_point != "HEAD" && !valid_ref)
-                    || git(&[
-                        "rev-parse",
-                        "--verify",
-                        "--end-of-options",
-                        &format!("{start_point}^{{commit}}"),
-                    ])
-                    .is_err()
-                {
+                if start_point != "HEAD" && !valid_ref {
                     return Err(invalid("START"));
                 }
+                let commit = git(&[
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{start_point}^{{commit}}"),
+                ])
+                .map_err(|_| invalid("START"))?;
+                start = Some(String::from_utf8(commit).map_err(|_| invalid("START"))?);
                 vec![
                     "worktree",
                     "add",
@@ -276,7 +390,17 @@ impl GitService {
             "GITMUN_WORKTREE_CREATED".into(),
             Some("post-checkout"),
             on_progress,
-        )?;
+        )
+        .inspect_err(|error| {
+            // Git creates the branch before the checkout and keeps it if the checkout fails.
+            if let Some(start) = &start
+                && !error.to_string().contains("already exists")
+                && registered(root)
+                    .is_ok_and(|trees| trees.iter().all(|t| t.branch.as_deref() != Some(branch)))
+            {
+                drop(git(&["update-ref", "-d", &reference, start.trim()]));
+            }
+        })?;
         if let GitHookAttemptResult::Completed { result, .. } = &mut attempt {
             result.repo_path = Some(dest.into());
         }
@@ -332,13 +456,120 @@ mod tests {
 
     #[test]
     fn preserves_unusual_paths_unborn_and_detached_states() {
-        let trees=parse(b"worktree /a\n b\0HEAD 0000\0branch refs/heads/main\0\0worktree /c\0HEAD 1234\0detached\0locked away\0\0worktree /d\0prunable missing\0\0").unwrap();
+        let trees=parse(b"worktree /a\n b\0HEAD 0000\0branch refs/heads/main\0\0worktree /c\0HEAD 1234\0detached\0locked away\0\0worktree /d\0prunable missing\0\0", '\0').unwrap();
         assert_eq!(trees[0].path, "/a\n b");
         assert!(trees[0].is_main && trees[0].head.is_none());
         assert!(trees[1].is_detached && trees[1].is_locked);
         assert_eq!(trees[1].lock_reason.as_deref(), Some("away"));
         assert!(trees[2].is_prunable);
-        assert!(parse(b"worktree /bad\xff\0").is_err());
+        assert!(parse(b"worktree /bad\xff\0", '\0').is_err());
+    }
+
+    #[test]
+    fn parses_line_output_from_older_git() {
+        let (_dir, request) = fixture();
+        let root = Path::new(&request.repo_path);
+        git(
+            root,
+            &["worktree", "add", "-b", "topic", &request.destination],
+        );
+        let output = git(root, &["worktree", "list", "--porcelain"]);
+        let trees = parse(&output, '\n').unwrap();
+        let expected = registered(root).unwrap();
+        assert_eq!(trees.len(), 2);
+        for (tree, expected) in trees.iter().zip(&expected) {
+            assert_eq!(
+                (&tree.path, &tree.branch),
+                (&expected.path, &expected.branch)
+            );
+            assert_eq!(tree.head, expected.head);
+        }
+    }
+
+    #[test]
+    fn failed_checkout_does_not_leave_the_new_branch_behind() {
+        let (_dir, request) = fixture();
+        let root = Path::new(&request.repo_path);
+        fs::write(root.join("notes.txt"), "text").unwrap();
+        git(root, &["add", "notes.txt"]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-m",
+                "notes",
+            ],
+        );
+        fs::write(
+            root.join(".git/info/attributes"),
+            "notes.txt filter=broken\n",
+        )
+        .unwrap();
+        git(root, &["config", "filter.broken.smudge", "false"]);
+        git(root, &["config", "filter.broken.required", "true"]);
+        let service = GitService::new();
+        assert!(create(&service, &request).is_err());
+        assert_eq!(git(root, &["branch", "--list", &request.branch]), b"");
+        git(root, &["config", "filter.broken.smudge", "cat"]);
+        create(&service, &request).unwrap();
+    }
+
+    #[test]
+    fn submodule_lists_its_working_tree_and_suggests_an_outer_location() {
+        let (dir, request) = fixture();
+        let outer = dir.path().join("outer");
+        fs::create_dir(&outer).unwrap();
+        git(&outer, &["init"]);
+        git(
+            &outer,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--",
+                &request.repo_path,
+                "library",
+            ],
+        );
+        let inner = outer.join("library");
+        let service = GitService::new();
+        let list = service.get_worktrees(inner.to_str().unwrap()).unwrap();
+        assert_eq!(list.worktrees.len(), 1);
+        let main = &list.worktrees[0];
+        assert!(main.is_main && main.is_active && main.is_available);
+        let base = list.location_base.unwrap();
+        assert!(base.ends_with("outer-library"), "{base}");
+        let linked = format!("{base}-topic");
+        git(&inner, &["worktree", "add", "-b", "topic", &linked]);
+        let list = service.get_worktrees(&linked).unwrap();
+        assert!(list.worktrees[0].is_available && list.worktrees[1].is_active);
+        service
+            .validate_worktree(&linked, &list.worktrees[0].path)
+            .unwrap();
+        assert!(
+            service
+                .get_worktrees(&request.repo_path)
+                .unwrap()
+                .location_base
+                .is_none()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_paths_use_the_form_git_accepts() {
+        let share = PathBuf::from(r"\\server\share\repo");
+        assert_eq!(plain(PathBuf::from(r"\\?\UNC\server\share\repo")), share);
+        assert_eq!(share, Path::new("//server/share/repo"));
+        let verbatim = PathBuf::from(r"\\?\UNC\server\share\repo.");
+        assert_eq!(plain(verbatim.clone()), verbatim);
+        assert_eq!(navigation_path(&share, "Z:/repo"), Path::new(r"Z:\repo"));
+        assert_eq!(navigation_path(&share, "//server/share/repo"), share);
     }
 
     #[test]

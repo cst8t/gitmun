@@ -1009,7 +1009,7 @@ export type WorktreeInfo = {
     isAvailable: boolean;
 };
 
-export type WorktreeList = { commonDir: string; worktrees: WorktreeInfo[] };
+export type WorktreeList = { commonDir: string; locationBase?: string | null; worktrees: WorktreeInfo[] };
 
 export type CreateWorktreeRequest = {
     repoPath: string;

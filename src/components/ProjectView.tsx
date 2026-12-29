@@ -1640,16 +1640,17 @@ export function ProjectView(props: ProjectViewProps) {
     }
   }, [repoPath, hasWorkingTreeChanges, showToast, t]);
 
+  const switchRequest = useRef(0);
+  useEffect(() => () => { switchRequest.current++; }, []);
   const handleSwitchBranch = useCallback(async (branchName: string) => {
     if (mutationBlocked()) return;
     if (!repoPath) return;
-    const list = await refreshWorktrees();
-    if (!list) {
-      if (list === null) showToast(t("errors.LIST", {ns: "worktrees"}), "error");
-      return;
-    }
-    if (mutationBlocked()) return;
-    const owner = list.worktrees.find(tree => !tree.isActive && tree.branch === branchName);
+    // Only another switch supersedes this lookup. Background refreshes must not cancel the click.
+    const request = ++switchRequest.current;
+    const list = await api.getWorktrees(repoPath).catch(() => null);
+    if (request !== switchRequest.current || mutationBlocked()) return;
+    // Git still refuses an occupied branch when discovery is unavailable.
+    const owner = list?.worktrees.find(tree => !tree.isActive && tree.branch === branchName);
     if (owner) {
       await worktrees.open(owner.path);
       return;
@@ -1700,7 +1701,7 @@ export function ProjectView(props: ProjectViewProps) {
       }
       await refreshStatus();
     }
-  }, [repoPath, refreshWorktrees, worktrees.open, cherryPickInProgress, rebaseInProgress, mergeInProgress, currentBranch, hasWorkingTreeChanges, refreshAll, refreshStatus, runCheckoutHookOperation, showToast, stashBeforeBranchSwitch, t]);
+  }, [repoPath, worktrees.open, cherryPickInProgress, rebaseInProgress, mergeInProgress, currentBranch, hasWorkingTreeChanges, refreshAll, refreshStatus, runCheckoutHookOperation, showToast, stashBeforeBranchSwitch, t]);
 
   const handleCreateBranch = useCallback(async (request: CreateBranchRequest) => {
     if (mutationBlocked()) return;

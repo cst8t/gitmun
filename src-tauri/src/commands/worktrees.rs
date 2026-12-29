@@ -1,8 +1,10 @@
+use crate::git::error::GitError;
 use crate::git::worktrees::management::{
     self, Removal, Status,
     archives::{self, Archive, Candidate, Outcome, Review},
 };
-use crate::instance_coordinator::{refresh_worktree_windows, with_open_checkouts};
+use crate::git::worktrees::{canonical, resolved};
+use crate::instance_coordinator::{open_checkouts, refresh_worktree_windows};
 use std::path::{Path, PathBuf};
 
 async fn run<T: Send + 'static>(
@@ -33,7 +35,7 @@ fn apply_mutation<T>(
         let targets = trees
             .into_iter()
             .filter(|t| !t.is_bare && !t.is_prunable)
-            .filter_map(|t| dunce::canonicalize(t.path).ok())
+            .filter_map(|t| canonical(Path::new(&t.path)).ok())
             .collect::<Vec<_>>();
         refresh(&targets);
     }
@@ -45,18 +47,16 @@ pub async fn get_open_worktrees(repo_path: String) -> Result<Vec<String>, String
     run(move || {
         let trees =
             crate::git::worktrees::registered(Path::new(&repo_path)).map_err(|e| e.to_string())?;
-        let active = dunce::canonicalize(repo_path).map_err(|e| e.to_string())?;
-        with_open_checkouts(|open| {
-            Ok(trees
-                .into_iter()
-                .filter(|t| {
-                    let path =
-                        dunce::canonicalize(&t.path).unwrap_or_else(|_| PathBuf::from(&t.path));
-                    path != active && open.iter().any(|p| p.starts_with(&path))
-                })
-                .map(|t| t.path)
-                .collect())
-        })
+        let active = canonical(Path::new(&repo_path)).map_err(|e| e.to_string())?;
+        let open = open_checkouts()?;
+        Ok(trees
+            .into_iter()
+            .filter(|t| {
+                let path = resolved(Path::new(&t.path));
+                path != active && open.iter().any(|p| p.starts_with(&path))
+            })
+            .map(|t| t.path)
+            .collect())
     })
     .await
 }
@@ -92,9 +92,8 @@ pub async fn unlock_worktree(repo_path: String, review: management::Unlock) -> R
 pub async fn preview_remove_worktree(repo_path: String, target: String) -> Result<Removal, String> {
     run(move || {
         let preview = management::preview(&repo_path, &target).map_err(|e| e.to_string())?;
-        with_open_checkouts(|open| {
-            management::ensure_unused(Path::new(&target), open).map_err(|e| e.to_string())
-        })?;
+        management::ensure_unused(Path::new(&target), &open_checkouts()?)
+            .map_err(|e| e.to_string())?;
         Ok(preview)
     })
     .await
@@ -107,10 +106,8 @@ pub async fn remove_worktree(
     acknowledged: bool,
 ) -> Result<(), String> {
     mutate(repo_path, move |repo, attempted| {
-        with_open_checkouts(|open| {
-            management::remove(repo, &preview, acknowledged, open, attempted)
-                .map_err(|e| e.to_string())
-        })
+        let open = || open_checkouts().map_err(GitError::InvalidInput);
+        management::remove(repo, &preview, acknowledged, open, attempted).map_err(|e| e.to_string())
     })
     .await
 }
@@ -118,7 +115,7 @@ pub async fn remove_worktree(
 #[tauri::command]
 pub async fn preview_archive_worktrees(repo_path: String) -> Result<Vec<Review>, String> {
     run(move || {
-        let open = with_open_checkouts(|paths| Ok(paths.to_vec()))?;
+        let open = open_checkouts()?;
         archives::preview(&repo_path, &open).map_err(|e| e.to_string())
     })
     .await
@@ -130,9 +127,8 @@ pub async fn archive_worktrees(
     selection: Vec<Candidate>,
 ) -> Result<Vec<Outcome>, String> {
     mutate(repo_path, move |repo, attempted| {
-        with_open_checkouts(|open| {
-            archives::archive(repo, &selection, open, attempted).map_err(|e| e.to_string())
-        })
+        let open = open_checkouts()?;
+        archives::archive(repo, &selection, &open, attempted).map_err(|e| e.to_string())
     })
     .await
 }
@@ -148,9 +144,8 @@ pub async fn restore_worktree_registration(
     archive: Archive,
 ) -> Result<(), String> {
     mutate(repo_path, move |repo, attempted| {
-        with_open_checkouts(|open| {
-            archives::restore(repo, &archive, open, attempted).map_err(|e| e.to_string())
-        })
+        let open = open_checkouts()?;
+        archives::restore(repo, &archive, &open, attempted).map_err(|e| e.to_string())
     })
     .await
 }
@@ -162,10 +157,8 @@ pub async fn delete_worktree_archive(
     acknowledged: bool,
 ) -> Result<(), String> {
     mutate(repo_path, move |repo, attempted| {
-        with_open_checkouts(|open| {
-            archives::delete(repo, &archive, acknowledged, open, attempted)
-                .map_err(|e| e.to_string())
-        })
+        let open = open_checkouts()?;
+        archives::delete(repo, &archive, acknowledged, &open, attempted).map_err(|e| e.to_string())
     })
     .await
 }

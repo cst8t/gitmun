@@ -3360,9 +3360,11 @@ impl CliGitHandler {
         {
             return Err(GitError::InvalidInput("GITMUN_BRANCH_INVALID".to_string()));
         }
-        if super::worktrees::registered(&path)?
-            .iter()
-            .any(|tree| tree.branch.as_deref() == Some(branch))
+        // Only branch names matter here, so older Git and unusual worktree paths must not stop a pull.
+        let worktrees = Self::run_git(&["worktree", "list", "--porcelain"], Some(&path))?;
+        if worktrees
+            .lines()
+            .any(|line| line.strip_prefix("branch ") == Some(reference.as_str()))
         {
             return Err(GitError::InvalidInput(
                 "GITMUN_BRANCH_CHECKED_OUT".to_string(),

@@ -380,7 +380,6 @@ fn operation_blocker(dir: &Path) -> GitResult<Option<&'static str>> {
         "CHERRY_PICK_HEAD",
         "REVERT_HEAD",
         "REBASE_HEAD",
-        "AUTO_MERGE",
     ];
     for name in [
         "rebase-merge",
@@ -422,6 +421,7 @@ fn status(tree: &WorktreeInfo, links: Option<&mut HashSet<PathBuf>>) -> GitResul
             "--no-optional-locks",
             "status",
             "--porcelain=v2",
+            "--no-show-stash",
             "-z",
             "--untracked-files=all",
             "--ignore-submodules=none",
@@ -479,7 +479,8 @@ fn registered_target(repo: &str, target: &str) -> GitResult<WorktreeInfo> {
         .find(|t| t.path == target && !t.is_bare)
         .ok_or_else(|| invalid("UNAVAILABLE"))?;
     let path = checkout_path(Path::new(target))?;
-    if path != Path::new(target)
+    // A link in place of the registered directory is a different checkout.
+    if Path::new(target).is_symlink()
         || !path.join(".git").exists()
         || common_dir(&path)? != common_dir(&root)?
     {
@@ -499,7 +500,7 @@ fn linked_dir(common: &Path, tree: &WorktreeInfo) -> GitResult<PathBuf> {
     let dir = checkout_path(&dir)?;
     if tree.is_main
         || dir.parent() != Some(common.join("worktrees").as_path())
-        || backlink(&dir)? != path.join(".git")
+        || resolved(&backlink(&dir)?) != resolved(&path.join(".git"))
     {
         return Err(invalid("UNAVAILABLE"));
     }
@@ -532,7 +533,12 @@ fn backlink(dir: &Path) -> GitResult<PathBuf> {
     Ok(resolved.join(".git"))
 }
 
-fn ignored_files(root: &Path, tracked_links: &HashSet<PathBuf>) -> GitResult<Vec<String>> {
+// Git unlinks these without following them. Windows junctions need the stricter check.
+fn is_unfollowed_link(path: &Path) -> GitResult<bool> {
+    Ok(cfg!(unix) && fs::symlink_metadata(path)?.is_symlink())
+}
+
+fn ignored_files(root: &Path, mut links: HashSet<PathBuf>) -> GitResult<Vec<String>> {
     let output = crate::configured_git_command()
         .current_dir(root)
         .args([
@@ -549,7 +555,10 @@ fn ignored_files(root: &Path, tracked_links: &HashSet<PathBuf>) -> GitResult<Vec
     let names = std::str::from_utf8(&output.stdout).map_err(|_| invalid("ENCODING"))?;
     let mut ignored = Vec::new();
     for name in names.split_terminator('\0') {
-        if !checked_entry(root, Path::new(name))?.is_some_and(|m| m.is_file()) {
+        let path = root.join(name);
+        if is_unfollowed_link(&path)? {
+            links.insert(path);
+        } else if !checked_entry(root, Path::new(name))?.is_some_and(|m| m.is_file()) {
             return Err(invalid("NESTEDREPO"));
         }
         ignored.push(name.to_owned());
@@ -566,7 +575,7 @@ fn ignored_files(root: &Path, tracked_links: &HashSet<PathBuf>) -> GitResult<Vec
                 return Err(invalid("NESTEDREPO"));
             }
             let path = item.path();
-            if tracked_links.contains(&path) && item.file_type()?.is_symlink() {
+            if links.contains(&path) && item.file_type()?.is_symlink() {
                 continue;
             }
             if metadata(&path)?.ok_or_else(|| invalid("CHANGED"))?.is_dir() {
@@ -607,12 +616,21 @@ pub fn preview(repo: &str, target: &str) -> GitResult<Removal> {
     }
     protect_history(&registration, target, &survivors(&common)?)?;
     let ignored =
-        ignored_files(Path::new(target), &tracked_links).map_err(|_| invalid("NESTEDREPO"))?;
+        ignored_files(Path::new(target), tracked_links).map_err(|_| invalid("NESTEDREPO"))?;
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     for file in &ignored {
-        let mut input =
-            fs::File::open(Path::new(target).join(file)).map_err(|_| invalid("NESTEDREPO"))?;
+        let path = Path::new(target).join(file);
+        if is_unfollowed_link(&path).map_err(|_| invalid("NESTEDREPO"))? {
+            let link = fs::read_link(path).map_err(|_| invalid("NESTEDREPO"))?;
+            let link = link.as_os_str().as_encoded_bytes();
+            hash.update(b"l");
+            hash.update((link.len() as u64).to_be_bytes());
+            hash.update(link);
+            continue;
+        }
+        let mut input = fs::File::open(path).map_err(|_| invalid("NESTEDREPO"))?;
+        hash.update(b"f");
         hash.update(input.metadata()?.len().to_be_bytes());
         std::io::copy(&mut input, &mut hash).map_err(|_| invalid("NESTEDREPO"))?;
     }
@@ -627,7 +645,8 @@ pub fn preview(repo: &str, target: &str) -> GitResult<Removal> {
 }
 
 pub(crate) fn ensure_unused(path: &Path, open: &[PathBuf]) -> GitResult<()> {
-    if open.iter().any(|other| other.starts_with(path)) {
+    let path = resolved(path);
+    if open.iter().any(|other| resolved(other).starts_with(&path)) {
         return Err(invalid("OPEN"));
     }
     Ok(())
@@ -637,7 +656,7 @@ pub fn remove(
     repo: &str,
     expected: &Removal,
     acknowledged: bool,
-    open: &[PathBuf],
+    open: impl Fn() -> GitResult<Vec<PathBuf>>,
     attempted: &mut bool,
 ) -> GitResult<()> {
     let root = checkout_path(Path::new(repo))?;
@@ -649,7 +668,7 @@ pub fn remove(
         return Err(invalid("PROTECTED"));
     }
     linked_dir(&common, &tree)?;
-    ensure_unused(Path::new(target), open)?;
+    ensure_unused(Path::new(target), &open()?)?;
     let _operation =
         crate::shell::operations::lock_repository(target).map_err(|_| invalid("BUSY"))?;
     if &preview(repo, target)? != expected {
@@ -658,6 +677,8 @@ pub fn remove(
     if !expected.ignored.is_empty() && !acknowledged {
         return Err(invalid("IGNORED"));
     }
+    // The review can take minutes, so look for new windows again before deleting anything.
+    ensure_unused(Path::new(target), &open()?)?;
     *attempted = true;
     let result = git(&root, &["worktree", "remove", "--", target]);
     let path = Path::new(target);
@@ -676,40 +697,56 @@ pub fn remove(
     Err(invalid(code))
 }
 
-pub(super) fn registrations(common: &Path) -> GitResult<Vec<(String, PathBuf)>> {
+type Registration = (String, GitResult<PathBuf>);
+
+pub(super) fn registrations(common: &Path) -> GitResult<Vec<Registration>> {
     let parent = common.join("worktrees");
     if metadata(&parent)?.is_none() {
         return Ok(vec![]);
     }
-    let mut dirs = Vec::new();
+    let mut dirs: Vec<Registration> = Vec::new();
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
-        let dir = entry.path();
-        let id = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| invalid("ENCODING"))?;
-        if !metadata(&dir)?.is_some_and(|m| m.is_dir())
-            || !metadata(&dir.join("gitdir"))?.is_some_and(|m| m.is_file())
-        {
-            return Err(invalid("DAMAGED"));
+        if entry.file_type()?.is_file() {
+            continue;
         }
-        let path = backlink(&dir)?
-            .parent()
-            .ok_or_else(|| invalid("DAMAGED"))?
-            .to_owned();
-        if dirs.iter().any(|(_, p): &(String, PathBuf)| p == &path) {
-            return Err(invalid("DAMAGED"));
+        dirs.push(match entry.file_name().into_string() {
+            Ok(id) => (id, registration_path(&entry.path())),
+            Err(name) => (
+                name.to_string_lossy().into_owned(),
+                Err(invalid("ENCODING")),
+            ),
+        });
+    }
+    let mut seen = HashSet::new();
+    let repeated = dirs
+        .iter()
+        .filter_map(|(_, path)| path.as_ref().ok())
+        .filter(|path| !seen.insert(*path))
+        .cloned()
+        .collect::<HashSet<_>>();
+    for (_, path) in &mut dirs {
+        if path.as_ref().is_ok_and(|p| repeated.contains(p)) {
+            *path = Err(invalid("DAMAGED"));
         }
-        dirs.push((id, path));
     }
     Ok(dirs)
+}
+
+fn registration_path(dir: &Path) -> GitResult<PathBuf> {
+    if !metadata(dir)?.is_some_and(|m| m.is_dir()) {
+        return Err(invalid("DAMAGED"));
+    }
+    Ok(backlink(dir)?
+        .parent()
+        .ok_or_else(|| invalid("DAMAGED"))?
+        .to_owned())
 }
 
 pub(super) fn registration_id(common: &Path, path: &Path) -> GitResult<String> {
     registrations(common)?
         .into_iter()
-        .find(|(_, p)| p == path)
+        .find(|(_, p)| p.as_ref().is_ok_and(|p| p == path))
         .map(|(id, _)| id)
         .ok_or_else(|| invalid("CHANGED"))
 }
@@ -790,6 +827,10 @@ mod tests {
             .collect()
     }
 
+    fn no_windows() -> GitResult<Vec<PathBuf>> {
+        Ok(vec![])
+    }
+
     fn commit(path: &Path, message: &str) {
         git(
             path,
@@ -810,7 +851,7 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, String, String) {
         let tmp = tempfile::tempdir().unwrap();
-        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let root = canonical(tmp.path()).unwrap();
         let main = root.join("main");
         fs::create_dir(&main).unwrap();
         git(&main, &["init", "-b", "main"]).unwrap();
@@ -822,6 +863,205 @@ mod tests {
         git(&main, &["worktree", "add", "-b", "topic", &linked]).unwrap();
         let main = registered(&main).unwrap();
         (tmp, main[0].path.clone(), main[1].path.clone())
+    }
+
+    #[test]
+    fn worktree_status_ignores_stash_headers_and_stale_auto_merge() {
+        let (_tmp, repo, target) = fixture();
+        let path = Path::new(&target);
+        git(path, &["config", "user.name", "Tests"]).unwrap();
+        git(path, &["config", "user.email", "test@example.org"]).unwrap();
+        git(path, &["config", "status.showStash", "true"]).unwrap();
+        fs::write(path.join("docs/guide.md"), "stashed").unwrap();
+        git(path, &["stash"]).unwrap();
+        assert_eq!(inspect(&repo, &target).unwrap().changed_files, 0);
+        preview(&repo, &target).unwrap();
+
+        fs::write(path.join("docs/guide.md"), "committed").unwrap();
+        git(path, &["add", "docs/guide.md"]).unwrap();
+        commit(path, "conflict");
+        assert!(git(path, &["stash", "pop"]).is_err());
+        git(path, &["checkout", "HEAD", "--", "docs/guide.md"]).unwrap();
+        assert!(git(path, &["rev-parse", "--verify", "AUTO_MERGE"]).is_ok());
+        assert!(!inspect(&repo, &target).unwrap().operation_in_progress);
+    }
+
+    #[test]
+    fn worktree_removal_checks_open_windows_again_before_deleting() {
+        let (_tmp, repo, target) = fixture();
+        let plan = preview(&repo, &target).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let opened_during_review = || {
+            checks.set(checks.get() + 1);
+            Ok(if checks.get() > 1 {
+                vec![PathBuf::from(&target)]
+            } else {
+                vec![]
+            })
+        };
+        let mut attempted = false;
+        let error = remove(&repo, &plan, false, opened_during_review, &mut attempted).unwrap_err();
+        assert_eq!(error.to_string(), invalid("OPEN").to_string());
+        assert!(!attempted && Path::new(&target).exists());
+    }
+
+    #[test]
+    fn worktree_damaged_registration_only_blocks_itself() {
+        let (dir, repo, target) = fixture();
+        let root = Path::new(&repo);
+        git(root, &["worktree", "add", "-b", "broken", "../broken"]).unwrap();
+        fs::rename(&target, dir.path().join("away")).unwrap();
+        fs::rename(dir.path().join("broken"), dir.path().join("gone")).unwrap();
+        let admin = root.join(".git/worktrees");
+        fs::write(admin.join("broken/gitdir"), "../../../../broken\n").unwrap();
+        fs::write(admin.join("notes"), "stray file").unwrap();
+        let common = common_dir(root).unwrap();
+        assert!(registration_id(&common, Path::new(&target)).is_ok());
+        let rows = archives::preview(&repo, &[]).unwrap();
+        let row = rows.iter().find(|r| r.candidate.path == target).unwrap();
+        assert!(row.blocker.is_none());
+        assert!(
+            rows.iter()
+                .filter(|r| r.candidate.path != target)
+                .all(|r| r.blocker.as_deref() == Some("DAMAGED"))
+        );
+    }
+
+    #[test]
+    fn worktree_interrupted_archive_deletion_finishes_and_never_blocks_creation() {
+        let (tmp, repo, target) = fixture();
+        fs::rename(&target, tmp.path().join("away")).unwrap();
+        let record = archive_one(&repo);
+        let common = common_dir(Path::new(&repo)).unwrap();
+        let dir = common
+            .join("gitmun-worktree-archives")
+            .join(&record.archive_id);
+        fs::rename(dir.with_extension("json"), dir.with_extension("delete")).unwrap();
+        fs::remove_file(dir.join("HEAD")).unwrap();
+        archives::check_destination(&common, &tmp.path().join("next")).unwrap();
+        assert!(archives::list(&repo).unwrap().is_empty());
+        assert!(!dir.exists() && !dir.with_extension("delete").exists());
+        assert!(
+            git(
+                Path::new(&repo),
+                &["for-each-ref", "refs/gitmun/worktree-archives"]
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn worktree_creation_only_needs_reserved_names_from_a_damaged_archive() {
+        let (tmp, repo, target) = fixture();
+        fs::rename(&target, tmp.path().join("away")).unwrap();
+        let record = archive_one(&repo);
+        let common = common_dir(Path::new(&repo)).unwrap();
+        let dir = common
+            .join("gitmun-worktree-archives")
+            .join(&record.archive_id);
+        fs::write(dir.join("HEAD"), "damaged").unwrap();
+        assert!(archives::list(&repo).is_err());
+        archives::check_destination(&common, &tmp.path().join("next")).unwrap();
+        assert!(archives::check_destination(&common, Path::new(&target)).is_err());
+    }
+
+    #[test]
+    fn worktree_unfinished_archive_is_abandoned_after_the_checkout_returns() {
+        let (tmp, repo, target) = fixture();
+        let away = tmp.path().join("away");
+        fs::rename(&target, &away).unwrap();
+        let record = archive_one(&repo);
+        let common = common_dir(Path::new(&repo)).unwrap();
+        let dir = common
+            .join("gitmun-worktree-archives")
+            .join(&record.archive_id);
+        let live = common.join("worktrees").join(&record.registration.id);
+        fs::rename(dir.with_extension("json"), dir.with_extension("pending")).unwrap();
+        fs::rename(&dir, &live).unwrap();
+        fs::rename(&away, &target).unwrap();
+        commit(Path::new(&target), "later work");
+        assert!(archives::list(&repo).unwrap().is_empty());
+        assert!(!dir.with_extension("pending").exists());
+        preview(&repo, &target).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worktree_failed_archive_rolls_back_its_journal_and_reference() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (tmp, repo, target) = fixture();
+        fs::rename(&target, tmp.path().join("away")).unwrap();
+        let selected = eligible(&repo, &[]).unwrap();
+        let common = common_dir(Path::new(&repo)).unwrap();
+        let log = common
+            .join("worktrees")
+            .join(&selected[0].id)
+            .join("logs/HEAD");
+        let open = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(log)
+            .unwrap();
+        let results = archive(&repo, &selected, &[], &mut false).unwrap();
+        assert!(results[0].error.is_some());
+        let store = common.join("gitmun-worktree-archives");
+        assert_eq!(fs::read_dir(store).unwrap().count(), 0);
+        assert!(
+            git(
+                Path::new(&repo),
+                &["for-each-ref", "refs/gitmun/worktree-archives"]
+            )
+            .unwrap()
+            .is_empty()
+        );
+        drop(open);
+        archive_one(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_removal_reviews_ignored_links_without_following_them() {
+        use std::os::unix::fs::symlink;
+        let (tmp, repo, target) = fixture();
+        let path = Path::new(&target);
+        fs::write(Path::new(&repo).join(".git/info/exclude"), "modules/\n").unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("notes"), "keep").unwrap();
+        fs::create_dir(path.join("modules")).unwrap();
+        let link = path.join("modules/tool");
+        symlink(&repo, &link).unwrap();
+        let stale = preview(&repo, &target).unwrap();
+        assert_eq!(stale.ignored, ["modules/tool"]);
+        fs::remove_file(&link).unwrap();
+        symlink(&outside, &link).unwrap();
+        let mut attempted = false;
+        assert!(remove(&repo, &stale, true, no_windows, &mut attempted).is_err());
+        assert!(!attempted);
+        let plan = preview(&repo, &target).unwrap();
+        assert!(remove(&repo, &plan, false, no_windows, &mut attempted).is_err());
+        remove(&repo, &plan, true, no_windows, &mut attempted).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(outside.join("notes")).unwrap(), "keep");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worktree_archive_moves_without_exclusive_rename_support() {
+        // Set this to a directory on NFS or 9p to cover the fallback.
+        let Some(parent) = std::env::var_os("GITMUN_TEST_PLAIN_RENAME_DIR") else {
+            return;
+        };
+        let tmp = tempfile::tempdir_in(parent).unwrap();
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        assert!(archives::move_new(&from, &to).is_err());
+        fs::remove_dir(&to).unwrap();
+        archives::move_new(&from, &to).unwrap();
+        assert!(!from.exists() && to.exists());
     }
 
     #[test]
@@ -847,7 +1087,7 @@ mod tests {
         fs::write(manual.join("notes"), "unpublished").unwrap();
         let mut attempted = false;
         assert!(
-            remove(&repo, &review, true, &[], &mut attempted)
+            remove(&repo, &review, true, no_windows, &mut attempted)
                 .unwrap_err()
                 .to_string()
                 .contains("GITLINK")
@@ -902,7 +1142,7 @@ mod tests {
             }
             let mut attempted = false;
             assert!(
-                remove(&repo, &review, true, &[], &mut attempted)
+                remove(&repo, &review, true, no_windows, &mut attempted)
                     .unwrap_err()
                     .to_string()
                     .contains("NESTEDREPO")
@@ -947,7 +1187,7 @@ mod tests {
             let state = inspect(&repo, &target).unwrap();
             assert_eq!((state.changed_files, state.unstaged), (1, 1), "{flag}");
             assert!(state.removal_blockers.contains(&"dirty"));
-            assert!(remove(&repo, &plan, true, &[], &mut attempted).is_err());
+            assert!(remove(&repo, &plan, true, no_windows, &mut attempted).is_err());
             assert_eq!(fs::read_to_string(path.join(file)).unwrap(), "changed");
             assert_eq!(git(path, &["ls-files", "-v"]).unwrap(), flags);
         }
@@ -1052,7 +1292,7 @@ mod tests {
         assert!(!path.join("docs/guide.md").exists());
         assert_eq!(inspect(&repo, &target).unwrap().changed_files, 0);
         let plan = preview(&repo, &target).unwrap();
-        remove(&repo, &plan, false, &[], &mut attempted).unwrap();
+        remove(&repo, &plan, false, no_windows, &mut attempted).unwrap();
         assert!(attempted);
         assert!(!path.exists());
     }
@@ -1065,9 +1305,18 @@ mod tests {
         let plan = preview(&repo, &target).unwrap();
         assert!(preview(&target, &repo).is_err());
         assert!(preview(&target, &target).is_err());
-        assert!(remove(&repo, &plan, false, &[path.to_owned()], &mut attempted).is_err());
+        assert!(
+            remove(
+                &repo,
+                &plan,
+                false,
+                || Ok(vec![path.to_owned()]),
+                &mut attempted
+            )
+            .is_err()
+        );
         set_lock(&repo, &target, LockAction::Lock("external drive")).unwrap();
-        assert!(remove(&repo, &plan, false, &[], &mut attempted).is_err());
+        assert!(remove(&repo, &plan, false, no_windows, &mut attempted).is_err());
         let review = Unlock {
             path: target.clone(),
             registration_id: registration_id(
@@ -1079,10 +1328,10 @@ mod tests {
         };
         set_lock(&repo, &target, LockAction::Unlock(&review)).unwrap();
         let guard = crate::shell::operations::lock_repository(&target).unwrap();
-        assert!(remove(&repo, &plan, false, &[], &mut attempted).is_err());
+        assert!(remove(&repo, &plan, false, no_windows, &mut attempted).is_err());
         drop(guard);
         fs::write(path.join("notes"), "first").unwrap();
-        assert!(remove(&repo, &plan, false, &[], &mut attempted).is_err());
+        assert!(remove(&repo, &plan, false, no_windows, &mut attempted).is_err());
         git(path, &["add", "notes"]).unwrap();
         fs::write(path.join("notes"), "second").unwrap();
         let status = inspect(&repo, &target).unwrap();
@@ -1090,7 +1339,7 @@ mod tests {
             (status.changed_files, status.staged, status.unstaged),
             (1, 1, 1)
         );
-        assert!(remove(&repo, &plan, false, &[], &mut attempted).is_err());
+        assert!(remove(&repo, &plan, false, no_windows, &mut attempted).is_err());
     }
 
     #[test]
@@ -1102,18 +1351,18 @@ mod tests {
         fs::write(path.join("one.env"), "data").unwrap();
         let plan = preview(&repo, &target).unwrap();
         assert_eq!(plan.ignored, ["one.env"]);
-        assert!(remove(&repo, &plan, false, &[], &mut attempted).is_err());
+        assert!(remove(&repo, &plan, false, no_windows, &mut attempted).is_err());
         fs::write(path.join("one.env"), "edit").unwrap();
-        assert!(remove(&repo, &plan, true, &[], &mut attempted).is_err());
+        assert!(remove(&repo, &plan, true, no_windows, &mut attempted).is_err());
         assert!(!attempted);
         fs::write(path.join("one.env"), "data").unwrap();
         fs::write(path.join("two.env"), "data").unwrap();
-        assert!(remove(&repo, &plan, true, &[], &mut attempted).is_err());
+        assert!(remove(&repo, &plan, true, no_windows, &mut attempted).is_err());
         remove(
             &repo,
             &preview(&repo, &target).unwrap(),
             true,
-            &[],
+            no_windows,
             &mut attempted,
         )
         .unwrap();
@@ -1156,7 +1405,7 @@ mod tests {
         );
         assert!(preview(&repo, &target).is_err());
         git(path, &["branch", "saved"]).unwrap();
-        assert!(remove(&repo, &plan, false, &[], &mut attempted).is_err());
+        assert!(remove(&repo, &plan, false, no_windows, &mut attempted).is_err());
         assert!(preview(&repo, &target).is_ok());
     }
 
@@ -1167,7 +1416,7 @@ mod tests {
         let path = Path::new(&target);
         let oid = abandoned_commit(path);
         let mut attempted = false;
-        let error = remove(&repo, &plan, false, &[], &mut attempted).unwrap_err();
+        let error = remove(&repo, &plan, false, no_windows, &mut attempted).unwrap_err();
         assert!(!attempted);
         assert_eq!(
             error.to_string(),
@@ -1186,7 +1435,7 @@ mod tests {
         let root = Path::new(&repo);
         git(root, &["branch", "rescue", &oid]).unwrap();
         let saved = preview(&repo, &target).unwrap();
-        remove(&repo, &saved, false, &[], &mut attempted).unwrap();
+        remove(&repo, &saved, false, no_windows, &mut attempted).unwrap();
         assert_eq!(
             git(root, &["log", "-1", "--format=%s", "rescue"]).unwrap(),
             b"draft\n"
@@ -1261,7 +1510,7 @@ mod tests {
         git(path, &["update-ref", "--create-reflog", reference, blob]).unwrap();
         git(path, &["update-ref", reference, "HEAD"]).unwrap();
         let mut attempted = false;
-        let error = remove(&repo, &plan, false, &[], &mut attempted).unwrap_err();
+        let error = remove(&repo, &plan, false, no_windows, &mut attempted).unwrap_err();
         assert!(!attempted);
         assert!(error.to_string().contains(blob));
         fs::rename(path, dir.path().join("away")).unwrap();
@@ -1301,7 +1550,7 @@ mod tests {
             .open(&log)
             .unwrap();
         let mut attempted = false;
-        let error = remove(&repo, &plan, false, &[], &mut attempted).unwrap_err();
+        let error = remove(&repo, &plan, false, no_windows, &mut attempted).unwrap_err();
         assert!(!attempted);
         assert_eq!(error.to_string(), invalid("REFLOGCHECK").to_string());
         fs::rename(&target, dir.path().join("away")).unwrap();
@@ -1426,7 +1675,6 @@ mod tests {
             "CHERRY_PICK_HEAD",
             "REVERT_HEAD",
             "REBASE_HEAD",
-            "AUTO_MERGE",
             "BISECT_START",
             "gitmun-quick-pull.json",
             "index.lock",
@@ -1574,7 +1822,7 @@ mod tests {
             .unwrap();
         let mut attempted = false;
         assert!(
-            remove(&repo, &plan, false, &[], &mut attempted)
+            remove(&repo, &plan, false, no_windows, &mut attempted)
                 .unwrap_err()
                 .to_string()
                 .contains("PARTIAL")
@@ -1774,10 +2022,10 @@ mod tests {
         fs::write(Path::new(&repo).join(".git/info/exclude"), "ignored\n").unwrap();
         symlink(&repo, path.join("ignored")).unwrap();
         let mut attempted = false;
-        assert!(remove(&repo, &plan, true, &[], &mut attempted).is_err());
+        assert!(remove(&repo, &plan, true, no_windows, &mut attempted).is_err());
         assert!(!attempted);
         fs::remove_file(path.join("ignored")).unwrap();
-        remove(&repo, &plan, false, &[], &mut attempted).unwrap();
+        remove(&repo, &plan, false, no_windows, &mut attempted).unwrap();
         assert!(Path::new(&repo).join("docs/guide.md").exists());
     }
 
@@ -1797,7 +2045,7 @@ mod tests {
         let permissions = fs::metadata(&log).unwrap().permissions();
         fs::set_permissions(&log, fs::Permissions::from_mode(0)).unwrap();
         let mut attempted = false;
-        let error = remove(&repo, &plan, false, &[], &mut attempted).unwrap_err();
+        let error = remove(&repo, &plan, false, no_windows, &mut attempted).unwrap_err();
         assert!(!attempted);
         if fs::File::open(&log).is_err() {
             assert_eq!(error.to_string(), invalid("REFLOGCHECK").to_string());
@@ -2029,7 +2277,7 @@ mod tests {
             .open(&file)
             .unwrap();
         let mut attempted = false;
-        assert!(remove(&repo, &review, true, &[], &mut attempted).is_err());
+        assert!(remove(&repo, &review, true, no_windows, &mut attempted).is_err());
         assert!(!attempted);
         assert!(file.exists());
     }
@@ -2107,7 +2355,7 @@ mod tests {
             .share_mode(1)
             .open(plan.registration.join("gitdir"))
             .unwrap();
-        let error = remove(&repo, &plan, false, &[], &mut false).unwrap_err();
+        let error = remove(&repo, &plan, false, no_windows, &mut false).unwrap_err();
         assert!(error.to_string().contains("SURVIVOR"));
         assert!(plan.registration.join("gitdir").exists());
     }

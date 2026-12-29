@@ -325,6 +325,13 @@ describe("worktree navigation", () => {
     expect(suggestedLocation("C:\\repo", "fix/new")).toBe("C:\\repo-fix-new");
   });
 
+  it("suggests a location outside the superproject for a submodule", async () => {
+    vi.mocked(api.getWorktrees).mockResolvedValue({...list, locationBase: "/super-module"});
+    await showMenu();
+    fireEvent.click(screen.getByText("New worktree…"));
+    expect(screen.getByLabelText("Location")).toHaveProperty("value", "/super-module-feature-new");
+  });
+
   it("reports a hook warning once and keeps the chosen destination and open preference", async () => {
     const warning = {hookName: "post-checkout", output: "setup failed", exitStatus: 1, outputTruncated: false, bypassSupported: false};
     let finish!: () => void;

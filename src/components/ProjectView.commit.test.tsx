@@ -140,17 +140,24 @@ describe("ProjectView commit refresh", () => {
     return view;
   }
 
-  it("requires successful worktree discovery before offering to stash and switch", async () => {
-    state.dirty = true;
+  it("switches branches when worktree discovery is unavailable", async () => {
     await mount();
     vi.mocked(api.getWorktrees).mockRejectedValueOnce(new Error("unavailable"));
     await act(async () => state.switchBranch!("feature"));
-    expect(props.showToast).toHaveBeenCalledWith("Could not load worktrees.", "error");
-    expect(ask).not.toHaveBeenCalled();
-    expect(api.stash).not.toHaveBeenCalled();
+    expect(api.switchBranch).toHaveBeenCalledOnce();
+  });
+
+  it("completes a branch switch when a background refresh overlaps discovery", async () => {
+    await mount();
+    let finish!: () => void;
+    vi.mocked(api.getWorktrees).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({commonDir: "/repo/.git", worktrees: []});
+    }));
+    const pending = state.switchBranch!("feature");
+    await act(async () => state.listener!({payload: {repoPath: "/repo", generation: 9, requiresFullRefresh: true, indexOnly: false}}));
+    expect(vi.mocked(api.getWorktrees).mock.calls.length).toBeGreaterThan(2);
     expect(api.switchBranch).not.toHaveBeenCalled();
-    await act(async () => state.switchBranch!("feature"));
-    expect(api.stash).toHaveBeenCalledOnce();
+    await act(async () => {finish(); await pending;});
     expect(api.switchBranch).toHaveBeenCalledOnce();
   });
 

@@ -192,17 +192,17 @@ fn candidates(common: &Path, open: &[PathBuf]) -> GitResult<Vec<Review>> {
     let mut exclusions = None;
     for tree in trees.into_iter().filter(|t| !t.is_main && !t.is_bare) {
         let path = Path::new(&tree.path);
-        if matches!(checkout_exists(path), Ok(true)) && !tree.is_prunable {
+        if !tree.is_prunable && !matches!(checkout_exists(path), Ok(false)) {
             continue;
         }
-        let (id, _) = dirs
+        let id = dirs
             .iter()
-            .find(|(_, p)| p == path)
-            .ok_or_else(|| invalid("DAMAGED"))?;
-        let roots = exclusions.get_or_insert_with(|| survivors(common));
-        let result = match roots {
-            Ok(input) => validate(common, &tree, id, open, input),
-            Err(_) => Err(invalid("REFLOGCHECK")),
+            .find(|(_, p)| p.as_ref().is_ok_and(|p| p == path))
+            .map(|(id, _)| id);
+        let result = match (id, exclusions.get_or_insert_with(|| survivors(common))) {
+            (None, _) => Err(invalid("DAMAGED")),
+            (Some(id), Ok(input)) => validate(common, &tree, id, open, input),
+            (Some(_), Err(_)) => Err(invalid("REFLOGCHECK")),
         };
         let (digest, blocker) = match result {
             Ok(hash) => (hash, None),
@@ -210,7 +210,7 @@ fn candidates(common: &Path, open: &[PathBuf]) -> GitResult<Vec<Review>> {
         };
         rows.push(Review {
             candidate: Candidate {
-                id: id.clone(),
+                id: id.unwrap_or(&tree.path).clone(),
                 path: tree.path,
                 head: tree.head,
                 branch: tree.branch,
@@ -229,7 +229,7 @@ pub fn preview(repo: &str, open: &[PathBuf]) -> GitResult<Vec<Review>> {
 }
 
 #[cfg(windows)]
-fn move_new(from: &Path, to: &Path) -> GitResult<()> {
+pub(super) fn move_new(from: &Path, to: &Path) -> GitResult<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -244,7 +244,7 @@ fn move_new(from: &Path, to: &Path) -> GitResult<()> {
 }
 
 #[cfg(unix)]
-fn move_new(from: &Path, to: &Path) -> GitResult<()> {
+pub(super) fn move_new(from: &Path, to: &Path) -> GitResult<()> {
     use std::os::unix::ffi::OsStrExt;
     let path =
         |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| invalid("PATH"));
@@ -262,12 +262,29 @@ fn move_new(from: &Path, to: &Path) -> GitResult<()> {
     #[cfg(target_os = "macos")]
     let result = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
     if result != 0 {
-        return Err(std::io::Error::last_os_error().into());
+        let error = std::io::Error::last_os_error();
+        if !unsupported(&error) || metadata(to)?.is_some() {
+            return Err(error.into());
+        }
+        // The management lock covers the gap between this check and the rename.
+        fs::rename(from, to)?;
     }
     for dir in [from.parent(), to.parent()].into_iter().flatten() {
-        fs::File::open(dir)?.sync_all()?;
+        match fs::File::open(dir)?.sync_all() {
+            Err(error) if !unsupported(&error) => return Err(error.into()),
+            _ => {}
+        }
     }
     Ok(())
+}
+
+// NFS and 9p accept neither exclusive renames nor, in some versions, directory syncs.
+#[cfg(unix)]
+fn unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+    )
 }
 
 impl Archive {
@@ -364,6 +381,16 @@ impl Archive {
         serde_json::to_writer(&mut file, self).map_err(|_| invalid("ARCHIVE"))?;
         file.as_file().sync_all()?;
         file.persist_noclobber(&journal).map_err(|e| e.error)?;
+        let result = self.move_to_store(common, &live, &dir);
+        if result.is_err() && metadata(&dir)?.is_none() {
+            drop(self.finish(common, &journal));
+        }
+        result?;
+        self.verify(common)?;
+        move_new(&journal, &dir.with_extension("json"))
+    }
+
+    fn move_to_store(&self, common: &Path, live: &Path, dir: &Path) -> GitResult<()> {
         git(
             common,
             &[
@@ -376,13 +403,11 @@ impl Archive {
         )?;
         self.verify_ref(common)?;
         if checkout_exists(Path::new(&self.registration.path))?
-            || digest(&live)? != self.registration.digest
+            || digest(live)? != self.registration.digest
         {
             return Err(invalid("CHANGED"));
         }
-        move_new(&live, &dir)?;
-        self.verify(common)?;
-        move_new(&journal, &dir.with_extension("json"))
+        move_new(live, dir)
     }
 }
 
@@ -440,9 +465,16 @@ fn recover(common: &Path, record: &Archive, journal: &Path, state: &str) -> GitR
     let active = metadata(&live)?.is_some();
     let locked = state == "reconnect";
     match (state, saved, active) {
-        ("pending", true, false) | ("delete", true, false) => record.verify(common)?,
-        ("pending", false, true) if digest(&live)? == record.registration.digest => {
-            return record.finish(common, journal);
+        ("pending", true, false) => record.verify(common)?,
+        // The registration never moved, so it may have been used since.
+        ("pending", false, true) => return record.finish(common, journal),
+        ("delete", true, false) => {
+            record.verify_ref(common)?;
+            if !digest(&stored).is_ok_and(|hash| hash == record.registration.digest) {
+                // The deletion was confirmed and has started. There is nothing intact to keep.
+                remove_stored(&stored)?;
+                return record.finish(common, journal);
+            }
         }
         ("restore" | "reconnect", false, true) => {
             verify_restored(common, record, locked)?;
@@ -466,7 +498,15 @@ fn recover(common: &Path, record: &Archive, journal: &Path, state: &str) -> GitR
     move_new(journal, &stored.with_extension("json"))
 }
 
-fn inventory(common: &Path) -> GitResult<Vec<Archive>> {
+fn remove_stored(dir: &Path) -> GitResult<()> {
+    fs::remove_dir_all(dir).map_err(|_| invalid("DELETE"))?;
+    if metadata(dir)?.is_some() {
+        return Err(invalid("DELETE"));
+    }
+    Ok(())
+}
+
+fn manifests(common: &Path) -> GitResult<Vec<(Archive, PathBuf, String)>> {
     let root = common.join(STORE);
     if metadata(&root)?.is_none() {
         return Ok(vec![]);
@@ -511,10 +551,20 @@ fn inventory(common: &Path) -> GitResult<Vec<Archive>> {
     {
         return Err(invalid("RECOVERY"));
     }
+    Ok(records)
+}
+
+fn inventory(common: &Path) -> GitResult<Vec<Archive>> {
     let mut archives = Vec::new();
-    for (record, path, state) in records {
+    for (record, path, state) in manifests(common)? {
         if state != "json" {
-            recover(common, &record, &path, &state).map_err(|_| invalid("RECOVERY"))?;
+            recover(common, &record, &path, &state).map_err(|_| {
+                invalid(if state == "delete" {
+                    "DELETE"
+                } else {
+                    "RECOVERY"
+                })
+            })?;
             if metadata(&record.stored(common))?.is_none() {
                 continue;
             }
@@ -560,7 +610,11 @@ pub(crate) fn check_destination(common: &Path, dest: &Path) -> GitResult<()> {
         .trim_end_matches('.')
         .trim_end_matches(".lock")
         .to_lowercase();
-    for record in inventory(common)? {
+    // Creation only needs the reserved names, even while an archive needs attention.
+    let records = inventory(common).or_else(|_| {
+        manifests(common).map(|rows| rows.into_iter().map(|(record, _, _)| record).collect())
+    })?;
+    for record in records {
         let r = record.registration;
         if same_path(Path::new(&r.path), dest)
             || r.id
@@ -761,9 +815,6 @@ pub fn delete(
     #[cfg(windows)]
     check_delete_access(&dir).map_err(|_| invalid("DELETE"))?;
     move_new(&dir.with_extension("json"), &journal)?;
-    fs::remove_dir_all(&dir).map_err(|_| invalid("DELETE"))?;
-    if metadata(&dir)?.is_some() {
-        return Err(invalid("DELETE"));
-    }
+    remove_stored(&dir)?;
     record.finish(&common, &journal)
 }

@@ -37,7 +37,7 @@ export function CreateWorktreeDialog({repoPath, branches, worktrees, onCreated}:
   const [error, setError] = useState("");
   const branch = isNew ? name.trim() : selected;
   const main = list?.worktrees.find(tree => tree.isMain)?.path ?? repoPath;
-  const destination = custom ?? suggestedLocation(main, branch);
+  const destination = custom ?? suggestedLocation(list?.locationBase ?? main, branch);
   const nameError = isNew && getBranchNameError(branch);
   const validation = nameError ? t(nameError, {ns: "git"})
     : isNew && branches.some(b => !b.isRemote && b.name === branch) ? t("errors.EXISTS") : "";
