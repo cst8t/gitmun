@@ -22,6 +22,7 @@ fn fixture() -> TempDir {
     git(p, &["config", "user.name", "Safety"]);
     git(p, &["config", "commit.gpgsign", "false"]);
     git(p, &["config", "user.email", "test@example.org"]);
+    git(p, &["config", "core.autocrlf", "false"]);
     fs::write(p.join("draft"), "base\n").unwrap();
     git(p, &["add", "."]);
     git(p, &["commit", "-m", "base"]);
@@ -420,7 +421,6 @@ fn stale_hunk_does_not_mutate_index() {
 fn patch_round_trip() {
     let d = fixture();
     let p = d.path();
-    git(p, &["config", "core.autocrlf", "false"]);
     for (name, bytes) in [
         ("latin", &b"caf\xe9\n"[..]),
         ("crlf", b"hi\r\n"),
@@ -613,7 +613,6 @@ fn stash_removal_duplicates_and_recovery() {
 fn multi_commit_patch_round_trips_blobs_and_modes() {
     let d = fixture();
     let p = d.path();
-    git(p, &["config", "core.autocrlf", "false"]);
     fs::write(p.join("latin"), b"caf\xe9\r\n").unwrap();
     git(p, &["add", "--chmod=+x", "latin"]);
     git(p, &["commit", "-m", "latin"]);
@@ -900,7 +899,6 @@ fn hard_reset_allows_tracked_files_and_directories_to_swap() {
 fn patch_export_ignores_display_configuration() {
     let d = fixture();
     let p = d.path();
-    git(p, &["config", "core.autocrlf", "false"]);
     fs::write(p.join(".gitattributes"), "draft diff=shout\n").unwrap();
     git(p, &["add", "."]);
     git(p, &["commit", "-m", "attributes"]);
@@ -1242,6 +1240,7 @@ fn reftable_keeps_stashes_that_cannot_be_removed_safely() {
     }
     git(p, &["config", "user.name", "Safety"]);
     git(p, &["config", "user.email", "test@example.org"]);
+    git(p, &["config", "core.autocrlf", "false"]);
     fs::write(p.join("draft"), "base\n").unwrap();
     git(p, &["add", "."]);
     git(p, &["commit", "-m", "base"]);
