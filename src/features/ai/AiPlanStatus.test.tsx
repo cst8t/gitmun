@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import {useLayoutEffect} from "react";
 import {act, fireEvent, render, screen, waitFor} from "@testing-library/react";
 import {beforeEach, describe, expect, it, vi} from "vitest";
 import i18n from "../../i18n";
@@ -93,6 +94,17 @@ describe("AI plan feedback", () => {
         fireEvent.click(screen.getByRole("button", {name: "Manage usage"}));
         await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
         expect(mocks.openUrl).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps a browser launch failure reported before mount effects run", () => {
+        mocks.openUrl.mockImplementationOnce(() => { throw new Error("opener denied"); });
+        function ClickBeforeMountEffects() {
+            useLayoutEffect(() => { screen.getByRole("button", {name: "Manage usage"}).click(); }, []);
+            return <AiManageUsageButton destination={getAiUsageDestination("ChatGpt")}/>;
+        }
+        render(<ClickBeforeMountEffects/>);
+        expect(mocks.openUrl).toHaveBeenCalledOnce();
+        expect(screen.getByRole("alert")).toHaveTextContent("Could not open ChatGPT usage settings");
     });
 
     it("acknowledges the first-use notice and skips it on subsequent sign-ins", async () => {

@@ -14,9 +14,9 @@ export function AiManageUsageButton({destination, accountId, className}: AiManag
     const {t} = useTranslation("ai");
     const [usageOpenFailed, setUsageOpenFailed] = useState(false);
     const revision = useRef(0);
-    useEffect(() => {
+    useEffect(() => () => {
+        revision.current += 1;
         setUsageOpenFailed(false);
-        return () => { revision.current += 1; };
     }, [destination?.provider, destination?.url, accountId]);
     if (!destination) return null;
     const manageUsage = async () => {
