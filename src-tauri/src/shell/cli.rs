@@ -1,5 +1,6 @@
 use crate::git::types::{LocalCopyDestinationMode, LocalCopyMode};
 use crate::shell::{ContextAction, WindowRouting};
+use clap::error::ErrorKind;
 use clap::{Command as ClapCommand, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use serde::{Deserialize, Serialize};
@@ -65,6 +66,7 @@ fn is_false(value: &bool) -> bool {
 pub enum CliOutcome {
     Launch(Option<ShellStartupAction>),
     Print(String),
+    Version,
     Error(String),
 }
 
@@ -152,6 +154,7 @@ enum Command {
     Completions {
         shell: CompletionShell,
     },
+    Version,
 }
 
 #[derive(Clone, Debug, ValueEnum)]
@@ -192,6 +195,7 @@ pub fn parse_cli(args: impl IntoIterator<Item = OsString>) -> CliOutcome {
     let args = args.into_iter().collect::<Vec<_>>();
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
+        Err(error) if error.kind() == ErrorKind::DisplayVersion => return CliOutcome::Version,
         Err(error) => {
             let text = error.to_string();
             return if error.use_stderr() {
@@ -259,6 +263,7 @@ pub fn parse_cli(args: impl IntoIterator<Item = OsString>) -> CliOutcome {
             routing,
         ),
         Some(Command::Completions { shell }) => completion_script(shell),
+        Some(Command::Version) => CliOutcome::Version,
         None => {
             if let Some(path) = cli.path {
                 launch_action(ContextAction::OpenRepo, path, routing)
@@ -1013,6 +1018,13 @@ mod tests {
                 assert!(!text.contains("\n  copy"));
             }
             other => panic!("expected print outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn version_command_and_flags_report_the_version() {
+        for argument in ["version", "--version", "-V"] {
+            assert_eq!(parse(&["gitmun", argument]), CliOutcome::Version);
         }
     }
 

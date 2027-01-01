@@ -94,6 +94,7 @@ gitmun --reuse-window push .
 gitmun --reuse-window add README.md src
 gitmun --reuse-window log .
 gitmun completions bash
+gitmun version
 ```
 
 `gitmun <path>` is the shorthand for opening a repository. `clone` accepts an optional repository URL or SSH path, an optional destination, and `--start` to begin cloning after the window opens. Use `--to` to set only the destination, or `--parent` to suggest a repository-named subdirectory as the URL is entered. `--parent` cannot be combined with an exact destination or `--start`. `init` defaults to the current directory when no path is supplied. Use `--help` for the full command reference.
