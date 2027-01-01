@@ -595,6 +595,353 @@ fn stash_candidates_exclude_nested_repositories() {
     assert_eq!(candidates, vec!["outside.txt"]);
 }
 
+/// Runs a script when Git records the stash, which is after its contents were
+/// captured and before Gitmun clears the worktree.
+fn when_stash_is_stored(repo: &Path, script: &str) {
+    let hook = repo.join(".git/hooks/reference-transaction");
+    fs::create_dir_all(hook.parent().unwrap()).expect("create hooks");
+    let root = repo.display();
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\n[ \"$1\" = committed ] && grep -q refs/stash || exit 0\ncd '{root}'\n{script}\n"),
+    )
+    .expect("write hook");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("make hook executable");
+    }
+}
+
+fn commit_file(repo: &Path, path: &str, contents: &str) {
+    write_file(repo, path, contents);
+    git(repo, &["add", "--", path]);
+    git(repo, &["commit", "-m", "fixture"]);
+}
+
+fn stash_count(repo: &Path) -> usize {
+    git_stdout(repo, &["stash", "list"]).lines().count()
+}
+
+fn stash_error(dir: &TempDir, include_untracked: bool, paths: &[&str]) -> String {
+    handler()
+        .stash(&stash_request(dir, include_untracked, paths))
+        .expect_err("stash should report a problem")
+        .to_string()
+}
+
+#[test]
+fn stash_keeps_files_saved_while_it_was_stored() {
+    let dir = init_repo();
+    let repo = dir.path();
+    commit_file(repo, "tracked.txt", "base\n");
+    write_file(repo, "tracked.txt", "first\n");
+    write_file(repo, "new.txt", "first\n");
+    write_file(repo, "other.txt", "other\n");
+    let index_before = git_stdout(repo, &["ls-files", "--stage"]);
+    for (path, include_untracked, stashed) in
+        [("tracked.txt", false, "stash:tracked.txt"), ("new.txt", true, "stash^3:new.txt")]
+    {
+        when_stash_is_stored(repo, &format!("printf 'latest\\n' > {path}"));
+        let error = stash_error(&dir, include_untracked, &["other.txt", path][usize::from(!include_untracked)..]);
+
+        assert!(error.contains("GITMUN_STASH_NOT_CLEARED"), "{error}");
+        assert_eq!(read_file(repo, path), "latest\n");
+        assert_eq!(read_file(repo, "other.txt"), "other\n");
+        assert_eq!(git_stdout(repo, &["show", stashed]), "first");
+        assert_eq!(git_stdout(repo, &["ls-files", "--stage"]), index_before);
+        assert!(!repo.join(".git/index.lock").exists());
+        assert_eq!(fs::read_dir(repo.join(".git/gitmun-recovery")).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn stash_keeps_a_file_that_reappears_where_a_deletion_was_stashed() {
+    let dir = init_repo();
+    let repo = dir.path();
+    commit_file(repo, "deleted.txt", "base\n");
+    commit_file(repo, "changed.txt", "base\n");
+    fs::remove_file(repo.join("deleted.txt")).unwrap();
+    write_file(repo, "changed.txt", "edit\n");
+    when_stash_is_stored(repo, "printf 'latest\\n' > deleted.txt");
+
+    let error = stash_error(&dir, false, &["changed.txt", "deleted.txt"]);
+
+    assert!(error.contains("GITMUN_STASH_SAVED_NEWER"), "{error}");
+    assert_eq!(read_file(repo, "deleted.txt"), "latest\n");
+    assert_eq!(read_file(repo, "changed.txt"), "base\n");
+    assert_eq!(git_stdout(repo, &["status", "--porcelain"]), "M deleted.txt");
+    assert_eq!(stash_count(repo), 1);
+}
+
+#[test]
+fn stash_includes_a_same_sized_edit_made_right_after_a_commit() {
+    let dir = init_repo();
+    let repo = dir.path();
+    git(repo, &["config", "core.trustctime", "false"]);
+    commit_file(repo, "quick.txt", "base\n");
+    commit_file(repo, "other.txt", "base\n");
+    write_file(repo, "other.txt", "longer edit\n");
+    // Git compares contents when the index is no newer than the file it describes.
+    let committed = repo.join("quick.txt").metadata().unwrap().modified().unwrap();
+    write_file(repo, "quick.txt", "edit\n");
+    for path in ["quick.txt", ".git/index"] {
+        let file = fs::File::options().write(true).open(repo.join(path)).unwrap();
+        file.set_modified(committed).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    handler()
+        .stash(&stash_request(&dir, false, &["quick.txt", "other.txt"]))
+        .expect("stash quick edit");
+
+    assert_eq!(git_stdout(repo, &["show", "stash:quick.txt"]), "edit");
+    assert_eq!(read_file(repo, "quick.txt"), "base\n");
+}
+
+#[test]
+fn stash_reports_recovery_copies_when_a_file_cannot_be_restored() {
+    let dir = init_repo();
+    let repo = dir.path();
+    fs::create_dir(repo.join("folder")).unwrap();
+    commit_file(repo, "folder/deleted.txt", "base\n");
+    commit_file(repo, "changed.txt", "base\n");
+    fs::remove_dir_all(repo.join("folder")).unwrap();
+    write_file(repo, "changed.txt", "edit\n");
+    when_stash_is_stored(repo, "printf 'latest\\n' > folder");
+
+    let error = stash_error(&dir, false, &["changed.txt", "folder/deleted.txt"]);
+
+    let (_, copies) = error.split_once("GITMUN_STASH_RECOVERY:").expect("recovery path");
+    assert_eq!(read_file(Path::new(copies), "files/changed.txt"), "edit\n");
+    assert!(Path::new(copies).join("keep").exists());
+    assert_eq!(read_file(repo, "folder"), "latest\n");
+    assert_eq!(stash_count(repo), 1);
+}
+
+#[test]
+fn stash_keeps_recovery_copies_of_cleared_files() {
+    let dir = init_repo();
+    let repo = dir.path();
+    fs::create_dir(repo.join("folder")).unwrap();
+    commit_file(repo, "folder/tracked.txt", "base\n");
+    write_file(repo, "folder/tracked.txt", "edit\n");
+    handler()
+        .stash(&stash_request(&dir, false, &["folder/tracked.txt"]))
+        .expect("stash selection");
+    let copies: Vec<_> = fs::read_dir(repo.join(".git/gitmun-recovery"))
+        .unwrap()
+        .map(|copy| copy.unwrap().path())
+        .collect();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(read_file(&copies[0], "files/folder/tracked.txt"), "edit\n");
+    assert!(read_file(&copies[0], "recovery.json").contains("\"operation\": \"stash\""));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(copies[0].metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+}
+
+#[test]
+fn stash_stops_when_a_folder_replaced_a_selected_file() {
+    for staged in [false, true] {
+        for (child, contents) in [
+            ("target/private.txt", "untracked"),
+            ("target/deep/secret.env", "ignored"),
+            ("target/nested/work.txt", "nested repository"),
+        ] {
+            let dir = init_repo();
+            let repo = dir.path();
+            commit_file(repo, "target", "base\n");
+            commit_file(repo, ".gitignore", "*.env\n");
+            commit_file(repo, "other.txt", "base\n");
+            write_file(repo, "other.txt", "edit\n");
+            fs::remove_file(repo.join("target")).unwrap();
+            if staged {
+                git(repo, &["rm", "--cached", "target"]);
+            }
+            fs::create_dir_all(repo.join(child).parent().unwrap()).unwrap();
+            write_file(repo, child, contents);
+            let blocker = if child.contains("nested") {
+                git(&repo.join("target/nested"), &["init"]);
+                "target/nested"
+            } else {
+                child
+            };
+            let index_before = git_stdout(repo, &["ls-files", "--stage"]);
+
+            let error = stash_error(&dir, false, &["target", "other.txt"]);
+
+            assert!(
+                error.ends_with(&format!("GITMUN_STASH_PATH_BLOCKED:{blocker}")),
+                "{child}: {error}"
+            );
+            assert_eq!(read_file(repo, child), contents);
+            assert_eq!(read_file(repo, "other.txt"), "edit\n");
+            assert_eq!(git_stdout(repo, &["ls-files", "--stage"]), index_before);
+            assert_eq!(stash_count(repo), 0);
+        }
+    }
+}
+
+#[test]
+fn stash_stops_when_a_file_replaced_the_folder_of_a_selected_file() {
+    for ignored in [false, true] {
+        let dir = init_repo();
+        let repo = dir.path();
+        fs::create_dir(repo.join("folder")).unwrap();
+        commit_file(repo, "folder/a.txt", "base\n");
+        if ignored {
+            commit_file(repo, ".gitignore", "/folder\n");
+        }
+        fs::remove_dir_all(repo.join("folder")).unwrap();
+        write_file(repo, "folder", "unselected\n");
+
+        let error = stash_error(&dir, false, &["folder/a.txt"]);
+
+        assert!(error.ends_with("GITMUN_STASH_PATH_BLOCKED:folder"), "{error}");
+        assert_eq!(read_file(repo, "folder"), "unselected\n");
+        assert_eq!(stash_count(repo), 0);
+    }
+}
+
+#[test]
+fn stash_refuses_the_same_replaced_paths_as_git() {
+    for folder_became_file in [false, true] {
+        let dir = init_repo();
+        let repo = dir.path();
+        let (selected, blocker) = if folder_became_file {
+            fs::create_dir(repo.join("item")).unwrap();
+            ("item/a.txt", "item")
+        } else {
+            ("item", "item/a.txt")
+        };
+        commit_file(repo, selected, "base\n");
+        if folder_became_file {
+            fs::remove_dir_all(repo.join("item")).unwrap();
+        } else {
+            fs::remove_file(repo.join("item")).unwrap();
+            fs::create_dir(repo.join("item")).unwrap();
+        }
+        write_file(repo, blocker, "unselected\n");
+
+        let output = std::process::Command::new("git")
+            .args(["stash", "push", "--", selected])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{selected}");
+        assert!(stash_error(&dir, false, &[selected]).contains("GITMUN_STASH_PATH_BLOCKED"));
+        assert_eq!(read_file(repo, blocker), "unselected\n");
+    }
+}
+
+#[test]
+fn stash_restores_replaced_paths_when_every_part_is_selected() {
+    let dir = init_repo();
+    let repo = dir.path();
+    fs::create_dir(repo.join("folder")).unwrap();
+    write_file(repo, "file", "base\n");
+    write_file(repo, "folder/a.txt", "base\n");
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "fixture"]);
+    fs::remove_file(repo.join("file")).unwrap();
+    fs::create_dir_all(repo.join("file/empty")).unwrap();
+    write_file(repo, "file/new.txt", "staged\n");
+    git(repo, &["add", "-A", "file"]);
+    fs::remove_dir_all(repo.join("folder")).unwrap();
+    write_file(repo, "folder", "untracked\n");
+
+    handler()
+        .stash(&stash_request(&dir, true, &["file", "file/new.txt", "folder", "folder/a.txt"]))
+        .expect("stash every part");
+
+    assert_eq!(read_file(repo, "file"), "base\n");
+    assert_eq!(read_file(repo, "folder/a.txt"), "base\n");
+    assert_eq!(git_stdout(repo, &["status", "--porcelain"]), "");
+    git(repo, &["stash", "pop", "--index"]);
+    assert_eq!(read_file(repo, "file/new.txt"), "staged\n");
+    assert_eq!(read_file(repo, "folder"), "untracked\n");
+}
+
+#[test]
+fn stash_clears_staged_files_that_were_deleted_from_disk() {
+    let dir = init_repo();
+    let repo = dir.path();
+    commit_file(repo, "old.txt", "one\ntwo\nthree\n");
+    commit_file(repo, "other.txt", "base\n");
+    git(repo, &["mv", "old.txt", "moved.txt"]);
+    fs::remove_file(repo.join("moved.txt")).unwrap();
+    write_file(repo, "added.txt", "staged only\n");
+    git(repo, &["add", "added.txt"]);
+    fs::remove_file(repo.join("added.txt")).unwrap();
+    write_file(repo, "other.txt", "edit\n");
+    let status_before = git_stdout(repo, &["status", "--porcelain"]);
+
+    handler()
+        .stash(&stash_request(&dir, false, &["added.txt", "moved.txt", "other.txt"]))
+        .expect("stash staged files missing from disk");
+
+    assert_eq!(git_stdout(repo, &["status", "--porcelain"]), "");
+    assert_eq!(read_file(repo, "old.txt"), "one\ntwo\nthree\n");
+    assert_eq!(stash_count(repo), 1);
+    assert_eq!(git_stdout(repo, &["show", "stash^2:added.txt"]), "staged only");
+    git(repo, &["stash", "pop", "--index"]);
+    assert_eq!(git_stdout(repo, &["status", "--porcelain"]), status_before);
+    assert_eq!(git_stdout(repo, &["show", ":added.txt"]), "staged only");
+}
+
+#[test]
+fn stash_records_a_submodule_without_moving_its_folder() {
+    let dir = init_repo();
+    let repo = dir.path();
+    let source = init_repo();
+    git(
+        repo,
+        &["-c", "protocol.file.allow=always", "submodule", "add", source.path().to_str().unwrap(), "module"],
+    );
+    git(repo, &["commit", "-m", "add submodule"]);
+    let module = repo.join("module");
+    git(&module, &["-c", "user.name=T", "-c", "user.email=t@gitmun.test", "commit", "--allow-empty", "-m", "advance"]);
+    let advanced = git_stdout(&module, &["rev-parse", "HEAD"]);
+    write_file(&module, "draft.txt", "unsaved\n");
+    commit_file(repo, "other.txt", "base\n");
+    write_file(repo, "other.txt", "edit\n");
+
+    handler()
+        .stash(&stash_request(&dir, false, &["module", "other.txt"]))
+        .expect("stash submodule commit");
+
+    assert_eq!(git_stdout(repo, &["rev-parse", "stash:module"]), advanced);
+    assert_eq!(git_stdout(&module, &["rev-parse", "HEAD"]), advanced);
+    assert_eq!(read_file(&module, "draft.txt"), "unsaved\n");
+    assert_eq!(read_file(repo, "other.txt"), "base\n");
+}
+
+#[test]
+fn stash_restores_the_name_after_a_case_only_rename() {
+    let dir = init_repo();
+    let repo = dir.path();
+    commit_file(repo, "README", "base\n");
+    git(repo, &["mv", "README", "readme"]);
+    write_file(repo, "readme", "edit\n");
+
+    handler()
+        .stash(&stash_request(&dir, false, &["readme"]))
+        .expect("stash renamed file");
+
+    let names: Vec<_> = fs::read_dir(repo)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != ".git")
+        .collect();
+    assert_eq!(names, ["README"]);
+    assert_eq!(read_file(repo, "README"), "base\n");
+    assert_eq!(git_stdout(repo, &["status", "--porcelain"]), "");
+    assert_eq!(git_stdout(repo, &["ls-tree", "--name-only", "stash"]), "readme");
+}
+
 fn repo_with_merge_tool_conflict(tool_command: &str) -> TempDir {
     let dir = init_repo();
     write_file(dir.path(), "report conflict.txt", "base\n");

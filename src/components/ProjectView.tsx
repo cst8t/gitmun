@@ -1480,9 +1480,11 @@ export function ProjectView(props: ProjectViewProps) {
     } catch (e) {
       const message = localiseGitSafetyError(e, t);
       appendResultLog("error", t("log.stashFailed", { message }), "unknown");
-      if (String(e).includes("stash_saved_cleanup_failed")) {
+      const cleanupFailed = String(e).includes("stash_saved_cleanup_failed");
+      // The stash exists after these errors, so another attempt would duplicate it.
+      if (cleanupFailed || /GITMUN_STASH_(?:NOT_CLEARED|SAVED_NEWER|RECOVERY)/.test(String(e))) {
         setShowStashDialog(false);
-        showToast(t("stashPush.cleanupFailed", { ns: "sidebar" }), "error");
+        showToast(cleanupFailed ? t("stashPush.cleanupFailed", { ns: "sidebar" }) : message, "error");
         await Promise.all([refreshStatus(), refreshStashes()]);
         return;
       }

@@ -1,45 +1,13 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::shared_file::SharedPermissions;
+use super::recovery::{Entry, RecoveryStore, inspect_entry, unsafe_selection};
 use super::{CliGitHandler, GitError, GitResult};
-use crate::file_move::{file_digest, move_file_new};
 
 // Keep inspection arguments below the Windows command-line limit, including quoting.
 const ARGUMENT_BUDGET: usize = 24_000;
-
-fn unsafe_selection() -> GitError {
-    GitError::InvalidInput("GITMUN_DISCARD_UNSAFE".into())
-}
-
-#[derive(Debug, PartialEq)]
-enum Entry {
-    Missing,
-    Directory,
-    Link(PathBuf),
-    File([u8; 32]),
-}
-
-fn inspect_entry(path: &Path) -> GitResult<Entry> {
-    let meta = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Entry::Missing),
-        Err(e) => return Err(e.into()),
-    };
-    if meta.is_symlink() {
-        return Ok(Entry::Link(fs::read_link(path)?));
-    }
-    if meta.is_dir() {
-        return Ok(Entry::Directory);
-    }
-    if !meta.is_file() {
-        return Err(unsafe_selection());
-    }
-    Ok(Entry::File(file_digest(path)?))
-}
 
 // Record parents first, so cleanup can visit children first without ever
 // recursively deleting a directory that has acquired new contents.
@@ -85,88 +53,6 @@ struct DiscardPlan {
     /// Index entries to write back, separated by NUL.
     restore: Vec<u8>,
     remove: Vec<(PathBuf, Entry)>,
-}
-
-/// Holds discarded files in the common Git directory, which outlives linked
-/// worktrees. Nothing here is deleted automatically, because another program may
-/// still be writing to a file through a handle it opened before the discard.
-struct RecoveryStore {
-    root: PathBuf,
-    moved: Vec<(PathBuf, PathBuf)>,
-}
-
-impl RecoveryStore {
-    fn create(repo: &Path, remove: &[(PathBuf, Entry)]) -> GitResult<Self> {
-        let parent = CliGitHandler::common_dir(repo)?.join("gitmun-recovery");
-        match fs::create_dir(&parent) {
-            // Everyone who shares the repository keeps recovery copies here.
-            Ok(()) => SharedPermissions::of(repo)?.apply(&parent)?,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        let seconds = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
-        let root = tempfile::Builder::new()
-            .prefix(&format!("{seconds}-"))
-            .tempdir_in(parent)?
-            .keep();
-        // Written first, so an interrupted discard can still be traced.
-        let record = serde_json::json!({
-            "worktree": repo,
-            "discardedAt": seconds,
-            "files": remove
-                .iter()
-                .filter(|(_, entry)| *entry != Entry::Directory)
-                .map(|(path, _)| path.strip_prefix(repo).unwrap_or(path))
-                .collect::<Vec<_>>(),
-        });
-        let mut file = fs::File::create_new(root.join("recovery.json"))?;
-        file.write_all(format!("{record:#}\n").as_bytes())?;
-        file.sync_all()?;
-        Ok(Self {
-            root,
-            moved: Vec::new(),
-        })
-    }
-
-    fn take(&mut self, repo: &Path, path: PathBuf, entry: &Entry) -> GitResult<()> {
-        let relative = path.strip_prefix(repo).map_err(|_| unsafe_selection())?;
-        for parent in relative.ancestors().skip(1) {
-            if !repo.join(parent).symlink_metadata()?.is_dir() {
-                return Err(unsafe_selection());
-            }
-        }
-        if inspect_entry(&path)? != *entry {
-            return Err(unsafe_selection());
-        }
-        if *entry == Entry::Directory {
-            return Ok(fs::remove_dir(path)?);
-        }
-        let saved = self.root.join("files").join(relative);
-        fs::create_dir_all(saved.parent().ok_or_else(unsafe_selection)?)?;
-        move_file_new(&path, &saved)?;
-        self.moved.push((path, saved.clone()));
-        if inspect_entry(&saved)? != *entry {
-            return Err(unsafe_selection());
-        }
-        Ok(())
-    }
-
-    /// Returns whether every file is back in the worktree.
-    fn put_back(self) -> bool {
-        let mut complete = true;
-        for (path, saved) in self.moved.into_iter().rev() {
-            complete &= path
-                .parent()
-                .is_some_and(|parent| fs::create_dir_all(parent).is_ok())
-                && move_file_new(&saved, &path).is_ok();
-        }
-        if complete {
-            drop(fs::remove_dir_all(&self.root));
-        }
-        complete
-    }
 }
 
 impl CliGitHandler {
@@ -340,7 +226,7 @@ impl CliGitHandler {
         if expected.is_some_and(|v| v != version) {
             return Err(unsafe_selection());
         }
-        let mut store = RecoveryStore::create(repo, &remove)?;
+        let mut store = RecoveryStore::create(repo, "discard", &remove)?;
         let root = store.root.clone();
         let result = (|| -> GitResult<()> {
             for (path, entry) in remove.into_iter().rev() {
