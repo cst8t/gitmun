@@ -424,7 +424,7 @@ mod tests {
         );
         #[cfg(unix)]
         assert_eq!(
-            run_listing("/bin/false", &cancelled, Duration::from_secs(1)),
+            run_listing("false", &cancelled, Duration::from_secs(1)),
             Err(FAILED.into())
         );
     }
