@@ -2,6 +2,7 @@ import React from "react";
 import {
   GitCommit,
   GitBranch,
+  TreeStructure,
   File,
   Check,
   MagnifyingGlass,
@@ -82,3 +83,4 @@ export const WinCloseIcon = () => (
     <line x1="1" y1="1" x2="9" y2="9"/><line x1="9" y1="1" x2="1" y2="9"/>
   </svg>
 );
+export const WorktreeIcon = ({ size = 16, className }: IconProps) => <TreeStructure size={size} className={className} />;

@@ -1,12 +1,21 @@
 import React, { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
-import { BranchIcon } from "../icons";
+import { BranchIcon, WorktreeIcon } from "../icons";
 import { CreateBranchDialog } from "./CreateBranchDialog";
 import { ContextMenu } from "../shared/ContextMenu";
 import type { BranchInfo, BranchRemoteOperation, CreateBranchRequest, TagInfo } from "../../types";
 import { getUpstreamStatusLabel } from "../../utils/remoteActionState";
 
+export type BranchWorktrees = {
+  owners: ReadonlyMap<string, {path: string; isAvailable: boolean}>;
+  busy: boolean;
+  canCreate: boolean;
+  open: (path: string, newWindow?: boolean) => void;
+  create: (branch: string) => void;
+};
+
 type BranchListProps = {
+  worktrees?: BranchWorktrees;
   branches: BranchInfo[];
   tags: TagInfo[];
   repoPath: string | null;
@@ -27,6 +36,7 @@ type BranchListProps = {
 };
 
 export function BranchList({
+  worktrees,
   branches,
   tags,
   repoPath,
@@ -46,6 +56,7 @@ export function BranchList({
   onChangeUpstream,
 }: BranchListProps) {
   const { t } = useTranslation("sidebar");
+  const {t: tw} = useTranslation("worktrees");
   const [hoveredBranch, setHoveredBranch] = useState<string | null>(null);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; branch: string } | null>(null);
@@ -83,14 +94,20 @@ export function BranchList({
           {t("branchList.create")}
         </button>
 
-        {branches.filter(b => !b.isRemote).map(b => (
-          <div
+        {branches.filter(b => !b.isRemote).map(b => {
+          const owner = !b.isCurrent ? worktrees?.owners.get(b.name) : undefined;
+          const openOwner = () => {
+            if (owner?.isAvailable && !remoteBusy && !worktrees?.busy) void worktrees?.open(owner.path);
+          };
+          return <div
             key={b.name}
-            className={`sidebar__branch ${b.isCurrent ? "sidebar__branch--current" : ""}`}
+            onDoubleClick={owner ? openOwner : undefined}
+            className={`sidebar__branch ${owner ? "sidebar__branch--linked" : ""} ${b.isCurrent ? "sidebar__branch--current" : ""}`}
             onMouseEnter={() => setHoveredBranch(b.name)}
             onMouseLeave={() => setHoveredBranch(null)}
             tabIndex={0}
             onKeyDown={e => {
+              if (e.key === "Enter" && e.target === e.currentTarget && owner) openOwner();
               if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
                 e.preventDefault();
                 const bounds = e.currentTarget.getBoundingClientRect();
@@ -117,7 +134,11 @@ export function BranchList({
                 {b.ahead > 0 && <span className="sidebar__branch-ahead">{"\u2191"}{b.ahead}</span>}
               </div>
             )}
-            {!b.isCurrent && hoveredBranch === b.name && (
+            {owner && <button className="worktree-indicator" disabled={!owner.isAvailable || remoteBusy || worktrees?.busy}
+              title={owner.path} aria-label={tw("openPath", {path: owner.path})} onClick={openOwner}>
+              <WorktreeIcon size={14}/>
+            </button>}
+            {!owner && !b.isCurrent && hoveredBranch === b.name && (
               <button
                 className="sidebar__branch-checkout"
                 title={t("branchList.switchTo", {branch: b.name})}
@@ -127,24 +148,36 @@ export function BranchList({
                 {t("branchList.switch")}
               </button>
             )}
-          </div>
-        ))}
+          </div>;
+        })}
       </div>
 
       {contextMenu && (() => {
         const selectedBranch = branches.find(b => b.name === contextMenu.branch && !b.isRemote);
         if (!selectedBranch) return null;
         const isCurrentBranch = selectedBranch.isCurrent;
+        const owner = !isCurrentBranch ? worktrees?.owners.get(selectedBranch.name) : undefined;
+        const canOpen = owner?.isAvailable && !worktrees?.busy;
         return (
           <ContextMenu
             x={contextMenu.x}
             y={contextMenu.y}
             onClose={() => setContextMenu(null)}
             items={[
+              ...(worktrees && !isCurrentBranch ? [
+                ...(owner ? [
+                  {label: tw("open"), enabled: canOpen, onClick: () => void worktrees.open(owner.path)},
+                  {label: tw("newWindow"), enabled: canOpen, onClick: () => void worktrees.open(owner.path, true)},
+                ] : [{label: t("branchList.switchTo", {branch: selectedBranch.name}), enabled: !worktrees.busy,
+                  onClick: () => onSwitchBranch(selectedBranch.name)}]),
+                {label: tw("createMenu"), enabled: worktrees.canCreate && !owner,
+                  onClick: () => worktrees.create(selectedBranch.name)},
+              ] : []),
               ...(selectedBranch.upstreamStatus === "tracked" ? [{
                 label: t("branchList.push", {branch: selectedBranch.name}),
                 onClick: () => onPushBranch(selectedBranch),
-              }, {
+              }] : []),
+              ...(selectedBranch.upstreamStatus === "tracked" && !owner ? [{
                 label: t(isCurrentBranch ? "branchList.pull" : "branchList.pullInactive", {branch: selectedBranch.name}),
                 onClick: () => onPullBranch(selectedBranch),
               }] : []),
@@ -175,14 +208,16 @@ export function BranchList({
               ...(!isCurrentBranch ? [{
                 label: t("branchList.delete", {branch: contextMenu.branch}),
                 danger: true,
+                enabled: !owner,
                 onClick: () => onDeleteBranch(contextMenu.branch),
               }] : []),
               ...(!isCurrentBranch ? [{
                 label: t("branchList.forceDelete", {branch: contextMenu.branch}),
                 danger: true,
+                enabled: !owner,
                 onClick: () => onForceDeleteBranch(contextMenu.branch),
               }] : []),
-            ].map(item => ({...item, enabled: !remoteBusy}))}
+            ].map(item => ({...item, enabled: !remoteBusy && (item.enabled ?? true)}))}
           />
         );
       })()}

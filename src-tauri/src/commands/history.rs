@@ -198,6 +198,7 @@ impl VerificationRunner for ProcessVerificationRunner {
 
     fn recv_gpg_key(&self, repo_path: &str, gpg_program: &str, key: &str) -> Result<(), String> {
         let mut command = Command::new(gpg_program);
+        crate::configure_command(&mut command);
         command.current_dir(repo_path);
         command.args(["--batch", "--recv-keys", key]);
         let output = command.output().map_err(|error| error.to_string())?;

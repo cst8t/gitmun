@@ -2,6 +2,8 @@
 import type {ComponentProps} from "react";
 import {act, cleanup, render, waitFor} from "@testing-library/react";
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
+import {ask} from "@tauri-apps/plugin-dialog";
+import * as api from "../api/commands";
 import type {RepoChange} from "../api/commands";
 import type {CentrePanel} from "./centre/CentrePanel";
 import type {Titlebar} from "./Titlebar";
@@ -16,6 +18,8 @@ const state = vi.hoisted(() => ({
   stashDialog: null as ComponentProps<typeof StashPushDialog> | null,
   changedFiles: [] as FileStatusItem[],
   stashError: "",
+  switchBranch: null as ((branch: string) => Promise<void>) | null,
+  dirty: false,
   listener: null as ((event: {payload: RepoChange}) => void) | null,
   pending: {} as Record<string, Promise<void>>,
   commitResult: {status: "committed", result: {message: "", backendUsed: "git-cli"}, outputTruncated: false} as CommitAttemptResult,
@@ -33,8 +37,11 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({Channel: class {}, invoke: vi.fn(async () => null)}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ask: vi.fn(async () => true)}));
 vi.mock("@tauri-apps/api/event", () => ({listen: vi.fn(async (event, callback) => { if (event === "git-fs-changed") state.listener = callback; return () => {}; })}));
 vi.mock("../api/commands", () => ({
+  getWorktrees: vi.fn(async () => ({commonDir: "/repo/.git", worktrees: []})),
+  switchBranch: vi.fn(async () => ({status: "completed", result: {backendUsed: "git-cli", message: "Switched"}})),
   repoChangeGeneration: vi.fn(async () => state.generation),
   inspectQuickPull: vi.fn(async () => null),
   getCommitMarkers: vi.fn(async () => ({localHead: null, upstreamHead: null, upstreamRef: null})),
@@ -49,13 +56,16 @@ vi.mock("../api/commands", () => ({
     return state.commitResult;
   }),
   conflictAcceptOurs: vi.fn(async () => {await state.record("ours"); state.generation++; return {backendUsed: "git-cli"};}),
-  stash: vi.fn(async () => { throw state.stashError; }),
+  stash: vi.fn(async () => {
+    if (state.stashError) throw state.stashError;
+    return {backendUsed: "git-cli"};
+  }),
   stageFiles: vi.fn(async () => {await state.record("stage"); return {backendUsed: "git-cli"};}),
   pushChanges: vi.fn(async () => {await state.record("push"); state.generation++; return state.pushResult;}),
 }));
 vi.mock("../hooks/useGitStatus", () => ({
   useGitStatus: () => ({
-    status: {currentBranch: "main", stagedFiles: [], changedFiles: state.changedFiles, unversionedFiles: [], submodules: [], conflictedFiles: []},
+    status: {currentBranch: "main", stagedFiles: [], changedFiles: state.changedFiles, unversionedFiles: state.dirty ? [{path: "notes.txt"}] : [], submodules: [], conflictedFiles: []},
     refresh: () => state.record("status"),
   }),
 }));
@@ -85,7 +95,10 @@ vi.mock("../hooks/useSubmoduleOperations", () => ({useSubmoduleOperations: () =>
 vi.mock("../features/ai", () => ({useAiConflictResolution: () => ({enabled:false,reviewItems:[]}),AiWritingDialog:()=>null,AiConflictProposalDialog:()=>null}));
 vi.mock("./centre/CentrePanel", () => ({CentrePanel: (props: ComponentProps<typeof CentrePanel>) => {state.centre=props;return null;}}));
 vi.mock("./Titlebar", () => ({Titlebar: (props: ComponentProps<typeof Titlebar>) => {state.titlebar=props;return null;}}));
-vi.mock("./sidebar/Sidebar", () => ({Sidebar: () => null}));
+vi.mock("./sidebar/Sidebar", () => ({Sidebar: ({onSwitchBranch}: {onSwitchBranch: typeof state.switchBranch}) => {
+  state.switchBranch = onSwitchBranch;
+  return null;
+}}));
 vi.mock("./sidebar/StashPushDialog", () => ({StashPushDialog: (props: ComponentProps<typeof StashPushDialog>) => {state.stashDialog=props;return <div role="dialog" />;}}));
 vi.mock("./diff/DiffPanel", () => ({DiffPanel: () => null}));
 vi.mock("./identity/IdentityPanel", () => ({IdentityPanel: () => null}));
@@ -104,12 +117,14 @@ describe("ProjectView commit refresh", () => {
   beforeEach(() => {
     state.calls = {};
     state.pending = {};
+    state.dirty = false;
     state.generation = 0;
     state.rejectRefresh = false;
     state.bypassHook = false;
     state.refreshedUpstream = "origin/main";
     state.listener = null;
     state.changedFiles = [];
+    state.stashError = "";
     vi.clearAllMocks();
     state.commitResult = {status: "committed", result: {message: "", backendUsed: "git-cli"}, outputTruncated: false};
     state.pushResult = {status: "completed", result: {success: true, message: "Pushed", backendUsed: "git-cli"}};
@@ -124,6 +139,43 @@ describe("ProjectView commit refresh", () => {
     state.calls = {};
     return view;
   }
+
+  it("switches branches when worktree discovery is unavailable", async () => {
+    await mount();
+    vi.mocked(api.getWorktrees).mockRejectedValueOnce(new Error("unavailable"));
+    await act(async () => state.switchBranch!("feature"));
+    expect(api.switchBranch).toHaveBeenCalledOnce();
+  });
+
+  it("completes a branch switch when a background refresh overlaps discovery", async () => {
+    await mount();
+    let finish!: () => void;
+    vi.mocked(api.getWorktrees).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({commonDir: "/repo/.git", worktrees: []});
+    }));
+    const pending = state.switchBranch!("feature");
+    await act(async () => state.listener!({payload: {repoPath: "/repo", generation: 9, requiresFullRefresh: true, indexOnly: false}}));
+    expect(vi.mocked(api.getWorktrees).mock.calls.length).toBeGreaterThan(2);
+    expect(api.switchBranch).not.toHaveBeenCalled();
+    await act(async () => {finish(); await pending;});
+    expect(api.switchBranch).toHaveBeenCalledOnce();
+  });
+
+  it.each(["unmount", "supersede"])("ignores invalidated branch discovery on %s", async reason => {
+    state.dirty = true;
+    const view = await mount();
+    let finish!: () => void;
+    vi.mocked(api.getWorktrees).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({commonDir: "/repo/.git", worktrees: []});
+    }));
+    const pending = state.switchBranch!("feature");
+    if (reason === "unmount") view.unmount();
+    else await act(async () => state.switchBranch!("main"));
+    await act(async () => {finish(); await pending;});
+    expect(ask).not.toHaveBeenCalled();
+    expect(api.stash).not.toHaveBeenCalled();
+    expect(api.switchBranch).not.toHaveBeenCalled();
+  });
 
   it("covers resolved index events but retains branch changes during resolution", async () => {
     await mount();

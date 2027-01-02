@@ -60,7 +60,8 @@ pub fn get_repo_display_name(repo_path: String) -> Option<String> {
 
 fn read_repo_display_name(repo_path: &Path) -> Option<String> {
     let git_dir = resolve_git_dir(repo_path)?;
-    let description = std::fs::read_to_string(git_dir.join("description")).ok()?;
+    let common = crate::git::cli::common_git_dir(&git_dir);
+    let description = std::fs::read_to_string(common.join("description")).ok()?;
     parse_repo_description(&description)
 }
 

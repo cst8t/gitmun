@@ -1,7 +1,5 @@
 use super::conditional::ConditionalProvider;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::fs;
-use std::path::Path;
 use url::Url;
 
 // Forgejo/Gitea hash avatars using HMAC-SHA1 with an instance-secret, so
@@ -22,8 +20,7 @@ impl ForgejoProvider {
     }
 
     fn parse_base_url(repo_path: &str) -> Option<String> {
-        let config_path = Path::new(repo_path).join(".git").join("config");
-        let content = fs::read_to_string(config_path).ok()?;
+        let content = super::conditional::repository_config(repo_path)?;
 
         for line in content.lines() {
             let line = line.trim();
@@ -68,8 +65,7 @@ impl ForgejoProvider {
     }
 
     fn parse_owner_repo(repo_path: &str) -> Option<(String, String)> {
-        let config_path = Path::new(repo_path).join(".git").join("config");
-        let content = fs::read_to_string(config_path).ok()?;
+        let content = super::conditional::repository_config(repo_path)?;
 
         for line in content.lines() {
             let line = line.trim();

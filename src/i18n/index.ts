@@ -17,6 +17,7 @@ import shell from "./locales/en/shell.json";
 import sidebar from "./locales/en/sidebar.json";
 import titlebar from "./locales/en/titlebar.json";
 import update from "./locales/en/update.json";
+import worktrees from "./locales/en/worktrees.json";
 
 export const namespaces = [
   "about",
@@ -36,6 +37,7 @@ export const namespaces = [
   "sidebar",
   "titlebar",
   "update",
+  "worktrees",
 ] as const;
 
 i18n
@@ -65,6 +67,7 @@ i18n
         sidebar,
         titlebar,
         update,
+        worktrees,
       },
     },
     interpolation: {

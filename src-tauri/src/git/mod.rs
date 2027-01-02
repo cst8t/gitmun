@@ -6,3 +6,4 @@ pub mod gix_handler;
 pub mod handler;
 pub mod commit_search;
 pub mod types;
+pub mod worktrees;

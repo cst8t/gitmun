@@ -2,6 +2,8 @@ import i18n from "../i18n";
 import {Channel, invoke as tauriInvoke} from "@tauri-apps/api/core";
 import type {
     BranchInfo,
+    WorktreeList, CreateWorktreeRequest,
+    WorktreeStatus, WorktreeRemoval, WorktreeArchiveCandidate, WorktreeArchive, WorktreeArchiveOutcome,
     CommitDetails,
     CommitFileItem,
     CommitHistoryItem,
@@ -861,4 +863,60 @@ export function openCloneWindowWithOptions(
 
 export function takePendingCloneWindowOptions(): Promise<CloneWindowStartupOptions | null> {
     return invoke<CloneWindowStartupOptions | null>("take_pending_clone_window_options");
+}
+
+export function getWorktrees(repoPath: string): Promise<WorktreeList> {
+    return invoke("get_worktrees", {request: {repoPath}});
+}
+
+export function validateWorktree(repoPath: string, target: string): Promise<string> {
+    return invoke("validate_worktree", {repoPath, target});
+}
+
+export function createWorktree(request: CreateWorktreeRequest, onProgress: Channel<GitHookProgressEvent>): Promise<GitHookAttemptResult<OperationResult>> {
+    return invoke("create_worktree", {request, onProgress});
+}
+
+export function getOpenWorktrees(repoPath: string): Promise<string[]> {
+    return invoke("get_open_worktrees", {repoPath});
+}
+
+export function getWorktreeStatus(repoPath: string, target: string): Promise<WorktreeStatus> {
+    return invoke("get_worktree_status", {repoPath, target});
+}
+
+export function lockWorktree(repoPath: string, target: string, reason: string): Promise<void> {
+    return invoke("lock_worktree", {repoPath, target, reason});
+}
+
+export function unlockWorktree(repoPath: string, review: {path: string; registrationId: string; lockReason: string | null}): Promise<void> {
+    return invoke("unlock_worktree", {repoPath, review});
+}
+
+export function previewRemoveWorktree(repoPath: string, target: string): Promise<WorktreeRemoval> {
+    return invoke("preview_remove_worktree", {repoPath, target});
+}
+
+export function removeWorktree(repoPath: string, preview: WorktreeRemoval, acknowledged: boolean): Promise<void> {
+    return invoke("remove_worktree", {repoPath, preview, acknowledged});
+}
+
+export function previewArchiveWorktrees(repoPath: string): Promise<WorktreeArchiveCandidate[]> {
+    return invoke("preview_archive_worktrees", {repoPath});
+}
+
+export function archiveWorktrees(repoPath: string, selection: WorktreeArchiveCandidate[]): Promise<WorktreeArchiveOutcome[]> {
+    return invoke("archive_worktrees", {repoPath, selection});
+}
+
+export function listArchivedWorktrees(repoPath: string): Promise<WorktreeArchive[]> {
+    return invoke("list_archived_worktrees", {repoPath});
+}
+
+export function restoreWorktreeRegistration(repoPath: string, archive: WorktreeArchive): Promise<void> {
+    return invoke("restore_worktree_registration", {repoPath, archive});
+}
+
+export function deleteWorktreeArchive(repoPath: string, archive: WorktreeArchive, acknowledged: boolean): Promise<void> {
+    return invoke("delete_worktree_archive", {repoPath, archive, acknowledged});
 }

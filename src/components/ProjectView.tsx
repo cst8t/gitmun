@@ -14,6 +14,10 @@ import { listen } from "@tauri-apps/api/event";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { createRefreshCoalescer } from "../hooks/useRefreshCoalescer";
+import {ManageWorktreesDialog} from "./worktrees/ManageWorktreesDialog";
+import {WorktreeSwitcher} from "./worktrees/WorktreeSwitcher";
+import {CreateWorktreeDialog} from "./worktrees/CreateWorktreeDialog";
+import {useGitWorktrees, useWorktreeActions} from "../hooks/useGitWorktrees";
 import { Titlebar } from "./Titlebar";
 import { Sidebar } from "./sidebar/Sidebar";
 import { CentrePanel, type CentreTab } from "./centre/CentrePanel";
@@ -286,6 +290,7 @@ type FullProjectViewProps = {
   recentRepoDisplayNames: Record<string, string>;
   identityOpen: boolean;
   onIdentityToggle: () => void;
+  onWorktreeSelect?: (path: string) => void;
   onRepoSelect: (path: string, reportFailure?: boolean) => void | Promise<void>;
   onRemoveRecentRepo: (path: string) => void;
   onOpenRepoLocation: (kind: RepoOpenLocationKind) => void;
@@ -374,6 +379,10 @@ export function EmptyRecentRepositories({
   );
 }
 
+function sameCheckout(a: string, b: string) {
+  return a === b || (/^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(b) && a.replace(/\\/g, "/") === b.replace(/\\/g, "/"));
+}
+
 export function ProjectView(props: ProjectViewProps) {
   const {
     shellAction,
@@ -391,6 +400,7 @@ export function ProjectView(props: ProjectViewProps) {
     recentRepoDisplayNames,
     identityOpen,
     onIdentityToggle,
+    onWorktreeSelect,
     onRepoSelect,
     onRemoveRecentRepo,
     onOpenRepoLocation,
@@ -781,14 +791,16 @@ export function ProjectView(props: ProjectViewProps) {
     return () => { cancelled = true; };
   }, [localIdentity?.email, globalIdentity?.email, identityScope, repoPath, settingsRevision, standaloneChanges]);
 
+  const discovery = useGitWorktrees(standaloneChanges ? null : repoPath, windowFocused);
+  const {refresh: refreshWorktrees} = discovery;
   const refreshAll = useCallback(async () => {
     if (standaloneChanges) {
       await Promise.all([refreshStatus(), refreshBranches(), refreshLog()]);
       return;
     }
     commitSearch.refresh();
-    await Promise.all([refreshStatus(), refreshBranches(), refreshTags(), refreshRemotes(), refreshLog(), refreshStashes()]);
-  }, [refreshStatus, refreshBranches, refreshTags, refreshRemotes, refreshLog, refreshStashes, commitSearch.refresh, standaloneChanges]);
+    await Promise.all([refreshStatus(), refreshBranches(), refreshWorktrees(), refreshTags(), refreshRemotes(), refreshLog(), refreshStashes()]);
+  }, [refreshStatus, refreshBranches, refreshWorktrees, refreshTags, refreshRemotes, refreshLog, refreshStashes, commitSearch.refresh, standaloneChanges]);
 
   // A watcher event may arrive while the reads covering its generation are still running.
   const coveredIndex = useRef<Promise<number | null>>(Promise.resolve(null));
@@ -1136,7 +1148,7 @@ export function ProjectView(props: ProjectViewProps) {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     listen<string>("shell-refresh", event => {
-      if (event.payload === repoPath) refreshCoalescerRef.current.trigger();
+      if (repoPath && sameCheckout(event.payload, repoPath)) refreshCoalescerRef.current.trigger();
     }).then(dispose => { if (cancelled) dispose(); else unlisten = dispose; });
     return () => { cancelled = true; unlisten?.(); };
   }, [repoPath]);
@@ -1188,6 +1200,11 @@ export function ProjectView(props: ProjectViewProps) {
     startOperation: startSubmoduleOperation, finishOperation, openRepository: openSubmoduleRepository,
   });
 
+  const worktrees = useWorktreeActions(discovery, repoPath,
+    Boolean(operationLock || remoteOp || branchRemoteOperation || pullLocked || stashBusy || hunkActionBusy
+      || hookProgress?.phase === "running" || submoduleOperations.busy || aiResolvingPath || shellAction
+      || isRebaseActionRunning || isCherryPickActionRunning || isRevertActionRunning),
+    onWorktreeSelect, showToast);
   const {
     revertPendingPaths,
     stageFile: ordinaryStageFile,
@@ -1623,9 +1640,21 @@ export function ProjectView(props: ProjectViewProps) {
     }
   }, [repoPath, hasWorkingTreeChanges, showToast, t]);
 
+  const switchRequest = useRef(0);
+  useEffect(() => () => { switchRequest.current++; }, []);
   const handleSwitchBranch = useCallback(async (branchName: string) => {
     if (mutationBlocked()) return;
     if (!repoPath) return;
+    // Only another switch supersedes this lookup. Background refreshes must not cancel the click.
+    const request = ++switchRequest.current;
+    const list = await api.getWorktrees(repoPath).catch(() => null);
+    if (request !== switchRequest.current || mutationBlocked()) return;
+    // Git still refuses an occupied branch when discovery is unavailable.
+    const owner = list?.worktrees.find(tree => !tree.isActive && tree.branch === branchName);
+    if (owner) {
+      await worktrees.open(owner.path);
+      return;
+    }
     if (cherryPickInProgress) {
       showToast(t("toast.cannotSwitchDuringCherryPick"), "error");
       return;
@@ -1672,7 +1701,7 @@ export function ProjectView(props: ProjectViewProps) {
       }
       await refreshStatus();
     }
-  }, [repoPath, cherryPickInProgress, rebaseInProgress, mergeInProgress, currentBranch, hasWorkingTreeChanges, refreshAll, refreshStatus, runCheckoutHookOperation, showToast, stashBeforeBranchSwitch, t]);
+  }, [repoPath, worktrees.open, cherryPickInProgress, rebaseInProgress, mergeInProgress, currentBranch, hasWorkingTreeChanges, refreshAll, refreshStatus, runCheckoutHookOperation, showToast, stashBeforeBranchSwitch, t]);
 
   const handleCreateBranch = useCallback(async (request: CreateBranchRequest) => {
     if (mutationBlocked()) return;
@@ -2533,7 +2562,7 @@ export function ProjectView(props: ProjectViewProps) {
     : t("labels.compareInDiffTool");
   const handleShowLogSearch = useCallback(() => setCentreTab("log"), []);
   useProjectKeyboardShortcuts({
-    enabled: !standaloneChanges,
+    enabled: !standaloneChanges && !worktrees.managing && worktrees.creatingFor === null,
     platform,
     selectedFile,
     isUnstaged,
@@ -2691,6 +2720,32 @@ export function ProjectView(props: ProjectViewProps) {
         />
       )}
 
+      {!standaloneChanges && repoPath && worktrees.managing && <ManageWorktreesDialog
+        repoPath={repoPath} worktrees={worktrees}
+        onRemoved={path => {
+          // Git reports forward slashes on Windows, including for UNC paths.
+          for (const recent of recentRepos) {
+            if (sameCheckout(recent, path)) {
+              onRemoveRecentRepo(recent);
+            }
+          }
+        }}
+        onChanged={() => { void refreshBranches(); void refreshWorktrees(); }}
+      />}
+
+      {repoPath && worktrees.creatingFor !== null && <CreateWorktreeDialog
+        repoPath={repoPath} branches={branches} worktrees={worktrees}
+        onCreated={(path, switchAfter, warning) => {
+          if (switchAfter) worktrees.dismiss();
+          else worktrees.close();
+          if (warning) showToast(t("hookWarning", {ns: "worktrees", path}), "info");
+          else if (!switchAfter) showToast(t("created", {ns: "worktrees", path}), "success");
+          if (switchAfter) void worktrees.open(path, false, true);
+          void refreshBranches();
+          void refreshWorktrees();
+        }}
+      />}
+
       <div className="app__frame" style={{
         overflow: "hidden",
         display: "flex",
@@ -2701,6 +2756,7 @@ export function ProjectView(props: ProjectViewProps) {
         boxShadow: "none",
       }}>
         {!standaloneChanges && <Titlebar
+          worktreeSwitcher={<WorktreeSwitcher worktrees={worktrees}/>}
           platform={platform}
           native={isNative}
           repoPath={repoPath}
@@ -2780,6 +2836,7 @@ export function ProjectView(props: ProjectViewProps) {
                   <div className="app__pane app__pane--left" style={{ width: leftPaneWidth }}>
                     <div className="app__pane app__pane--left-content" inert={submoduleOperations.busy || conflictBusy || pullLocked}>
                       <Sidebar
+                        worktrees={worktrees}
                         branches={branches}
                         tags={tags}
                         remotes={remotes}

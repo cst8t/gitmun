@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import React from "react";
+import {ask} from "@tauri-apps/plugin-dialog";
 import {listen} from "@tauri-apps/api/event";
 import {act, fireEvent, render, screen, waitFor} from "@testing-library/react";
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
@@ -33,13 +34,17 @@ vi.mock("../utils/uiTextScale", () => ({applyUiTextScale: vi.fn()}));
 vi.mock("./Toast", () => ({Toast: () => null}));
 vi.mock("./update/UpdateDialog", () => ({UpdateDialog: () => null}));
 vi.mock("./ProjectView", () => ({
-    ProjectView: ({recentRepos, onRepoSelect, onRemoveRecentRepo, shellAction, onShellActionComplete}: {
+    ProjectView: ({repoPath, onWorktreeSelect, recentRepos, onRepoSelect, onRemoveRecentRepo, shellAction, onShellActionComplete}: {
+        repoPath: string;
+        onWorktreeSelect: (path: string) => void;
         shellAction?: import("../types").ShellStartupAction;
         onShellActionComplete: () => void;
         recentRepos: string[];
         onRepoSelect: (path: string) => void;
         onRemoveRecentRepo: (path: string) => void;
     }) => <div>
+        <div data-testid="path">{repoPath}</div>
+        <button onClick={() => onWorktreeSelect("/linked")}>Switch worktree</button>
         <div data-testid="shell-action">{shellAction?.action ?? "none"}</div>
         <button onClick={onShellActionComplete}>Complete shell action</button>
         <div data-testid="recent">{recentRepos.join(",")}</div>
@@ -73,6 +78,18 @@ describe("recent repositories across windows", () => {
 
     afterEach(() => {
         vi.restoreAllMocks();
+    });
+
+    it("switches worktrees in place and keeps Ask for ordinary repository navigation", async () => {
+        render(<App/>);
+        fireEvent.click(screen.getByText("Open"));
+        await waitFor(() => expect(screen.getByTestId("path").textContent).toBe("/new"));
+        vi.mocked(ask).mockClear();
+        fireEvent.click(screen.getByText("Switch worktree"));
+        await waitFor(() => expect(screen.getByTestId("path").textContent).toBe("/linked"));
+        expect(ask).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByText("Open"));
+        await waitFor(() => expect(ask).toHaveBeenCalledOnce());
     });
 
     it("does not overwrite history changed while a window starts", async () => {

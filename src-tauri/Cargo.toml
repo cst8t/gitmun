@@ -52,6 +52,9 @@ tokio = { version = "1", features = ["macros"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.19", features = ["v3_24"] }
 linux-terminal-launch = { git = "https://github.com/cst8t/linux-terminal-launch" }

@@ -77,6 +77,13 @@ pub(crate) fn resolve_git_dir(repo_path: &Path) -> Option<PathBuf> {
     }
 }
 
+pub(crate) fn common_git_dir(git_dir: &Path) -> PathBuf {
+    fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .and_then(|path| dunce::canonicalize(git_dir.join(path.trim_end_matches(['\r', '\n']))).ok())
+        .unwrap_or_else(|| git_dir.to_owned())
+}
+
 struct HookCommandOutput {
     status: std::process::ExitStatus,
     output: Option<String>,
@@ -523,7 +530,7 @@ impl CliGitHandler {
         Self::run_git_allow_exit_codes_with_optional_locks(args, current_dir, extra_ok_codes, false)
     }
 
-    fn run_git_bytes(args: &[&str], current_dir: Option<&Path>) -> GitResult<Vec<u8>> {
+    pub(super) fn run_git_bytes(args: &[&str], current_dir: Option<&Path>) -> GitResult<Vec<u8>> {
         Self::git_output_bytes(args, current_dir, &[], true)
     }
 
@@ -3133,7 +3140,7 @@ impl CliGitHandler {
         Ok(())
     }
 
-    fn completed_hook_operation(
+    pub(super) fn completed_hook_operation(
         repo_path: &Path,
         args: Vec<String>,
         message: String,
@@ -3353,6 +3360,7 @@ impl CliGitHandler {
         {
             return Err(GitError::InvalidInput("GITMUN_BRANCH_INVALID".to_string()));
         }
+        // Only branch names matter here, so older Git and unusual worktree paths must not stop a pull.
         let worktrees = Self::run_git(&["worktree", "list", "--porcelain"], Some(&path))?;
         if worktrees
             .lines()

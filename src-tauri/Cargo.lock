@@ -2134,6 +2134,7 @@ dependencies = [
  "infer 0.19.0",
  "jsonwebtoken",
  "keyring",
+ "libc",
  "linux-terminal-launch",
  "md5",
  "mime_guess",

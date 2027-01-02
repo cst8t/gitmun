@@ -220,6 +220,7 @@ pub fn dispatch(app: &tauri::AppHandle, action: ShellStartupAction) -> bool {
     let title = format!("Gitmun · {name}");
     let success = if action.action == ContextAction::Commit {
         let label = format!("changes-{:x}", Sha256::digest(repo.as_bytes()));
+        instance_coordinator::retain_standalone_commit(repo);
         match changes(app, repo, label.clone()) {
             Ok(()) => true,
             Err(error) => {

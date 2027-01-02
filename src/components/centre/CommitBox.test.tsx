@@ -313,6 +313,21 @@ describe("CommitBox", () => {
     });
   });
 
+  it("keeps commit drafts separate when switching between linked checkouts", () => {
+    const subject = () => screen.getByPlaceholderText("Commit subject...");
+    const main = renderCommitBox({repoPath});
+    fireEvent.change(subject(), {target: {value: "Main draft"}});
+    main.unmount();
+
+    const linked = renderCommitBox({repoPath: repoPath + "-linked"});
+    expect(subject()).toHaveValue("");
+    fireEvent.change(subject(), {target: {value: "Linked draft"}});
+    linked.unmount();
+
+    renderCommitBox({repoPath});
+    expect(subject()).toHaveValue("Main draft");
+  });
+
   it("restores saved drafts for the same repo", () => {
     localStorage.setItem(commitMessageDraftKey(repoPath), JSON.stringify({
       subject: "Review buoy telemetry",

@@ -992,3 +992,57 @@ export type {
     AiUsage,
     SaveAiConfigurationRequest,
 } from "./features/ai";
+
+export type WorktreeInfo = {
+    path: string;
+    head: string | null;
+    branch: string | null;
+    isMain: boolean;
+    isActive: boolean;
+    isDetached: boolean;
+    isBare: boolean;
+    isLocked: boolean;
+    lockReason: string | null;
+    registrationId?: string | null;
+    isPrunable: boolean;
+    pruneReason: string | null;
+    isAvailable: boolean;
+};
+
+export type WorktreeList = { commonDir: string; locationBase?: string | null; worktrees: WorktreeInfo[] };
+
+export type CreateWorktreeRequest = {
+    repoPath: string;
+    destination: string;
+    branch: string;
+} & ({mode: "existing"} | {mode: "new"; startPoint: string});
+
+export type WorktreeStatus = {
+    changedFiles: number;
+    staged: number;
+    unstaged: number;
+    untracked: number;
+    conflicts: number;
+    operationInProgress: boolean;
+    removalBlockers: string[];
+};
+
+export type WorktreeRemoval = Pick<WorktreeInfo, "path" | "branch" | "head"> & {
+    registration: string;
+    ignored: string[];
+    ignoredDigest: string;
+    linkDigest: string;
+    privateCommits: {id: string; subject: string}[];
+};
+export type WorktreeArchiveCandidate = Pick<WorktreeInfo, "path" | "branch" | "head"> & {
+    id: string;
+    digest: string;
+    blocker?: string | null;
+};
+export type WorktreeArchive = WorktreeArchiveCandidate & {
+    archiveId: string;
+    version: number;
+    createdAt: number;
+    checksum: string;
+};
+export type WorktreeArchiveOutcome = {path: string; error: string | null};

@@ -1,7 +1,5 @@
 use super::conditional::{ConditionalProvider, remote_matches_host};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::fs;
-use std::path::Path;
 
 pub struct GitHubProvider {
     client: reqwest::blocking::Client,
@@ -32,8 +30,7 @@ impl GitHubProvider {
     }
 
     fn parse_owner_repo(repo_path: &str) -> Option<(String, String)> {
-        let config_path = Path::new(repo_path).join(".git").join("config");
-        let content = fs::read_to_string(config_path).ok()?;
+        let content = super::conditional::repository_config(repo_path)?;
 
         for line in content.lines() {
             let line = line.trim();

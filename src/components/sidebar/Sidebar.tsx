@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { BranchList } from "./BranchList";
+import { BranchList, type BranchWorktrees } from "./BranchList";
 import { RemoteSection } from "./RemoteSection";
 import { ContextMenu } from "../shared/ContextMenu";
 import type { BranchInfo, BranchRemoteOperation, TagInfo, RemoteInfo, CreateBranchRequest, StashEntry } from "../../types";
@@ -9,6 +9,7 @@ import "./Sidebar.css";
 type SidebarTab = "branches" | "tags" | "remotes" | "stashes";
 
 type SidebarProps = {
+  worktrees?: BranchWorktrees;
   branches: BranchInfo[];
   tags: TagInfo[];
   remotes: RemoteInfo[];
@@ -47,6 +48,7 @@ type SidebarProps = {
 };
 
 export function Sidebar({
+  worktrees,
   branches,
   tags,
   remotes,
@@ -103,6 +105,7 @@ export function Sidebar({
       <div className="sidebar__content">
         {tab === "branches" && (
           <BranchList
+            worktrees={worktrees}
             branches={branches}
             tags={tags}
             repoPath={repoPath}

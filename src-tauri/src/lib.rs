@@ -270,6 +270,7 @@ pub(crate) fn git_command_with_environment(
     for (key, value) in environment {
         command.env(key, value);
     }
+    configure_command(&mut command);
     command
 }
 
@@ -583,7 +584,11 @@ pub(crate) fn resolve_system_git_bash_exe() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub(crate) fn git_bash_command() -> Option<std::process::Command> {
-    resolve_git_bash_exe().map(std::process::Command::new)
+    resolve_git_bash_exe().map(|exe| {
+        let mut command = std::process::Command::new(exe);
+        configure_command(&mut command);
+        command
+    })
 }
 
 #[cfg(windows)]
@@ -1349,10 +1354,7 @@ fn start_repo_watch(
 ) -> Result<RepoWatch, String> {
     let git_dir = git::cli::resolve_git_dir(Path::new(&repo_path))
         .ok_or_else(|| "GITMUN_WATCH_UNAVAILABLE".to_string())?;
-    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
-        .ok()
-        .and_then(|path| git_dir.join(path.trim()).canonicalize().ok())
-        .unwrap_or_else(|| git_dir.clone());
+    let common_dir = git::cli::common_git_dir(&git_dir);
     let root = common_dir.clone();
     let git_dir_index = git_dir.join("index");
     let watched_path = repo_path.clone();
@@ -1903,6 +1905,20 @@ pub fn run() {
             commands::repo::push_changes,
             commands::repo::fetch_avatar,
             commands::branches::get_branches,
+            commands::branches::get_worktrees,
+            commands::worktrees::get_open_worktrees,
+            commands::worktrees::get_worktree_status,
+            commands::worktrees::lock_worktree,
+            commands::worktrees::unlock_worktree,
+            commands::worktrees::preview_remove_worktree,
+            commands::worktrees::remove_worktree,
+            commands::worktrees::preview_archive_worktrees,
+            commands::worktrees::archive_worktrees,
+            commands::worktrees::list_archived_worktrees,
+            commands::worktrees::restore_worktree_registration,
+            commands::worktrees::delete_worktree_archive,
+            commands::branches::validate_worktree,
+            commands::branches::create_worktree,
             commands::branches::switch_branch,
             commands::branches::set_branch_upstream,
             commands::branches::create_branch,

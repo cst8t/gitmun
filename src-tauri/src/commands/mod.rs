@@ -7,3 +7,4 @@ pub mod repo;
 pub mod settings;
 pub mod signing_keys;
 pub mod store_update;
+pub mod worktrees;

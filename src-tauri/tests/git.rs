@@ -7328,3 +7328,49 @@ fn pull_that_updates_submodules_keeps_their_ignored_files() {
         .expect("pull without a collision");
     assert_eq!(head_hash(&submodule), target);
 }
+
+#[test]
+fn linked_worktree_supports_pull_staging_diff_commit_and_branch_switch() {
+    use gitmun_lib::git::handler::GitService;
+    use gitmun_lib::git::types::{DiffRequest, FetchRequest};
+    use gitmun_lib::git::worktrees::{CreateWorktreeRequest, Mode};
+
+    let remote = init_repo();
+    let parent = TempDir::new().unwrap();
+    git(parent.path(), &["clone", remote.path().to_str().unwrap(), "main"]);
+    let main = parent.path().join("main");
+    git(&main, &["config", "user.name", "Gitmun Test"]);
+    git(&main, &["config", "user.email", "test@gitmun.test"]);
+    git(&main, &["config", "commit.gpgsign", "false"]);
+    let service = GitService::new();
+    let linked = parent.path().join("linked");
+    let path = linked.to_str().unwrap().to_string();
+    service.create_worktree(&CreateWorktreeRequest {
+        repo_path: main.to_str().unwrap().to_string(),
+        destination: path.clone(),
+        branch: "feature".into(),
+        mode: Mode::New { start_point: "refs/remotes/origin/main".into() },
+    }, Arc::new(|_| {})).unwrap();
+
+    assert_eq!(git_stdout(&linked, &["for-each-ref", "--format=%(upstream)", "refs/heads/feature"]), "");
+    git(&linked, &["branch", "--set-upstream-to=origin/main"]);
+    fs::write(remote.path().join("notes.txt"), "from upstream\n").unwrap();
+    git(remote.path(), &["add", "notes.txt"]);
+    git(remote.path(), &["commit", "-m", "update"]);
+    service.fetch_remote(FetchRequest { repo_path: path.clone(), remote: Some("origin".into()) }).unwrap();
+    service.pull_changes(RepoRequest { repo_path: path.clone() }).unwrap();
+    assert!(linked.join("notes.txt").exists());
+    fs::write(linked.join("notes.txt"), "local changes\n").unwrap();
+    service.stage_files(StageFilesRequest { repo_path: path.clone(), files: vec!["notes.txt".into()] }).unwrap();
+    let status = service.get_repo_status(RepoRequest { repo_path: path.clone() }).unwrap();
+    assert_eq!(status.current_branch.as_deref(), Some("feature"));
+    assert_eq!(status.staged_files.len(), 1);
+    let diff = service.get_diff(DiffRequest { repo_path: path.clone(), file_path: "notes.txt".into(), staged: true }).unwrap();
+    assert!(!diff.hunks.is_empty());
+    service.commit_changes(CommitRequest { repo_path: path.clone(), message: "edit".into(), amend: None, skip_hooks: false }).unwrap();
+    git(&linked, &["branch", "other"]);
+    service.switch_branch(BranchRequest { repo_path: path, branch_name: "other".into() }).unwrap();
+    assert_eq!(git_stdout(&linked, &["branch", "--show-current"]).trim(), "other");
+    assert_eq!(git_stdout(&main, &["branch", "--show-current"]).trim(), "main");
+    assert!(!main.join("notes.txt").exists());
+}

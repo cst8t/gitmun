@@ -13,9 +13,29 @@ use crate::git::types::{
 };
 use crate::shell::{ContextAction, cli::ShellStartupAction};
 
-pub fn lock_repository(repo_path: &str) -> Result<File, String> {
+pub struct RepositoryLock(pub(crate) File);
+
+impl Drop for RepositoryLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until exec.
+        drop(self.0.unlock());
+    }
+}
+
+pub fn lock_repository(repo_path: &str) -> Result<RepositoryLock, String> {
     let git_dir =
         crate::git::cli::resolve_git_dir(Path::new(repo_path)).ok_or("shell.invalidRepository")?;
+    // Windows cannot unlink the administrative directory while its lock file is open.
+    #[cfg(windows)]
+    let git_dir = if git_dir.join("commondir").is_file() {
+        let locks = crate::git::cli::common_git_dir(&git_dir)
+            .join("gitmun-operation-locks")
+            .join(git_dir.file_name().ok_or("shell.invalidRepository")?);
+        std::fs::create_dir_all(&locks).map_err(|e| e.to_string())?;
+        locks
+    } else {
+        git_dir
+    };
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -25,7 +45,7 @@ pub fn lock_repository(repo_path: &str) -> Result<File, String> {
         .map_err(|error| error.to_string())?;
     lock.try_lock()
         .map_err(|_| "shell.repositoryBusy".to_string())?;
-    Ok(lock)
+    Ok(RepositoryLock(lock))
 }
 
 pub fn index_snapshot(repo_path: &str) -> Result<String, String> {
@@ -602,6 +622,8 @@ git add hook.txt
         let (_temp, root, _) = repository();
         let path = root.to_str().unwrap();
         let lock = lock_repository(path).unwrap();
+        #[cfg(unix)]
+        let _inherited = lock.0.try_clone().unwrap();
         assert!(lock_repository(path).is_err());
         drop(lock);
         assert!(lock_repository(path).is_ok());

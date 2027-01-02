@@ -1,8 +1,9 @@
+use crate::git::worktrees::{canonical, resolved};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
@@ -105,8 +106,28 @@ struct CoordinatorHandle {
     port: u16,
     credential: String,
     standalone: bool,
-    repository: Option<std::path::PathBuf>,
+    claims: Arc<Mutex<Claims>>,
 }
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LiveWindow {
+    id: String,
+    repository: Option<std::path::PathBuf>,
+    commits: Vec<std::path::PathBuf>,
+}
+
+#[derive(Debug, Default)]
+struct Claims {
+    repository: Option<std::path::PathBuf>,
+    commits: Vec<std::path::PathBuf>,
+    released: Vec<std::path::PathBuf>,
+    ready: bool,
+    closed: bool,
+    retired: bool,
+    lease: Option<tempfile::NamedTempFile>,
+}
+
+const LIVE: &str = "gitmun-live-";
 
 static COORDINATOR: std::sync::OnceLock<Mutex<CoordinatorHandle>> = std::sync::OnceLock::new();
 
@@ -123,13 +144,9 @@ where
     f(&handle)
 }
 
-fn read_registry(path: &std::path::Path) -> InstanceRegistry {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<InstanceRegistry>(&t).ok())
-        .unwrap_or(InstanceRegistry {
-            instances: HashMap::new(),
-        })
+fn read_registry(path: &std::path::Path) -> Result<InstanceRegistry, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&data).map_err(|e| e.to_string())
 }
 
 fn write_registry(path: &std::path::Path, reg: &InstanceRegistry) -> Result<(), String> {
@@ -167,8 +184,29 @@ where
         .map_err(|e| e.to_string())?;
     lock_file.lock().map_err(|e| e.to_string())?;
     let result = f();
-    let _ = lock_file.unlock();
+    drop(lock_file.unlock());
     result
+}
+
+/// Read the registry for an update. The caller must hold the registry lock.
+fn load_registry(path: &std::path::Path) -> Result<InstanceRegistry, String> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(InstanceRegistry {
+                instances: HashMap::new(),
+            });
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if let Ok(registry) = serde_json::from_slice(&data) {
+        return Ok(registry);
+    }
+    // Live leases block worktree changes until every open window has registered again.
+    std::fs::rename(path, path.with_extension("damaged")).map_err(|e| e.to_string())?;
+    Ok(InstanceRegistry {
+        instances: HashMap::new(),
+    })
 }
 
 fn mutate_registry<F>(f: F)
@@ -179,11 +217,11 @@ where
         Ok(p) => p,
         Err(_) => return,
     };
-    let _ = with_registry_lock(&path, || {
-        let mut reg = read_registry(&path);
+    drop(with_registry_lock(&path, || {
+        let mut reg = load_registry(&path)?;
         f(&mut reg);
         write_registry(&path, &reg)
-    });
+    }));
 }
 
 pub fn init(app_handle: &tauri::AppHandle) -> Result<(), String> {
@@ -225,14 +263,17 @@ fn init_inner(
         port,
         credential,
         standalone: repository.is_some(),
-        repository,
+        claims: Arc::new(Mutex::new(Claims {
+            repository,
+            ..Default::default()
+        })),
     };
 
     COORDINATOR
         .set(Mutex::new(handle.clone()))
         .map_err(|_| "Already initialised".to_string())?;
 
-    register_self(&handle)?;
+    drop(register_self(&handle));
 
     let app = app_handle.clone();
     thread::spawn(move || accept_loop(listener, app));
@@ -246,19 +287,25 @@ fn init_inner(
 }
 
 pub fn main_window_closed() {
-    let Ok(id) = with_handle(|handle| Ok(handle.instance_id.clone())) else {
-        return;
-    };
-    mutate_registry(|registry| {
-        if let Some(info) = registry.instances.get_mut(&id) {
-            info.standalone = true;
-            info.shell_ready = false;
-            info.repository = None;
-        }
+    update_claims(|claims| {
+        claims.closed = true;
+        claims.ready = false;
+        claims.repository = None;
     });
 }
 
+fn retire(handle: &CoordinatorHandle) {
+    if let Ok(mut claims) = handle.claims.lock() {
+        claims.retired = true;
+        // Statics are never dropped, so the lease file must be removed here.
+        claims.lease = None;
+    }
+}
+
 pub fn deregister() {
+    if let Ok(handle) = with_handle(|h| Ok(h.clone())) {
+        retire(&handle);
+    }
     mutate_registry(|reg| {
         if let Ok(handle) = with_handle(|h| Ok(h.instance_id.clone())) {
             reg.instances.remove(&handle);
@@ -271,14 +318,53 @@ pub fn deregister() {
 fn heartbeat_loop(handle: CoordinatorHandle) {
     loop {
         thread::sleep(Duration::from_secs(HEARTBEAT_SECS));
-        let _ = register_self(&handle);
+        drop(register_self(&handle));
+    }
+}
+
+fn update_claims(change: impl FnOnce(&mut Claims)) {
+    if let Ok(handle) = with_handle(|h| Ok(h.clone())) {
+        drop(publish(&handle, Some(change)));
     }
 }
 
 fn register_self(handle: &CoordinatorHandle) -> Result<(), String> {
-    let now = now_millis();
+    publish(handle, None::<fn(&mut Claims)>)
+}
+
+fn publish(
+    handle: &CoordinatorHandle,
+    change: Option<impl FnOnce(&mut Claims)>,
+) -> Result<(), String> {
+    let mut claims = handle.claims.lock().map_err(|e| e.to_string())?;
+    if claims.retired {
+        return Ok(());
+    }
+    let changed = change.is_some();
+    if let Some(change) = change {
+        change(&mut claims);
+    }
+    // Advertise the new checkout even if the registry lock cannot be opened.
+    if changed || claims.lease.is_none() {
+        let mut lease = tempfile::Builder::new()
+            .prefix(LIVE)
+            .tempfile_in(handle.registry_path.parent().ok_or("registry directory")?)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_writer(
+            &mut lease,
+            &LiveWindow {
+                id: handle.instance_id.clone(),
+                repository: claims.repository.clone(),
+                commits: claims.commits.clone(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        lease.as_file().lock_shared().map_err(|e| e.to_string())?;
+        claims.lease = Some(lease);
+    }
     with_registry_lock(&handle.registry_path, || {
-        let mut reg = read_registry(&handle.registry_path);
+        let now = now_millis();
+        let mut reg = load_registry(&handle.registry_path)?;
         let is_new = !reg.instances.contains_key(&handle.instance_id);
         let previous = reg.instances.get(&handle.instance_id);
         let last_focused = previous.map(|info| info.last_focused).unwrap_or(now);
@@ -287,6 +373,14 @@ fn register_self(handle: &CoordinatorHandle) -> Result<(), String> {
             .map(|info| info.sub_windows.clone())
             .unwrap_or_default();
 
+        let mut commits = claims.commits.clone();
+        if let Some(previous) = previous {
+            for path in &previous.commit_repositories {
+                if !claims.released.contains(path) && !commits.contains(path) {
+                    commits.push(path.clone());
+                }
+            }
+        }
         reg.instances.insert(
             handle.instance_id.clone(),
             InstanceInfo {
@@ -296,19 +390,17 @@ fn register_self(handle: &CoordinatorHandle) -> Result<(), String> {
                 last_seen: now,
                 last_focused: if is_new { now } else { last_focused },
                 started_at,
-                shell_ready: previous.is_some_and(|info| info.shell_ready),
-                repository: previous
-                    .and_then(|info| info.repository.clone())
-                    .or_else(|| handle.repository.clone()),
-                standalone: handle.standalone || previous.is_some_and(|info| info.standalone),
+                shell_ready: claims.ready,
+                repository: claims.repository.clone(),
+                standalone: handle.standalone || claims.closed,
                 credential: handle.credential.clone(),
-                commit_repositories: previous
-                    .map(|info| info.commit_repositories.clone())
-                    .unwrap_or_default(),
+                commit_repositories: commits,
                 sub_windows,
             },
         );
-        write_registry(&handle.registry_path, &reg)
+        write_registry(&handle.registry_path, &reg)?;
+        claims.released.clear();
+        Ok(())
     })
 }
 
@@ -318,6 +410,36 @@ fn prune_stale() {
         reg.instances
             .retain(|_, info| info.last_seen_at() >= cutoff || info.started_at >= cutoff);
     });
+    if let Ok(path) = with_handle(|h| Ok(h.registry_path.clone()))
+        && let Some(dir) = path.parent()
+    {
+        remove_dead_leases(dir, Duration::from_secs(STALE_SECS));
+    }
+}
+
+/// Remove leases left by a crash. Recent files may belong to a window that is still locking one.
+fn remove_dead_leases(dir: &std::path::Path, minimum_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(LIVE)
+            || !entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|time| time.elapsed().is_ok_and(|age| age >= minimum_age))
+        {
+            continue;
+        }
+        let dead = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(entry.path())
+            .is_ok_and(|file| file.try_lock().is_ok());
+        if dead {
+            drop(std::fs::remove_file(entry.path()));
+        }
+    }
 }
 
 fn accept_loop(listener: TcpListener, app_handle: tauri::AppHandle) {
@@ -580,7 +702,7 @@ pub fn forward_standalone(
         if action.routing == Some(crate::shell::WindowRouting::NewWindow) {
             return None;
         }
-        let registry = read_registry(&handle.registry_path);
+        let registry = read_registry(&handle.registry_path).ok()?;
         registry
             .instances
             .values()
@@ -671,35 +793,69 @@ fn claim_commit(
     })
 }
 
-/// Release the per-working-tree Changes window claim after the window closes.
-pub fn release_standalone_commit(repo: &str) {
-    let repository = std::path::Path::new(repo);
-    mutate_registry(|registry| {
-        let own_id = with_handle(|handle| Ok(handle.instance_id.clone())).unwrap_or_default();
-        if let Some(info) = registry.instances.get_mut(&own_id) {
-            info.commit_repositories.retain(|path| path != repository);
+pub fn retain_standalone_commit(repo: &str) {
+    update_claims(|claims| {
+        let path = std::path::PathBuf::from(repo);
+        claims.released.retain(|p| p != &path);
+        if !claims.commits.contains(&path) {
+            claims.commits.push(path);
         }
+    });
+}
+
+pub fn release_standalone_commit(repo: &str) {
+    update_claims(|claims| {
+        let path = std::path::PathBuf::from(repo);
+        claims.commits.retain(|p| p != &path);
+        claims.released.push(path);
     });
 }
 
 pub fn broadcast_refresh(app: &tauri::AppHandle, path: &str) {
     drop(app.emit("shell-refresh", path));
+    notify_other_instances(|_| vec![path.to_owned()]);
+}
+
+pub(crate) fn refresh_worktree_windows(paths: &[std::path::PathBuf]) {
+    notify_other_instances(|info| worktree_targets(info, paths));
+}
+
+fn worktree_targets(info: &InstanceInfo, paths: &[std::path::PathBuf]) -> Vec<String> {
+    let mut targets = info
+        .repository
+        .iter()
+        .chain(&info.commit_repositories)
+        .filter_map(|path| canonical(path).ok())
+        .filter(|path| paths.contains(path))
+        .filter_map(|path| path.into_os_string().into_string().ok())
+        .collect::<Vec<_>>();
+    targets.sort_unstable();
+    targets.dedup();
+    targets
+}
+
+fn notify_other_instances(targets: impl Fn(&InstanceInfo) -> Vec<String>) {
     let Ok(handle) = with_handle(|handle| Ok(handle.clone())) else {
         return;
     };
     let cutoff = now_millis().saturating_sub(STALE_SECS * 1000);
-    for info in read_registry(&handle.registry_path).instances.values() {
+    let Ok(registry) = read_registry(&handle.registry_path) else {
+        return;
+    };
+    for info in registry.instances.values() {
         if info.instance_id != handle.instance_id
             && info.last_seen_at() >= cutoff
             && !info.credential.is_empty()
         {
-            drop(send_command(
-                info.port,
-                &CoordinatorCommand::RepositoryUpdated {
-                    credential: info.credential.clone(),
-                    path: path.to_string(),
-                },
-            ));
+            for path in targets(info) {
+                drop(send_command(
+                    info.port,
+                    &CoordinatorCommand::RepositoryUpdated {
+                        credential: info.credential.clone(),
+                        path,
+                    },
+                ));
+            }
         }
     }
 }
@@ -758,7 +914,7 @@ pub fn unregister_sub_window(label: &str) {
 
 pub fn find_sub_window_owner(label: &str) -> Option<InstanceInfo> {
     let path = with_handle(|h| Ok(h.registry_path.clone())).ok()?;
-    let reg = read_registry(&path);
+    let reg = read_registry(&path).ok()?;
     let cutoff = now_millis().saturating_sub(STALE_SECS * 1000);
 
     for info in reg.instances.values() {
@@ -771,20 +927,17 @@ pub fn find_sub_window_owner(label: &str) -> Option<InstanceInfo> {
 
 #[tauri::command]
 pub fn register_shell_target(repo_path: Option<String>) {
-    let repository = repo_path.and_then(|path| std::fs::canonicalize(path).ok());
-    mutate_registry(|reg| {
-        let own_id = with_handle(|h| Ok(h.instance_id.clone())).unwrap_or_default();
-        if let Some(info) = reg.instances.get_mut(&own_id) {
-            info.shell_ready = true;
-            info.repository = repository;
-        }
+    update_claims(|claims| {
+        claims.repository =
+            repo_path.map(|p| std::fs::canonicalize(&p).unwrap_or_else(|_| p.into()));
+        claims.ready = true;
     });
 }
 
 pub fn find_recent_instance(repository: Option<&std::path::Path>) -> Option<InstanceInfo> {
     let path = with_handle(|h| Ok(h.registry_path.clone())).ok()?;
     let own_id = with_handle(|h| Ok(h.instance_id.clone())).ok()?;
-    let reg = read_registry(&path);
+    let reg = read_registry(&path).ok()?;
     let cutoff = now_millis().saturating_sub(STALE_SECS * 1000);
 
     reg.instances
@@ -872,7 +1025,9 @@ pub fn broadcast_settings_updated() {
         Err(_) => return,
     };
     let cutoff = now_millis().saturating_sub(STALE_SECS * 1000);
-    let reg = read_registry(&path);
+    let Ok(reg) = read_registry(&path) else {
+        return;
+    };
 
     for (id, info) in &reg.instances {
         if *id == own_id || info.last_seen_at() < cutoff {
@@ -896,6 +1051,19 @@ pub fn spawn_new_instance_open_repo(path: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn missing_open_worktree_still_matches_git_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linked");
+        std::fs::create_dir(&path).unwrap();
+        let registered = std::fs::canonicalize(&path).unwrap();
+        let git_path = dunce::canonicalize(&path).unwrap();
+        std::fs::rename(&path, dir.path().join("moved")).unwrap();
+        let open = [resolved(&registered)];
+        assert!(crate::git::worktrees::management::ensure_unused(&git_path, &open).is_err());
+    }
+
     fn handle(path: &std::path::Path, id: &str) -> CoordinatorHandle {
         CoordinatorHandle {
             instance_id: id.into(),
@@ -903,8 +1071,114 @@ mod tests {
             port: 0,
             credential: "secret".into(),
             standalone: true,
-            repository: None,
+            claims: Default::default(),
         }
+    }
+
+    #[test]
+    fn worktree_refresh_targets_related_checkouts_once_per_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(dir.path()).unwrap();
+        let registry = repo.join("registry.json");
+        let peer = handle(&registry, "peer");
+        peer.claims.lock().unwrap().repository = Some(std::fs::canonicalize(&repo).unwrap());
+        register_self(&peer).unwrap();
+        let mut info = read_registry(&registry)
+            .unwrap()
+            .instances
+            .remove("peer")
+            .unwrap();
+        let unrelated = repo.parent().unwrap().to_owned();
+        info.commit_repositories = vec![repo.clone(), unrelated.clone(), repo.join("gone")];
+        let paths = std::slice::from_ref(&repo);
+        assert_eq!(worktree_targets(&info, paths), [repo.to_str().unwrap()]);
+        info.repository = Some(unrelated);
+        info.commit_repositories.clear();
+        assert!(worktree_targets(&info, paths).is_empty());
+    }
+
+    #[test]
+    fn worktree_coverage_requires_every_live_claim_after_registry_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let path = root.join("registry.json");
+        let first = handle(&path, "first");
+        let second = handle(&path, "second");
+        let project = root.join("project");
+        let commit = root.join("commit");
+        publish(
+            &first,
+            Some(|claims: &mut Claims| claims.repository = Some(project.clone())),
+        )
+        .unwrap();
+        publish(
+            &second,
+            Some(|claims: &mut Claims| claims.commits.push(commit.clone())),
+        )
+        .unwrap();
+        let paths = read_open_checkouts(&path).unwrap();
+        assert!(paths.contains(&project) && paths.contains(&commit));
+        std::fs::write(&path, b"{").unwrap();
+        assert!(read_open_checkouts(&path).is_err());
+        register_self(&first).unwrap();
+        assert_eq!(std::fs::read(path.with_extension("damaged")).unwrap(), b"{");
+        assert!(read_open_checkouts(&path).is_err());
+        register_self(&second).unwrap();
+        assert!(read_open_checkouts(&path).unwrap().contains(&commit));
+
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::create_dir(&tmp).unwrap();
+        let next = root.join("next");
+        assert!(
+            publish(
+                &first,
+                Some(|claims: &mut Claims| claims.repository = Some(next.clone()))
+            )
+            .is_err()
+        );
+        assert!(read_open_checkouts(&path).is_err());
+        std::fs::remove_dir(tmp).unwrap();
+        register_self(&first).unwrap();
+        let paths = read_open_checkouts(&path).unwrap();
+        assert!(paths.contains(&next) && paths.contains(&commit) && !paths.contains(&project));
+
+        let lock = path.with_extension("lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(
+            publish(
+                &first,
+                Some(|claims: &mut Claims| { claims.repository = Some(project.clone()) })
+            )
+            .is_err()
+        );
+        std::fs::remove_dir(&lock).unwrap();
+        assert!(read_open_checkouts(&path).is_err());
+        register_self(&first).unwrap();
+        let paths = read_open_checkouts(&path).unwrap();
+        assert!(paths.contains(&project) && !paths.contains(&next));
+    }
+
+    #[test]
+    fn leases_are_removed_on_exit_and_after_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let leases = || {
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(LIVE))
+                .count()
+        };
+        let live = handle(&dir.path().join("registry.json"), "live");
+        register_self(&live).unwrap();
+        std::fs::write(dir.path().join(format!("{LIVE}crashed")), "{}").unwrap();
+        remove_dead_leases(dir.path(), Duration::from_secs(60));
+        assert_eq!(leases(), 2);
+        remove_dead_leases(dir.path(), Duration::ZERO);
+        assert_eq!(leases(), 1);
+        retire(&live);
+        register_self(&live).unwrap();
+        assert_eq!(leases(), 0);
     }
 
     #[test]
@@ -1000,4 +1274,62 @@ mod tests {
         assert!(!valid_credential("incorrect"));
         assert!(valid_credential("secret"));
     }
+}
+
+const UNCERTAIN: &str = "GITMUN_WORKTREE_REGISTRY";
+
+fn read_open_checkouts(path: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let registry = read_registry(path).map_err(|_| UNCERTAIN)?;
+    let cutoff = now_millis().saturating_sub(STALE_SECS * 1000);
+    let live = registry
+        .instances
+        .values()
+        .filter(|entry| entry.last_seen_at() >= cutoff)
+        .collect::<Vec<_>>();
+    let entries = std::fs::read_dir(path.parent().ok_or(UNCERTAIN)?).map_err(|_| UNCERTAIN)?;
+    for entry in entries {
+        let entry = entry.map_err(|_| UNCERTAIN)?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(LIVE) {
+            continue;
+        }
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(entry.path())
+            .map_err(|_| UNCERTAIN)?;
+        match file.try_lock() {
+            Ok(()) => continue,
+            Err(std::fs::TryLockError::WouldBlock) => (),
+            Err(_) => return Err(UNCERTAIN.into()),
+        }
+        let window: LiveWindow = serde_json::from_reader(file).map_err(|_| UNCERTAIN)?;
+        if !live.iter().any(|info| {
+            info.instance_id == window.id
+                && (info.standalone || info.shell_ready)
+                && info.repository == window.repository
+                && window
+                    .commits
+                    .iter()
+                    .all(|p| info.commit_repositories.contains(p))
+        }) {
+            return Err(UNCERTAIN.into());
+        }
+    }
+    Ok(live
+        .into_iter()
+        .flat_map(|entry| entry.repository.iter().chain(&entry.commit_repositories))
+        .map(|path| resolved(path))
+        .collect())
+}
+
+/// List the checkouts open in any Gitmun window. The registry lock is released on return because
+/// other windows take it on their main thread.
+pub(crate) fn open_checkouts() -> Result<Vec<std::path::PathBuf>, String> {
+    let handle = with_handle(|h| Ok(h.clone())).map_err(|_| UNCERTAIN)?;
+    with_registry_lock(&handle.registry_path, || {
+        read_open_checkouts(&handle.registry_path)
+    })
+    .map_err(|_| UNCERTAIN.into())
 }
