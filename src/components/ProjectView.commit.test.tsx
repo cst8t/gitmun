@@ -4,12 +4,18 @@ import {act, cleanup, render, waitFor} from "@testing-library/react";
 import {afterEach, beforeEach, describe, expect, it, vi} from "vitest";
 import type {RepoChange} from "../api/commands";
 import type {CentrePanel} from "./centre/CentrePanel";
-import type {CommitAttemptResult} from "../types";
+import type {Titlebar} from "./Titlebar";
+import type {StashPushDialog} from "./sidebar/StashPushDialog";
+import type {CommitAttemptResult, FileStatusItem} from "../types";
 import {ProjectView, type ProjectViewProps} from "./ProjectView";
 import "../i18n";
 
 const state = vi.hoisted(() => ({
   centre: null as ComponentProps<typeof CentrePanel> | null,
+  titlebar: null as ComponentProps<typeof Titlebar> | null,
+  stashDialog: null as ComponentProps<typeof StashPushDialog> | null,
+  changedFiles: [] as FileStatusItem[],
+  stashError: "",
   listener: null as ((event: {payload: RepoChange}) => void) | null,
   pending: {} as Record<string, Promise<void>>,
   commitResult: {status: "committed", result: {message: "", backendUsed: "git-cli"}, outputTruncated: false} as CommitAttemptResult,
@@ -43,12 +49,13 @@ vi.mock("../api/commands", () => ({
     return state.commitResult;
   }),
   conflictAcceptOurs: vi.fn(async () => {await state.record("ours"); state.generation++; return {backendUsed: "git-cli"};}),
+  stash: vi.fn(async () => { throw state.stashError; }),
   stageFiles: vi.fn(async () => {await state.record("stage"); return {backendUsed: "git-cli"};}),
   pushChanges: vi.fn(async () => {await state.record("push"); state.generation++; return state.pushResult;}),
 }));
 vi.mock("../hooks/useGitStatus", () => ({
   useGitStatus: () => ({
-    status: {currentBranch: "main", stagedFiles: [], changedFiles: [], unversionedFiles: [], submodules: [], conflictedFiles: []},
+    status: {currentBranch: "main", stagedFiles: [], changedFiles: state.changedFiles, unversionedFiles: [], submodules: [], conflictedFiles: []},
     refresh: () => state.record("status"),
   }),
 }));
@@ -77,8 +84,9 @@ vi.mock("../hooks/useProjectKeyboardShortcuts", () => ({useProjectKeyboardShortc
 vi.mock("../hooks/useSubmoduleOperations", () => ({useSubmoduleOperations: () => ({states:{},run:()=>{},busy:false})}));
 vi.mock("../features/ai", () => ({useAiConflictResolution: () => ({enabled:false,reviewItems:[]}),AiWritingDialog:()=>null,AiConflictProposalDialog:()=>null}));
 vi.mock("./centre/CentrePanel", () => ({CentrePanel: (props: ComponentProps<typeof CentrePanel>) => {state.centre=props;return null;}}));
-vi.mock("./Titlebar", () => ({Titlebar: () => null}));
+vi.mock("./Titlebar", () => ({Titlebar: (props: ComponentProps<typeof Titlebar>) => {state.titlebar=props;return null;}}));
 vi.mock("./sidebar/Sidebar", () => ({Sidebar: () => null}));
+vi.mock("./sidebar/StashPushDialog", () => ({StashPushDialog: (props: ComponentProps<typeof StashPushDialog>) => {state.stashDialog=props;return <div role="dialog" />;}}));
 vi.mock("./diff/DiffPanel", () => ({DiffPanel: () => null}));
 vi.mock("./identity/IdentityPanel", () => ({IdentityPanel: () => null}));
 
@@ -101,6 +109,7 @@ describe("ProjectView commit refresh", () => {
     state.bypassHook = false;
     state.refreshedUpstream = "origin/main";
     state.listener = null;
+    state.changedFiles = [];
     vi.clearAllMocks();
     state.commitResult = {status: "committed", result: {message: "", backendUsed: "git-cli"}, outputTruncated: false};
     state.pushResult = {status: "completed", result: {success: true, message: "Pushed", backendUsed: "git-cli"}};
@@ -291,5 +300,41 @@ describe("ProjectView commit refresh", () => {
     expect(state.calls.tags).toBe(1);
     expect(state.calls.remotes).toBe(1);
     expect(state.calls.stashes).toBe(1);
+  });
+
+  async function stash(error: string) {
+    state.stashError = error;
+    state.changedFiles = [{path: "a.txt", status: "M", additions: null, deletions: null}];
+    const view = await mount();
+    act(() => state.titlebar?.onStash());
+    let rejection: unknown;
+    await act(async () => {
+      try {
+        await state.stashDialog?.onConfirm({message: null, includeUntracked: false, paths: ["a.txt"]});
+      } catch (reason) {
+        rejection = reason;
+      }
+    });
+    return {view, rejection};
+  }
+
+  it.each([
+    ["stash_saved_cleanup_failed: denied", "could not be cleared"],
+    ["GITMUN_STASH_NOT_CLEARED", "left as they are"],
+    ["GITMUN_STASH_SAVED_NEWER", "newer version was left in place"],
+    ["GITMUN_STASH_RECOVERY:/repo/.git/gitmun-recovery/1", "/repo/.git/gitmun-recovery/1"],
+  ])("closes the stash dialog and refreshes when the stash was saved despite %s", async (code, text) => {
+    const {view, rejection} = await stash(`Invalid input: ${code}`);
+    expect(rejection).toBeUndefined();
+    expect(view.queryByRole("dialog")).toBeNull();
+    expect(props.showToast).toHaveBeenCalledWith(expect.stringContaining(text), "error");
+    expect(state.calls.stashes).toBe(1);
+  });
+
+  it("keeps the stash dialog open when an unselected path blocks the stash", async () => {
+    const {view, rejection} = await stash("Invalid input: GITMUN_STASH_PATH_BLOCKED:folder/private.env");
+    expect(rejection).toContain("folder/private.env");
+    expect(view.queryByRole("dialog")).not.toBeNull();
+    expect(state.calls.stashes).toBeUndefined();
   });
 });

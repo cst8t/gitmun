@@ -14,6 +14,7 @@ use crate::git::types::{
 #[cfg(target_os = "linux")]
 use crate::git::types::{LINUX_TERMINAL_AUTO_ID, LINUX_TERMINAL_CUSTOM_ID};
 use crate::{AppState, CloneCancelFlag, configure_command};
+use self::copy_install::{CopyWorkspace, DestinationSnapshot, move_new};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -231,29 +232,15 @@ mod tests {
         destination_mode: LocalCopyDestinationMode,
     ) -> Result<(), LocalCopyError> {
         let cancel = AtomicBool::new(false);
-        let workspace = create_copy_workspace(destination)?;
+        let has_git = destination.join(".git").exists();
+        let mut snapshot = DestinationSnapshot::record(destination, destination_mode, has_git)?;
+        snapshot.record_overlay(source, destination)?;
+        let workspace = CopyWorkspace::new(destination)?;
         let staged_result = workspace.join("result");
-        std::fs::create_dir(&staged_result).map_err(|error| {
-            local_copy_error(
-                "filesystemFailure",
-                Some(&staged_result),
-                Some(error.to_string()),
-            )
-        })?;
-        if destination_mode == LocalCopyDestinationMode::DropOnTop {
-            copy_working_tree(destination, &staged_result, &cancel)?;
-        }
+        std::fs::create_dir(&staged_result).expect("create staged result");
         copy_working_tree(source, &staged_result, &cancel)?;
-        commit_staged_result(
-            destination,
-            &staged_result,
-            &workspace,
-            destination.join(".git").exists(),
-            None,
-            &cancel,
-            &None,
-        )?;
-        drop(std::fs::remove_dir_all(workspace));
+        let warning = snapshot.install(destination, &staged_result, workspace, &cancel, || {})?;
+        assert_eq!(warning, None);
         Ok(())
     }
 
@@ -596,38 +583,6 @@ mod tests {
         assert!(validate_destination_repository(destination.path()).expect("validate repository"));
     }
 
-    #[test]
-    fn rollback_restores_backed_up_entries_and_removes_installed_entries() {
-        let root = TempDir::new().expect("create root dir");
-        let destination = root.path().join("destination");
-        let staged_result = root.path().join("staged");
-        let backup = root.path().join("backup");
-        std::fs::create_dir(&destination).expect("create destination");
-        std::fs::create_dir(&staged_result).expect("create staged result");
-        std::fs::create_dir(&backup).expect("create backup");
-        std::fs::write(destination.join("new.txt"), "new").expect("write installed file");
-        std::fs::write(backup.join("old.txt"), "old").expect("write backup file");
-
-        rollback_staged_result(
-            &destination,
-            &staged_result,
-            &backup,
-            &[std::ffi::OsString::from("new.txt")],
-        )
-        .expect("rollback staged result");
-
-        assert_eq!(
-            std::fs::read_to_string(destination.join("old.txt")).expect("read restored file"),
-            "old"
-        );
-        assert!(!destination.join("new.txt").exists());
-        assert_eq!(
-            std::fs::read_to_string(staged_result.join("new.txt"))
-                .expect("read removed installed file"),
-            "new"
-        );
-    }
-
     fn test_channel<T>() -> tauri::ipc::Channel<T> {
         tauri::ipc::Channel::new(|_| Ok(()))
     }
@@ -777,6 +732,241 @@ mod tests {
 
         assert_eq!(error.code, "gitFailure");
         assert!(!copy.exists());
+    }
+
+    /// Runs an action when the copy reports a phase, before it goes on.
+    fn on_phase(
+        phase: LocalCopyProgressPhase,
+        action: impl Fn() + Send + Sync + 'static,
+    ) -> tauri::ipc::Channel<LocalCopyProgress> {
+        let expected = serde_json::to_string(&LocalCopyProgress::Phase { phase }).unwrap();
+        tauri::ipc::Channel::new(move |body| {
+            if matches!(body, tauri::ipc::InvokeResponseBody::Json(json) if json == expected) {
+                action();
+            }
+            Ok(())
+        })
+    }
+
+    /// Creates a source and a destination that both hold `shared/both.txt`.
+    fn overlapping_folders() -> (TempDir, PathBuf, PathBuf) {
+        let root = TempDir::new().expect("create root dir");
+        let (source, destination) = (root.path().join("source"), root.path().join("destination"));
+        for (folder, file) in [
+            (&source, "shared/both.txt"),
+            (&source, "shared/new/added.txt"),
+            (&destination, "shared/both.txt"),
+            (&destination, "shared/unrelated.txt"),
+            (&destination, "unrelated/notes.txt"),
+        ] {
+            let file = folder.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).expect("create folder");
+            std::fs::write(&file, folder.file_name().unwrap().as_encoded_bytes()).expect("write file");
+        }
+        (root, source, destination)
+    }
+
+    async fn copy_files(
+        source: &Path,
+        destination: &Path,
+        mode: LocalCopyDestinationMode,
+        branch: Option<&str>,
+        channel: tauri::ipc::Channel<LocalCopyProgress>,
+    ) -> Result<Option<LocalCopyWarning>, LocalCopyError> {
+        run_files_only_copy(
+            source.to_str().expect("source path"),
+            destination,
+            mode,
+            branch,
+            channel,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+    }
+
+    fn assert_no_workspace(parent: &Path) {
+        for entry in std::fs::read_dir(parent).expect("read parent") {
+            let name = entry.expect("read entry").file_name();
+            assert!(!name.to_string_lossy().starts_with(".gitmun-"), "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_on_top_keeps_unrelated_changes_made_during_the_copy() {
+        let (root, source, destination) = overlapping_folders();
+        let edited = destination.clone();
+        let channel = on_phase(LocalCopyProgressPhase::Finalising, move || {
+            for file in ["unrelated/notes.txt", "unrelated/new.txt", "shared/unrelated.txt", "top.txt"] {
+                std::fs::write(edited.join(file), "late").expect("edit destination");
+            }
+        });
+
+        let warning = copy_files(&source, &destination, LocalCopyDestinationMode::DropOnTop, None, channel)
+            .await
+            .expect("copy files");
+
+        assert_eq!(warning, None);
+        let read = |file: &str| std::fs::read_to_string(destination.join(file)).expect("read file");
+        for file in ["unrelated/notes.txt", "unrelated/new.txt", "shared/unrelated.txt", "top.txt"] {
+            assert_eq!(read(file), "late", "{file}");
+        }
+        assert_eq!(read("shared/both.txt"), "source");
+        assert_eq!(read("shared/new/added.txt"), "source");
+        assert!(destination.join(".git").is_dir());
+        assert_no_workspace(root.path());
+    }
+
+    #[tokio::test]
+    async fn files_only_copy_stops_when_what_it_replaces_changes() {
+        use LocalCopyDestinationMode::{DeleteExisting, DropOnTop};
+        for (mode, file) in [
+            (DropOnTop, "shared/both.txt"),
+            (DropOnTop, "shared/new"),
+            (DropOnTop, ".git/config"),
+            (DeleteExisting, "unrelated/notes.txt"),
+            (DeleteExisting, "unrelated/new.txt"),
+            (DeleteExisting, "top.txt"),
+            (DeleteExisting, ".git/config"),
+        ] {
+            let (root, source, destination) = overlapping_folders();
+            let late = destination.join(file);
+            let channel = on_phase(LocalCopyProgressPhase::Finalising, move || {
+                std::fs::create_dir_all(late.parent().unwrap()).expect("create folder");
+                std::fs::write(&late, "late").expect("edit destination");
+            });
+
+            let error = copy_files(&source, &destination, mode, None, channel)
+                .await
+                .expect_err("stop the copy");
+
+            assert_eq!(error.code, "destinationChanged", "{mode:?} {file}");
+            let read = |file: &str| std::fs::read_to_string(destination.join(file)).expect("read file");
+            assert_eq!(read(file), "late");
+            assert_eq!(read("shared/unrelated.txt"), "destination");
+            assert_no_workspace(root.path());
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_on_top_leaves_nested_repositories_in_place() {
+        let (_root, source, destination) = overlapping_folders();
+        std::fs::create_dir(destination.join("shared/.git")).expect("create nested metadata");
+        std::fs::write(destination.join("shared/.git/config"), "nested").expect("write nested config");
+
+        copy_files(&source, &destination, LocalCopyDestinationMode::DropOnTop, None, test_channel())
+            .await
+            .expect("copy files");
+
+        assert_eq!(
+            std::fs::read_to_string(destination.join("shared/.git/config")).expect("read nested config"),
+            "nested"
+        );
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path).expect("read mode").permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("set mode");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn branch_copy_leaves_source_objects_read_only() {
+        fn objects(folder: &Path, found: &mut Vec<(PathBuf, u32)>) {
+            for entry in std::fs::read_dir(folder).expect("read objects") {
+                let path = entry.expect("read object").path();
+                if path.is_dir() {
+                    objects(&path, found);
+                } else {
+                    found.push((path.clone(), mode_of(&path)));
+                }
+            }
+        }
+        let (_root, source) = init_two_branch_repo();
+        let parent = TempDir::new().expect("create destination dir");
+        let folder = source.path().join(".git/objects");
+        let mut before = Vec::new();
+        objects(&folder, &mut before);
+        assert!(before.iter().any(|(_, mode)| *mode == 0o444));
+
+        copy_files(
+            source.path(),
+            &parent.path().join("copy"),
+            LocalCopyDestinationMode::DropOnTop,
+            Some("feature/payment-retry"),
+            test_channel(),
+        )
+        .await
+        .expect("copy branch");
+
+        let mut after = Vec::new();
+        objects(&folder, &mut after);
+        before.sort();
+        after.sort();
+        assert_eq!(before, after);
+        assert_no_workspace(parent.path());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_only_copy_is_private_until_it_is_installed() {
+        let (root, source, _) = overlapping_folders();
+        let destination = root.path().join("copy");
+        std::fs::write(source.join("secret.env"), "secret").expect("write secret");
+        set_mode(&source.join("secret.env"), 0o600);
+        set_mode(&source, 0o500);
+        let parent = root.path().to_path_buf();
+        let checked = Arc::new(AtomicBool::new(false));
+        let seen = checked.clone();
+        let channel = on_phase(LocalCopyProgressPhase::Finalising, move || {
+            for entry in std::fs::read_dir(&parent).expect("read parent") {
+                let entry = entry.expect("read entry");
+                if entry.file_name().to_string_lossy().starts_with(".gitmun-") {
+                    assert_eq!(mode_of(&entry.path()), 0o700);
+                    seen.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+
+        copy_files(&source, &destination, LocalCopyDestinationMode::DropOnTop, None, channel)
+            .await
+            .expect("copy files");
+
+        assert!(checked.load(Ordering::Relaxed), "the workspace was inspected");
+        assert_eq!(mode_of(&destination), 0o500);
+        assert_eq!(mode_of(&destination.join("secret.env")), 0o600);
+        set_mode(&source, 0o700);
+        set_mode(&destination, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_private_while_its_contents_are_copied() {
+        let root = TempDir::new().expect("create root dir");
+        let (fifo, copy) = (root.path().join("fifo"), root.path().join("copy"));
+        // Reading from a pipe holds the copy open until the writer finishes.
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status().expect("run mkfifo");
+        assert!(made.success());
+        set_mode(&fifo, 0o644);
+        std::thread::scope(|scope| {
+            let copying = scope.spawn(|| copy_regular_file(&fifo, &copy, &AtomicBool::new(false)));
+            let mut writer = std::fs::File::create(&fifo).expect("open pipe");
+            writer.write_all(b"partial").expect("write pipe");
+            while std::fs::metadata(&copy).map_or(0, |copy| copy.len()) == 0 {
+                assert!(!copying.is_finished(), "the copy ended early");
+                std::thread::yield_now();
+            }
+            assert_eq!(mode_of(&copy), 0o600);
+            drop(writer);
+            copying.join().expect("join copy").expect("copy file");
+        });
+        assert_eq!(mode_of(&copy), 0o644);
     }
 
     #[tokio::test]
@@ -1495,6 +1685,13 @@ fn paths_are_same_or_ancestor(a: &Path, b: &Path) -> bool {
         || (a_lower.starts_with(&b_lower) && is_boundary(&b_lower, &a_lower))
 }
 
+/// The parent of a relative name is empty, which means the current folder.
+fn parent_folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 fn canonical_destination_path(destination: &Path) -> Result<PathBuf, LocalCopyError> {
     if destination.exists() {
         return destination.canonicalize().map_err(|error| {
@@ -1506,10 +1703,7 @@ fn canonical_destination_path(destination: &Path) -> Result<PathBuf, LocalCopyEr
         });
     }
 
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_folder(destination);
     let parent = parent.canonicalize().map_err(|error| {
         local_copy_error("invalidDestination", Some(parent), Some(error.to_string()))
     })?;
@@ -1526,39 +1720,31 @@ async fn run_complete_repository_copy(
     on_progress: tauri::ipc::Channel<LocalCopyProgress>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Option<LocalCopyWarning>, LocalCopyError> {
-    let workspace = create_copy_workspace(destination)?;
+    let workspace = CopyWorkspace::new(destination)?;
     let staged_repository = workspace.join("repository");
     send_local_copy_phase(&on_progress, LocalCopyProgressPhase::Cloning);
 
-    let clone_result = run_local_copy_git_clone(
+    run_local_copy_git_clone(
         source,
         &staged_repository,
-        true,
+        false,
         branch,
         on_progress.clone(),
         cancel.clone(),
     )
-    .await;
-    if let Err(error) = clone_result {
-        drop(std::fs::remove_dir_all(&workspace));
-        return Err(error);
-    }
+    .await?;
 
-    if let Err(error) = check_local_copy_cancelled(&cancel) {
-        drop(std::fs::remove_dir_all(&workspace));
-        return Err(error);
-    }
+    check_local_copy_cancelled(&cancel)?;
     send_local_copy_phase(&on_progress, LocalCopyProgressPhase::Finalising);
-    std::fs::rename(&staged_repository, destination).map_err(|error| {
-        drop(std::fs::remove_dir_all(&workspace));
-        local_copy_error(
-            "filesystemFailure",
-            Some(destination),
-            Some(error.to_string()),
-        )
+    move_new(&staged_repository, destination).map_err(|error| {
+        let code = match error.kind() {
+            std::io::ErrorKind::AlreadyExists => "destinationExists",
+            _ => "filesystemFailure",
+        };
+        local_copy_error(code, Some(destination), Some(error.to_string()))
     })?;
 
-    Ok(cleanup_workspace_warning(&workspace))
+    Ok(workspace.remove())
 }
 
 async fn run_files_only_copy(
@@ -1577,7 +1763,7 @@ async fn run_files_only_copy(
     // Perform preflight and validation inside spawn_blocking to avoid
     // blocking the async runtime during recursive tree scans and Git
     // subprocess calls.
-    let (preserve_destination_git, destination_identity) = {
+    let mut snapshot = {
         let destination = destination.to_path_buf();
         let local_source = if source_is_local {
             Some(local_source.clone())
@@ -1590,10 +1776,9 @@ async fn run_files_only_copy(
                 preflight_working_tree(src, &cancel)?;
                 validate_local_submodules(src, &cancel)?;
             }
-            let preserve = validate_destination_repository(&destination)?;
+            let has_git = validate_destination_repository(&destination)?;
             preflight_destination(&destination, &cancel)?;
-            let identity = record_destination_identity(&destination)?;
-            Ok::<_, LocalCopyError>((preserve, identity))
+            DestinationSnapshot::record(&destination, destination_mode, has_git)
         })
         .await
         .map_err(|error| {
@@ -1601,13 +1786,13 @@ async fn run_files_only_copy(
         })??
     };
 
-    let workspace = create_copy_workspace(destination)?;
+    let workspace = CopyWorkspace::new(destination)?;
     let staged_source = workspace.join("source");
     let copy_source = if source_is_local && branch.is_none() {
-        local_source
+        local_source.clone()
     } else {
         send_local_copy_phase(&on_progress, LocalCopyProgressPhase::Cloning);
-        if let Err(error) = run_local_copy_git_clone(
+        run_local_copy_git_clone(
             source,
             &staged_source,
             true,
@@ -1615,15 +1800,8 @@ async fn run_files_only_copy(
             on_progress.clone(),
             cancel.clone(),
         )
-        .await
-        {
-            drop(std::fs::remove_dir_all(&workspace));
-            return Err(error);
-        }
-        if let Err(error) = preflight_working_tree(&staged_source, &cancel) {
-            drop(std::fs::remove_dir_all(&workspace));
-            return Err(error);
-        }
+        .await?;
+        preflight_working_tree(&staged_source, &cancel)?;
         staged_source
     };
 
@@ -1631,59 +1809,34 @@ async fn run_files_only_copy(
     // thread so the async runtime stays responsive to cancellation and
     // other commands.
     let destination = destination.to_path_buf();
-    let staged_result = workspace.join("result");
-    let workspace_path = workspace;
-    let workspace_path_for_result = workspace_path.clone();
-    let on_progress_clone = on_progress;
-    let cancel_clone = cancel;
-    let identity = destination_identity;
+    tauri::async_runtime::spawn_blocking(move || {
+        snapshot.record_overlay(&copy_source, &destination)?;
+        let staged_result = workspace.join("result");
+        std::fs::create_dir(&staged_result)
+            .map_err(|error| filesystem_failure(&staged_result, error))?;
+        send_local_copy_phase(&on_progress, LocalCopyProgressPhase::Copying);
+        copy_working_tree(&copy_source, &staged_result, &cancel)?;
 
-    let staged_result_operation = tauri::async_runtime::spawn_blocking(move || {
-        std::fs::create_dir(&staged_result).map_err(|error| {
-            local_copy_error(
-                "filesystemFailure",
-                Some(&staged_result),
-                Some(error.to_string()),
-            )
-        })?;
-        send_local_copy_phase(&on_progress_clone, LocalCopyProgressPhase::Copying);
-        if destination.exists() && destination_mode == LocalCopyDestinationMode::DropOnTop {
-            copy_working_tree_preserving_nested_git(&destination, &staged_result, &cancel_clone)?;
-        }
-        copy_working_tree(&copy_source, &staged_result, &cancel_clone)?;
-
-        if !preserve_destination_git {
-            send_local_copy_phase(&on_progress_clone, LocalCopyProgressPhase::Initialising);
+        if !snapshot.has_git {
+            send_local_copy_phase(&on_progress, LocalCopyProgressPhase::Initialising);
             run_git_init(&staged_result)?;
         }
+        // The permissions of the source folder may be all that keeps its files private.
+        #[cfg(unix)]
+        if source_is_local && snapshot.creates_destination() {
+            std::fs::metadata(&local_source)
+                .and_then(|source| std::fs::set_permissions(&staged_result, source.permissions()))
+                .map_err(|error| filesystem_failure(&local_source, error))?;
+        }
 
-        check_local_copy_cancelled(&cancel_clone)?;
-        send_local_copy_phase(&on_progress_clone, LocalCopyProgressPhase::Finalising);
-        commit_staged_result(
-            &destination,
-            &staged_result,
-            &workspace_path,
-            preserve_destination_git,
-            Some(&on_progress_clone),
-            &cancel_clone,
-            &identity,
-        )
+        check_local_copy_cancelled(&cancel)?;
+        send_local_copy_phase(&on_progress, LocalCopyProgressPhase::Finalising);
+        snapshot.install(&destination, &staged_result, workspace, &cancel, || {
+            send_local_copy_phase(&on_progress, LocalCopyProgressPhase::RollingBack);
+        })
     })
     .await
-    .map_err(|error| {
-        local_copy_error("filesystemFailure", None, Some(error.to_string()))
-    })?;
-
-    let warning = match staged_result_operation {
-        Ok(warning) => warning,
-        Err(error) => {
-            if error.code != "rollbackFailure" {
-                drop(std::fs::remove_dir_all(&workspace_path_for_result));
-            }
-            return Err(error);
-        }
-    };
-    Ok(warning.or_else(|| cleanup_workspace_warning(&workspace_path_for_result)))
+    .map_err(|error| local_copy_error("filesystemFailure", None, Some(error.to_string())))?
 }
 
 fn run_git_init(path: &Path) -> Result<(), LocalCopyError> {
@@ -1727,6 +1880,10 @@ fn local_copy_error(code: &str, path: Option<&Path>, detail: Option<String>) -> 
     }
 }
 
+fn filesystem_failure(path: &Path, error: impl std::fmt::Display) -> LocalCopyError {
+    local_copy_error("filesystemFailure", Some(path), Some(error.to_string()))
+}
+
 fn send_local_copy_phase(
     on_progress: &tauri::ipc::Channel<LocalCopyProgress>,
     phase: LocalCopyProgressPhase,
@@ -1740,154 +1897,6 @@ fn check_local_copy_cancelled(cancel: &AtomicBool) -> Result<(), LocalCopyError>
     } else {
         Ok(())
     }
-}
-
-fn create_copy_workspace(destination: &Path) -> Result<PathBuf, LocalCopyError> {
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| {
-            local_copy_error("filesystemFailure", Some(parent), Some(error.to_string()))
-        })?
-        .as_nanos();
-
-    for attempt in 0..100_u8 {
-        let workspace = parent.join(format!(
-            ".gitmun-local-copy-{}-{timestamp}-{attempt}",
-            std::process::id()
-        ));
-        match std::fs::create_dir(&workspace) {
-            Ok(()) => return Ok(workspace),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(local_copy_error(
-                    "filesystemFailure",
-                    Some(&workspace),
-                    Some(error.to_string()),
-                ));
-            }
-        }
-    }
-
-    Err(local_copy_error(
-        "filesystemFailure",
-        Some(parent),
-        Some("Unable to allocate a unique staging directory".to_string()),
-    ))
-}
-
-fn cleanup_workspace_warning(workspace: &Path) -> Option<LocalCopyWarning> {
-    if !workspace.exists() {
-        return None;
-    }
-    // Normalise directory permissions so read-only files can be removed.
-    let _ = make_tree_writable(workspace);
-    std::fs::remove_dir_all(workspace)
-        .err()
-        .map(|error| LocalCopyWarning {
-            code: "backupCleanupFailed".to_string(),
-            path: Some(workspace.to_string_lossy().to_string()),
-            detail: Some(error.to_string()),
-        })
-}
-
-/// Recursively make every entry in `root` writable so `remove_dir_all` can succeed.
-fn make_tree_writable(root: &Path) -> Result<(), std::io::Error> {
-    if !root.is_dir() {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let path = entry.path();
-        let metadata = entry.metadata()?;
-        if metadata.is_dir() {
-            make_tree_writable(&path)?;
-        }
-        let mut permissions = metadata.permissions();
-        if permissions.readonly() {
-            permissions.set_readonly(false);
-            let _ = std::fs::set_permissions(&path, permissions);
-        }
-    }
-    Ok(())
-}
-
-fn record_destination_identity(destination: &Path) -> Result<Option<DestinationIdentity>, LocalCopyError> {
-    if !destination.exists() {
-        return Ok(Some(DestinationIdentity::Absent));
-    }
-    // Record the set of top-level entries at the destination.  If the
-    // destination appears or changes during staging we will detect it
-    // before committing.
-    let entries = std::fs::read_dir(destination).map_err(|error| {
-        local_copy_error("filesystemFailure", Some(destination), Some(error.to_string()))
-    })?;
-    let mut names: Vec<String> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            local_copy_error("filesystemFailure", Some(destination), Some(error.to_string()))
-        })?;
-        if !is_git_metadata_name(&entry.file_name()) {
-            names.push(entry.file_name().to_string_lossy().to_string());
-        }
-    }
-    let canonical = canonical_destination_path(destination)?;
-    Ok(Some(DestinationIdentity::Present {
-        canonical_path: canonical,
-        top_level_names: names,
-    }))
-}
-
-fn check_destination_unchanged(destination: &Path, identity: &Option<DestinationIdentity>) -> Result<(), LocalCopyError> {
-    let Some(id) = identity else { return Ok(()); };
-    match id {
-        DestinationIdentity::Absent => {
-            if destination.exists() {
-                return Err(local_copy_error("destinationChanged", Some(destination), None));
-            }
-        }
-        DestinationIdentity::Present { canonical_path, top_level_names } => {
-            if !destination.exists() {
-                return Err(local_copy_error("destinationChanged", Some(destination), None));
-            }
-            // Canonical path should remain the same (detects replacement with symlink etc.)
-            let current_canonical = canonical_destination_path(destination)?;
-            if &current_canonical != canonical_path {
-                return Err(local_copy_error("destinationChanged", Some(destination), None));
-            }
-            // Top-level entries should match exactly (neither added nor removed).
-            // This is required because commit_staged_result moves *all* current
-            // top-level entries to backup and deletes the backup on success.
-            let current_entries = std::fs::read_dir(destination).map_err(|error| {
-                local_copy_error("filesystemFailure", Some(destination), Some(error.to_string()))
-            })?;
-            let current_names: std::collections::HashSet<String> = current_entries
-                .filter_map(|entry| {
-                    let entry = entry.ok()?;
-                    if is_git_metadata_name(&entry.file_name()) {
-                        None
-                    } else {
-                        Some(entry.file_name().to_string_lossy().to_string())
-                    }
-                })
-                .collect();
-            if current_names != top_level_names.iter().cloned().collect::<std::collections::HashSet<String>>() {
-                return Err(local_copy_error("destinationChanged", Some(destination), None));
-            }
-        }
-    }
-    Ok(())
-}
-
-enum DestinationIdentity {
-    Absent,
-    Present {
-        canonical_path: PathBuf,
-        top_level_names: Vec<String>,
-    },
 }
 
 /// Check whether a filename is a Git metadata entry (`.git`, `.GIT`, etc.).
@@ -2166,24 +2175,6 @@ fn copy_working_tree(
     destination: &Path,
     cancel: &AtomicBool,
 ) -> Result<(), LocalCopyError> {
-    copy_working_tree_inner(source, destination, cancel, false, 0)
-}
-
-fn copy_working_tree_preserving_nested_git(
-    source: &Path,
-    destination: &Path,
-    cancel: &AtomicBool,
-) -> Result<(), LocalCopyError> {
-    copy_working_tree_inner(source, destination, cancel, true, 0)
-}
-
-fn copy_working_tree_inner(
-    source: &Path,
-    destination: &Path,
-    cancel: &AtomicBool,
-    preserve_nested_git: bool,
-    depth: usize,
-) -> Result<(), LocalCopyError> {
     check_local_copy_cancelled(cancel)?;
     let entries = std::fs::read_dir(source).map_err(|error| {
         local_copy_error("filesystemFailure", Some(source), Some(error.to_string()))
@@ -2193,11 +2184,7 @@ fn copy_working_tree_inner(
         let entry = entry_result.map_err(|error| {
             local_copy_error("filesystemFailure", Some(source), Some(error.to_string()))
         })?;
-        // At the root (depth 0) always skip the root .git entry (it is handled
-        // separately by commit_staged_result).  At deeper levels, skip .git
-        // entries only when not preserving nested metadata (source copy).
-        let is_git_entry = is_git_metadata_name(&entry.file_name());
-        if is_git_entry && (depth == 0 || !preserve_nested_git) {
+        if is_git_metadata_name(&entry.file_name()) {
             continue;
         }
         let source_path = entry.path();
@@ -2223,7 +2210,7 @@ fn copy_working_tree_inner(
                     Some(error.to_string()),
                 )
             })?;
-            copy_working_tree_inner(&source_path, &destination_path, cancel, preserve_nested_git, depth + 1)?;
+            copy_working_tree(&source_path, &destination_path, cancel)?;
             let permissions = std::fs::metadata(&source_path)
                 .map_err(|error| {
                     local_copy_error(
@@ -2269,13 +2256,14 @@ fn copy_regular_file(
     let mut source_file = std::fs::File::open(source).map_err(|error| {
         local_copy_error("filesystemFailure", Some(source), Some(error.to_string()))
     })?;
-    let mut destination_file = std::fs::File::create(destination).map_err(|error| {
-        local_copy_error(
-            "filesystemFailure",
-            Some(destination),
-            Some(error.to_string()),
-        )
-    })?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // The source's permissions apply once the contents are complete.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut destination_file = options
+        .open(destination)
+        .map_err(|error| filesystem_failure(destination, error))?;
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
         check_local_copy_cancelled(cancel)?;
@@ -2350,159 +2338,10 @@ fn copy_symbolic_link(source: &Path, destination: &Path) -> Result<(), LocalCopy
     })
 }
 
-fn commit_staged_result(
-    destination: &Path,
-    staged_result: &Path,
-    workspace: &Path,
-    preserve_destination_git: bool,
-    on_progress: Option<&tauri::ipc::Channel<LocalCopyProgress>>,
-    cancel: &AtomicBool,
-    destination_identity: &Option<DestinationIdentity>,
-) -> Result<Option<LocalCopyWarning>, LocalCopyError> {
-    check_local_copy_cancelled(cancel)?;
-    check_destination_unchanged(destination, destination_identity)?;
-
-    if !destination.exists() {
-        std::fs::rename(staged_result, destination).map_err(|error| {
-            local_copy_error(
-                "filesystemFailure",
-                Some(destination),
-                Some(error.to_string()),
-            )
-        })?;
-        return Ok(None);
-    }
-
-    let backup = workspace.join("backup");
-    std::fs::create_dir(&backup).map_err(|error| {
-        local_copy_error("filesystemFailure", Some(&backup), Some(error.to_string()))
-    })?;
-    let mut installed_names = Vec::new();
-    let finalisation_result = (|| {
-        for entry_result in std::fs::read_dir(destination).map_err(|error| {
-            local_copy_error(
-                "filesystemFailure",
-                Some(destination),
-                Some(error.to_string()),
-            )
-        })? {
-            check_local_copy_cancelled(cancel)?;
-            let entry = entry_result.map_err(|error| {
-                local_copy_error(
-                    "filesystemFailure",
-                    Some(destination),
-                    Some(error.to_string()),
-                )
-            })?;
-            if preserve_destination_git && is_git_metadata_name(&entry.file_name()) {
-                continue;
-            }
-            std::fs::rename(entry.path(), backup.join(entry.file_name())).map_err(|error| {
-                local_copy_error(
-                    "filesystemFailure",
-                    Some(&entry.path()),
-                    Some(error.to_string()),
-                )
-            })?;
-        }
-
-        for entry_result in std::fs::read_dir(staged_result).map_err(|error| {
-            local_copy_error(
-                "filesystemFailure",
-                Some(staged_result),
-                Some(error.to_string()),
-            )
-        })? {
-            check_local_copy_cancelled(cancel)?;
-            let entry = entry_result.map_err(|error| {
-                local_copy_error(
-                    "filesystemFailure",
-                    Some(staged_result),
-                    Some(error.to_string()),
-                )
-            })?;
-            if preserve_destination_git && is_git_metadata_name(&entry.file_name()) {
-                return Err(local_copy_error(
-                    "filesystemFailure",
-                    Some(&entry.path()),
-                    Some("Staged result unexpectedly contains Git metadata".to_string()),
-                ));
-            }
-            let name = entry.file_name();
-            std::fs::rename(entry.path(), destination.join(&name)).map_err(|error| {
-                local_copy_error(
-                    "filesystemFailure",
-                    Some(&entry.path()),
-                    Some(error.to_string()),
-                )
-            })?;
-            installed_names.push(name);
-        }
-        Ok(())
-    })();
-
-    if let Err(finalisation_error) = finalisation_result {
-        if let Some(progress_channel) = on_progress {
-            send_local_copy_phase(progress_channel, LocalCopyProgressPhase::RollingBack);
-        }
-        if let Err(rollback_error) =
-            rollback_staged_result(destination, staged_result, &backup, &installed_names)
-        {
-            return Err(local_copy_error(
-                "rollbackFailure",
-                Some(&backup),
-                Some(format!(
-                    "Finalisation failed: {}; rollback failed: {}",
-                    finalisation_error.detail.unwrap_or_default(),
-                    rollback_error.detail.unwrap_or_default()
-                )),
-            ));
-        }
-        return Err(finalisation_error);
-    }
-
-    let _ = make_tree_writable(&backup);
-    if let Err(error) = std::fs::remove_dir_all(&backup) {
-        return Ok(Some(LocalCopyWarning {
-            code: "backupCleanupFailed".to_string(),
-            path: Some(backup.to_string_lossy().to_string()),
-            detail: Some(error.to_string()),
-        }));
-    }
-    Ok(None)
-}
-
-fn rollback_staged_result(
-    destination: &Path,
-    staged_result: &Path,
-    backup: &Path,
-    installed_names: &[std::ffi::OsString],
-) -> Result<(), LocalCopyError> {
-    for name in installed_names.iter().rev() {
-        let installed_path = destination.join(name);
-        if std::fs::symlink_metadata(&installed_path).is_ok() {
-            std::fs::rename(&installed_path, staged_result.join(name)).map_err(|error| {
-                local_copy_error("rollbackFailure", Some(backup), Some(error.to_string()))
-            })?;
-        }
-    }
-    for entry_result in std::fs::read_dir(backup).map_err(|error| {
-        local_copy_error("rollbackFailure", Some(backup), Some(error.to_string()))
-    })? {
-        let entry = entry_result.map_err(|error| {
-            local_copy_error("rollbackFailure", Some(backup), Some(error.to_string()))
-        })?;
-        std::fs::rename(entry.path(), destination.join(entry.file_name())).map_err(|error| {
-            local_copy_error("rollbackFailure", Some(backup), Some(error.to_string()))
-        })?;
-    }
-    Ok(())
-}
-
 async fn run_local_copy_git_clone(
     source: &str,
     destination: &Path,
-    recursive_submodules: bool,
+    temporary: bool,
     branch: Option<&str>,
     on_progress: tauri::ipc::Channel<LocalCopyProgress>,
     cancel: Arc<AtomicBool>,
@@ -2510,12 +2349,13 @@ async fn run_local_copy_git_clone(
     let destination_path = destination.to_path_buf();
     let mut command = crate::git_command();
     configure_command(&mut command);
-    command.args(["clone", "--progress"]);
+    command.args(["clone", "--progress", "--recurse-submodules"]);
     if let Some(branch) = branch {
         command.args(["--branch", branch]);
     }
-    if recursive_submodules {
-        command.arg("--recurse-submodules");
+    if temporary {
+        // Reads the objects of a local source in place, without copying or linking them.
+        command.arg("--shared");
     }
     command
         .arg(source)
@@ -2616,6 +2456,7 @@ fn normalise_requested_branch(branch: Option<&str>) -> Result<Option<String>, St
 }
 
 mod clone_workspace;
+mod copy_install;
 mod process_tree;
 
 async fn run_git_clone_with_progress(

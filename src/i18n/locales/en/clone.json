@@ -121,6 +121,7 @@
   },
   "warnings": {
     "backupCleanupFailed": "Local Copy completed, but recovery data could not be removed from {{path}}. You may remove it after checking the destination.",
+    "backupKept": "Local Copy completed, but a file it replaced was changed at the same moment. The replaced files were kept in {{path}}. Check them before you delete that folder.",
     "unknown": "Local Copy completed with a warning. Recovery data may remain at {{path}}; see the result log for details."
   }
 }
