@@ -32,12 +32,16 @@ export function ManageWorktreesDialog({repoPath, worktrees, onRemoved, onChanged
   const [outcomes, setOutcomes] = useState<WorktreeArchiveOutcome[]>([]);
   const [reason, setReason] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
+  const [acknowledgedCommits, setAcknowledgedCommits] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<{message: string; commit?: string}>();
   const [notice, setNotice] = useState("");
   const busy = pending || worktrees.busy;
   const disabled = busy || worktrees.failed;
   const ignored = review?.kind === "remove" ? review.tree.ignored : [];
+  const commits = review?.kind === "remove" ? review.tree.privateCommits : [];
+  const unacknowledged = ((!!ignored.length || review?.kind === "delete") && !acknowledged)
+    || (!!commits.length && !acknowledgedCommits);
   const branch = (tree: Pick<WorktreeInfo, "branch" | "head">) =>
     tree.branch ?? t("detached", {hash: tree.head?.slice(0, 8)});
 
@@ -82,7 +86,7 @@ export function ManageWorktreesDialog({repoPath, worktrees, onRemoved, onChanged
   }
 
   function confirm() {
-    if (!review || disabled) return;
+    if (!review || disabled || unacknowledged) return;
     void run(async () => {
       let message: string;
       if (review.kind === "archive") {
@@ -102,7 +106,6 @@ export function ManageWorktreesDialog({repoPath, worktrees, onRemoved, onChanged
           await api.restoreWorktreeRegistration(repoPath, review.tree);
           message = t("restored", {path: review.tree.path});
         } else {
-          if (!acknowledged) return;
           await api.deleteWorktreeArchive(repoPath, review.tree, acknowledged);
           message = t("deleted", {path: review.tree.path});
         }
@@ -110,7 +113,7 @@ export function ManageWorktreesDialog({repoPath, worktrees, onRemoved, onChanged
       } else {
         const path = review.tree.path;
         if (review.kind === "remove") {
-          await api.removeWorktree(repoPath, review.tree, acknowledged);
+          await api.removeWorktree(repoPath, review.tree, acknowledged || acknowledgedCommits);
           onRemoved(path);
           message = t("removed", {path});
         } else if (review.kind === "lock") {
@@ -153,6 +156,7 @@ export function ManageWorktreesDialog({repoPath, worktrees, onRemoved, onChanged
       {label: t("remove"), danger: true, enabled: !disabled && removable,
         onClick: () => void run(async () => {
           setAcknowledged(false);
+          setAcknowledgedCommits(false);
           setReview({kind: "remove", tree: await api.previewRemoveWorktree(repoPath, path)});
         })},
     ]});
@@ -301,12 +305,20 @@ export function ManageWorktreesDialog({repoPath, worktrees, onRemoved, onChanged
             <label><input type="checkbox" checked={acknowledged}
               onChange={e => setAcknowledged(e.target.checked)}/> {t("acknowledge")}</label>
           </>}
+          {commits.length > 0 && <>
+            <details><summary>{t("privateCommits", {count: commits.length})}</summary>
+              {commits.map(({id, subject}) => <code key={id}>{id.slice(0, 8)} {subject}</code>)}
+            </details>
+            <p>{t("privateCommitsHelp")}</p>
+            <label><input type="checkbox" checked={acknowledgedCommits} disabled={pending}
+              onChange={e => setAcknowledgedCommits(e.target.checked)}/> {t("acknowledgeCommits")}</label>
+          </>}
         </>}
       </div>
       <div className="dialog__actions">
         <button className="dialog__btn dialog__btn--cancel" disabled={pending} onClick={cancel}>{t("cancel")}</button>
         <button className="dialog__btn dialog__btn--confirm" data-danger={review.kind === "remove" || review.kind === "delete"}
-          disabled={disabled || ((!!ignored.length || review.kind === "delete") && !acknowledged) || (review.kind === "archive" && !selected.length)}
+          disabled={disabled || unacknowledged || (review.kind === "archive" && !selected.length)}
           onClick={confirm}>{t(review.kind)}</button>
       </div>
     </>}

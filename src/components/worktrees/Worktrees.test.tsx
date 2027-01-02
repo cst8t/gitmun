@@ -103,7 +103,7 @@ describe("worktree navigation", () => {
   });
 
   it("requires explicit acknowledgement for ignored files and forgets a successful removal", async () => {
-    const preview = {...linked, registration: "/repo/.git/worktrees/linked", ignoredDigest: "digest", ignored: [".env"]};
+    const preview = {...linked, registration: "/repo/.git/worktrees/linked", ignoredDigest: "digest", linkDigest: "links", privateCommits: [], ignored: [".env"]};
     vi.mocked(api.previewRemoveWorktree).mockResolvedValue(preview);
     await manage();
     fireEvent.click(screen.getByLabelText("Actions for /linked"));
@@ -121,9 +121,33 @@ describe("worktree navigation", () => {
     expect(api.removeWorktree).toHaveBeenCalledWith("/repo", preview, true);
   });
 
+  it("requires separate acknowledgements for ignored files and commits that would be lost", async () => {
+    const preview = {...linked, registration: "/repo/.git/worktrees/linked", ignoredDigest: "digest", linkDigest: "links",
+      ignored: [".env"], privateCommits: [{id: "b".repeat(40), subject: "fixup! Update notes"}]};
+    vi.mocked(api.previewRemoveWorktree).mockResolvedValue(preview);
+    await manage();
+    const review = async () => {
+      fireEvent.click(screen.getByLabelText("Actions for /linked"));
+      fireEvent.click(screen.getByText("Remove worktree"));
+      await screen.findByText("bbbbbbbb fixup! Update notes");
+      return screen.getByRole("button", {name: "Remove worktree"});
+    };
+    await review();
+    fireEvent.click(screen.getByLabelText(/commits may be permanently lost/));
+    fireEvent.click(screen.getByText("Cancel"));
+    const confirm = await review();
+    fireEvent.click(screen.getByLabelText(/ignored files will be permanently deleted/));
+    expect(confirm).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByLabelText(/commits may be permanently lost/));
+    fireEvent.click(confirm);
+    await screen.findByText("Removed the worktree at /linked.");
+    expect(api.removeWorktree).toHaveBeenCalledExactlyOnceWith("/repo", preview, true);
+    await screen.findAllByText("Clean");
+  });
+
   it("shows the recoverable commit if removal becomes unsafe after preview", async () => {
     const commit = "a".repeat(40);
-    vi.mocked(api.previewRemoveWorktree).mockResolvedValue({...linked, registration: "/repo/.git/worktrees/linked", ignoredDigest: "digest", ignored: []});
+    vi.mocked(api.previewRemoveWorktree).mockResolvedValue({...linked, registration: "/repo/.git/worktrees/linked", ignoredDigest: "digest", linkDigest: "links", privateCommits: [], ignored: []});
     vi.mocked(api.removeWorktree).mockRejectedValue(`Invalid input: GITMUN_WORKTREE_REFLOG ${commit} /linked`);
     await manage();
     fireEvent.click(screen.getByLabelText("Actions for /linked"));

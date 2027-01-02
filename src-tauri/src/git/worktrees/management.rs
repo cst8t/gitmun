@@ -2,7 +2,7 @@ use super::*;
 use crate::shell::operations::RepositoryLock;
 use std::collections::HashSet;
 use std::io::Write;
-use std::process::Stdio;
+use std::process::{Command, Output, Stdio};
 
 pub(super) const RESTORED_LOCK: &str = "GITMUN_WORKTREE_RECONNECT";
 
@@ -269,6 +269,21 @@ fn check_private_history(dir: &Path) -> GitResult<()> {
     Ok(())
 }
 
+fn output_with_input(command: &mut Command, input: &[u8]) -> std::io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped Git input");
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let result = child.wait_with_output();
+        writer.join().expect("Git input writer panicked")?;
+        result
+    })
+}
+
 fn history_objects(dir: &Path, exclude: Option<&[u8]>) -> GitResult<String> {
     if exclude.is_none() && checked_entry(dir, Path::new("logs/HEAD"))?.is_some() {
         drop(fs::File::open(dir.join("logs/HEAD"))?);
@@ -287,19 +302,7 @@ fn history_objects(dir: &Path, exclude: Option<&[u8]>) -> GitResult<String> {
         "--filter=tree:0",
     ]);
     let output = if let Some(input) = exclude {
-        let mut child = command
-            .args(["--max-count=1", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stdin = child.stdin.take().expect("piped rev-list input");
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(move || stdin.write_all(input));
-            let result = child.wait_with_output();
-            writer.join().expect("rev-list input writer panicked")?;
-            result
-        })?
+        output_with_input(command.arg("--stdin"), input)?
     } else {
         command.arg("--no-walk=unsorted").output()?
     };
@@ -327,7 +330,29 @@ fn survivors(common: &Path) -> GitResult<Vec<u8>> {
     Ok(exclude)
 }
 
-fn protect_history(dir: &Path, path: &str, exclude: &[u8]) -> GitResult<()> {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrivateCommit {
+    id: String,
+    subject: String,
+}
+
+fn describe_objects(dir: &Path, objects: &str, args: &[&str]) -> GitResult<String> {
+    let output = output_with_input(
+        crate::configured_git_command()
+            .current_dir(dir)
+            .args(["--git-dir=.", "--no-replace-objects"])
+            .args(args),
+        objects.as_bytes(),
+    )
+    .map_err(|_| invalid("REFLOGCHECK"))?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(invalid("REFLOGCHECK"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// List the commits that only this worktree's reflogs still record.
+fn private_commits(dir: &Path, path: &str, exclude: &[u8]) -> GitResult<Vec<PrivateCommit>> {
     check_private_history(dir).map_err(|_| invalid("REFLOGCHECK"))?;
     let refs = crate::configured_git_command()
         .current_dir(dir)
@@ -335,7 +360,7 @@ fn protect_history(dir: &Path, path: &str, exclude: &[u8]) -> GitResult<()> {
             "--git-dir=.",
             "--no-replace-objects",
             "for-each-ref",
-            "--format=%(objecttype)",
+            "--format=%(objecttype) %(objectname)",
             "refs/worktree",
             "refs/bisect",
             "refs/rewritten",
@@ -345,25 +370,65 @@ fn protect_history(dir: &Path, path: &str, exclude: &[u8]) -> GitResult<()> {
     if !refs.status.success() || !refs.stderr.is_empty() {
         return Err(invalid("REFLOGCHECK"));
     }
-    if String::from_utf8_lossy(&refs.stdout)
-        .lines()
-        .any(|kind| kind != "commit")
-    {
-        return Err(invalid("PRIVATE"));
+    let refs = String::from_utf8_lossy(&refs.stdout);
+    let mut targets = Vec::new();
+    for row in refs.lines() {
+        targets.push(
+            row.strip_prefix("commit ")
+                .ok_or_else(|| invalid("PRIVATE"))?,
+        );
     }
     let objects = history_objects(dir, Some(exclude)).map_err(|_| invalid("REFLOGCHECK"))?;
-    if let Some(id) = objects.lines().next() {
-        let kind = git(
-            dir,
-            &["--git-dir=.", "--no-replace-objects", "cat-file", "-t", id],
-        )
-        .map_err(|_| invalid("REFLOGCHECK"))?;
-        if kind != b"commit\n" {
-            return Err(invalid(&format!("PRIVATE {id} {path}")));
-        }
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kinds = describe_objects(
+        dir,
+        &objects,
+        &["cat-file", "--batch-check=%(objecttype) %(objectname)"],
+    )?;
+    if let Some(row) = kinds.lines().find(|row| !row.starts_with("commit ")) {
+        let id = row
+            .split(' ')
+            .nth(1)
+            .ok_or_else(|| invalid("REFLOGCHECK"))?;
+        return Err(invalid(&format!("PRIVATE {id} {path}")));
+    }
+    // A private reference was created on purpose, so it has to be saved elsewhere first.
+    if let Some(id) = objects.lines().find(|id| targets.contains(id)) {
         return Err(invalid(&format!("REFLOG {id} {path}")));
     }
-    Ok(())
+    let subjects = describe_objects(
+        dir,
+        &objects,
+        &[
+            "rev-list",
+            "--no-walk=unsorted",
+            "--encoding=UTF-8",
+            "--format=%H %s",
+            "--stdin",
+        ],
+    )?;
+    let commits = subjects
+        .lines()
+        .filter(|line| !line.starts_with("commit "))
+        .filter_map(|line| line.split_once(' '))
+        .map(|(id, subject)| PrivateCommit {
+            id: id.to_owned(),
+            subject: subject.to_owned(),
+        })
+        .collect::<Vec<_>>();
+    if commits.len() != objects.lines().count() {
+        return Err(invalid("REFLOGCHECK"));
+    }
+    Ok(commits)
+}
+
+fn protect_history(dir: &Path, path: &str, exclude: &[u8]) -> GitResult<()> {
+    match private_commits(dir, path, exclude)?.first() {
+        Some(commit) => Err(invalid(&format!("REFLOG {} {path}", commit.id))),
+        None => Ok(()),
+    }
 }
 
 fn operation_blocker(dir: &Path) -> GitResult<Option<&'static str>> {
@@ -460,7 +525,7 @@ fn status(tree: &WorktreeInfo, links: Option<&mut HashSet<PathBuf>>) -> GitResul
     Ok(state)
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Removal {
     path: String,
@@ -469,6 +534,8 @@ pub struct Removal {
     registration: PathBuf,
     ignored: Vec<String>,
     ignored_digest: String,
+    link_digest: String,
+    private_commits: Vec<PrivateCommit>,
 }
 
 fn registered_target(repo: &str, target: &str) -> GitResult<WorktreeInfo> {
@@ -533,9 +600,40 @@ fn backlink(dir: &Path) -> GitResult<PathBuf> {
     Ok(resolved.join(".git"))
 }
 
-// Git unlinks these without following them. Windows junctions need the stricter check.
+// On Windows this includes junctions. Removing a mounted volume would unmount it, so reject those.
 fn is_unfollowed_link(path: &Path) -> GitResult<bool> {
-    Ok(cfg!(unix) && fs::symlink_metadata(path)?.is_symlink())
+    if !fs::symlink_metadata(path)?.is_symlink() {
+        return Ok(false);
+    }
+    if cfg!(windows)
+        && fs::read_link(path)?
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(br"\\?\Volume{")
+    {
+        return Err(invalid("PATH"));
+    }
+    Ok(true)
+}
+
+/// Git for Windows deletes the contents of a junction's target, so remove ignored links first.
+fn unlink_ignored(root: &Path, ignored: &[String]) -> (HashSet<String>, GitResult<()>) {
+    let mut unlinked = HashSet::new();
+    for name in ignored {
+        let path = root.join(name);
+        let result = is_unfollowed_link(&path).and_then(|link| {
+            if link {
+                // Neither call follows a link. Windows needs the first for directory links.
+                fs::remove_dir(&path).or_else(|_| fs::remove_file(&path))?;
+                unlinked.insert(name.clone());
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            return (unlinked, result);
+        }
+    }
+    (unlinked, Ok(()))
 }
 
 fn ignored_files(root: &Path, mut links: HashSet<PathBuf>) -> GitResult<Vec<String>> {
@@ -546,6 +644,8 @@ fn ignored_files(root: &Path, mut links: HashSet<PathBuf>) -> GitResult<Vec<Stri
             "--others",
             "--ignored",
             "--exclude-standard",
+            // Git for Windows would otherwise look inside junctions, which can form cycles.
+            "--directory",
             "-z",
         ])
         .output()?;
@@ -554,14 +654,27 @@ fn ignored_files(root: &Path, mut links: HashSet<PathBuf>) -> GitResult<Vec<Stri
     }
     let names = std::str::from_utf8(&output.stdout).map_err(|_| invalid("ENCODING"))?;
     let mut ignored = Vec::new();
+    let mut listed = Vec::new();
     for name in names.split_terminator('\0') {
-        let path = root.join(name);
+        let name = name.trim_end_matches('/');
+        if let Some(parent) = Path::new(name).parent() {
+            checked_entry(root, parent)?;
+        }
+        listed.push(name.to_owned());
+    }
+    while let Some(name) = listed.pop() {
+        let path = root.join(&name);
         if is_unfollowed_link(&path)? {
             links.insert(path);
-        } else if !checked_entry(root, Path::new(name))?.is_some_and(|m| m.is_file()) {
-            return Err(invalid("NESTEDREPO"));
+        } else if metadata(&path)?.ok_or_else(|| invalid("CHANGED"))?.is_dir() {
+            for item in fs::read_dir(path)? {
+                let item = item?.file_name();
+                let item = item.to_str().ok_or_else(|| invalid("ENCODING"))?;
+                listed.push(format!("{name}/{item}"));
+            }
+            continue;
         }
-        ignored.push(name.to_owned());
+        ignored.push(name);
     }
     // Git can silently skip inaccessible directories and collapse nested repositories.
     let mut pending = vec![root.to_owned()];
@@ -614,28 +727,29 @@ pub fn preview(repo: &str, target: &str) -> GitResult<Removal> {
     {
         return Err(invalid("PROTECTED"));
     }
-    protect_history(&registration, target, &survivors(&common)?)?;
+    let private_commits = private_commits(&registration, target, &survivors(&common)?)?;
     let ignored =
         ignored_files(Path::new(target), tracked_links).map_err(|_| invalid("NESTEDREPO"))?;
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
+    let mut links = Sha256::new();
     for file in &ignored {
         let path = Path::new(target).join(file);
         if is_unfollowed_link(&path).map_err(|_| invalid("NESTEDREPO"))? {
             let link = fs::read_link(path).map_err(|_| invalid("NESTEDREPO"))?;
             let link = link.as_os_str().as_encoded_bytes();
-            hash.update(b"l");
-            hash.update((link.len() as u64).to_be_bytes());
-            hash.update(link);
+            links.update((link.len() as u64).to_be_bytes());
+            links.update(link);
             continue;
         }
         let mut input = fs::File::open(path).map_err(|_| invalid("NESTEDREPO"))?;
-        hash.update(b"f");
         hash.update(input.metadata()?.len().to_be_bytes());
         std::io::copy(&mut input, &mut hash).map_err(|_| invalid("NESTEDREPO"))?;
     }
     Ok(Removal {
         ignored_digest: format!("{:x}", hash.finalize()),
+        link_digest: format!("{:x}", links.finalize()),
+        private_commits,
         path: tree.path,
         branch: tree.branch,
         head: tree.head,
@@ -650,6 +764,18 @@ pub(crate) fn ensure_unused(path: &Path, open: &[PathBuf]) -> GitResult<()> {
         return Err(invalid("OPEN"));
     }
     Ok(())
+}
+
+fn matches_review(repo: &str, expected: &Removal, unlinked: &HashSet<String>) -> bool {
+    preview(repo, &expected.path).is_ok_and(|mut current| {
+        let mut expected = expected.clone();
+        if !unlinked.is_empty() {
+            expected.ignored.retain(|name| !unlinked.contains(name));
+            expected.link_digest.clear();
+            current.link_digest.clear();
+        }
+        current == expected
+    })
 }
 
 pub fn remove(
@@ -674,22 +800,44 @@ pub fn remove(
     if &preview(repo, target)? != expected {
         return Err(invalid("CHANGED"));
     }
-    if !expected.ignored.is_empty() && !acknowledged {
-        return Err(invalid("IGNORED"));
+    if !acknowledged {
+        if !expected.ignored.is_empty() {
+            return Err(invalid("IGNORED"));
+        }
+        if !expected.private_commits.is_empty() {
+            return Err(invalid("COMMITS"));
+        }
     }
     // The review can take minutes, so look for new windows again before deleting anything.
     ensure_unused(Path::new(target), &open()?)?;
-    *attempted = true;
-    let result = git(&root, &["worktree", "remove", "--", target]);
     let path = Path::new(target);
+    if cfg!(windows) {
+        // Git would follow a junction created during the review out of the checkout.
+        let mut links = HashSet::new();
+        hidden_changes(path, Some(&mut links))?;
+        if ignored_files(path, links).map_err(|_| invalid("NESTEDREPO"))? != expected.ignored {
+            return Err(invalid("CHANGED"));
+        }
+    }
+    *attempted = true;
+    let (unlinked, ready) = if cfg!(windows) {
+        unlink_ignored(path, &expected.ignored)
+    } else {
+        (HashSet::new(), Ok(()))
+    };
+    let result = ready.and_then(|()| git(&root, &["worktree", "remove", "--", target]));
     let checkout = metadata(path);
     let admin = metadata(&expected.registration);
     let code = match (checkout, admin) {
         (Ok(None), Ok(None)) if result.is_ok() => return Ok(()),
         (Ok(None), Ok(None)) => "REMOVED",
         (Ok(Some(_)), Ok(None)) => "PARTIAL",
-        (_, Ok(Some(_))) if preview(repo, target).is_ok_and(|current| &current == expected) => {
-            "INTACT"
+        (_, Ok(Some(_))) if matches_review(repo, expected, &unlinked) => {
+            if unlinked.is_empty() {
+                "INTACT"
+            } else {
+                "UNLINKED"
+            }
         }
         (_, Ok(Some(_))) => "SURVIVOR",
         _ => "UNCERTAIN",
@@ -1045,6 +1193,97 @@ mod tests {
         remove(&repo, &plan, true, no_windows, &mut attempted).unwrap();
         assert!(!path.exists());
         assert_eq!(fs::read_to_string(outside.join("notes")).unwrap(), "keep");
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        // mklink reads forward slashes as options.
+        let native = |path: &Path| path.to_str().unwrap().replace('/', "\\");
+        let output = Command::new("cmd")
+            .args(["/C", "mklink", "/J", &native(link), &native(target)])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+
+    #[cfg(windows)]
+    fn junction_fixture() -> (tempfile::TempDir, String, String, PathBuf) {
+        let (tmp, repo, target) = fixture();
+        fs::write(Path::new(&repo).join(".git/info/exclude"), "modules/\n").unwrap();
+        let outside = canonical(tmp.path()).unwrap().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("notes"), "keep").unwrap();
+        // Package managers link dependencies to each other, which forms cycles.
+        let modules = dunce::simplified(Path::new(&target)).join("modules");
+        for (name, other) in [("first", "second"), ("second", "first")] {
+            fs::create_dir_all(modules.join(name)).unwrap();
+            fs::create_dir_all(modules.join(other)).unwrap();
+            junction(&modules.join(name).join(other), &modules.join(other));
+        }
+        junction(&modules.join("tool"), &outside);
+        (tmp, repo, target, outside)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worktree_removal_unlinks_ignored_junctions_without_following_them() {
+        let (_tmp, repo, target, outside) = junction_fixture();
+        let plan = preview(&repo, &target).unwrap();
+        assert_eq!(
+            plan.ignored,
+            [
+                "modules/first/second",
+                "modules/second/first",
+                "modules/tool"
+            ]
+        );
+        let mut attempted = false;
+        assert!(remove(&repo, &plan, false, no_windows, &mut attempted).is_err());
+        let link = Path::new(&target).join("modules/tool");
+        fs::remove_dir(&link).unwrap();
+        junction(&link, Path::new(&repo));
+        let error = remove(&repo, &plan, true, no_windows, &mut attempted).unwrap_err();
+        assert_eq!(error.to_string(), invalid("CHANGED").to_string());
+        fs::remove_dir(&link).unwrap();
+        junction(&link, &outside);
+        assert!(!attempted);
+        remove(&repo, &plan, true, no_windows, &mut attempted).unwrap();
+        assert!(!Path::new(&target).exists());
+        assert_eq!(fs::read_to_string(outside.join("notes")).unwrap(), "keep");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worktree_removal_rejects_a_junction_created_during_the_review() {
+        let (_tmp, repo, target, outside) = junction_fixture();
+        let plan = preview(&repo, &target).unwrap();
+        let late = Path::new(&target).join("modules/late");
+        let checks = std::cell::Cell::new(0);
+        let windows = || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                junction(&late, &outside);
+            }
+            Ok(vec![])
+        };
+        let mut attempted = false;
+        let error = remove(&repo, &plan, true, windows, &mut attempted).unwrap_err();
+        assert_eq!(error.to_string(), invalid("CHANGED").to_string());
+        assert!(!attempted);
+        assert!(outside.join("notes").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worktree_failed_removal_reports_links_it_already_removed() {
+        let (_tmp, repo, target, outside) = junction_fixture();
+        let plan = preview(&repo, &target).unwrap();
+        let removed = HashSet::from(["modules/tool".to_owned()]);
+        assert!(matches_review(&repo, &plan, &HashSet::new()));
+        fs::remove_dir(Path::new(&target).join("modules/tool")).unwrap();
+        assert!(!matches_review(&repo, &plan, &HashSet::new()));
+        assert!(matches_review(&repo, &plan, &removed));
+        assert!(outside.join("notes").exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -1409,36 +1648,87 @@ mod tests {
         assert!(preview(&repo, &target).is_ok());
     }
 
+    fn draft(id: &str) -> PrivateCommit {
+        PrivateCommit {
+            id: id.to_owned(),
+            subject: "draft".into(),
+        }
+    }
+
     #[test]
-    fn worktree_reflog_blocks_removal_after_switching_back_until_rescued() {
+    fn worktree_reflog_commits_need_acknowledgement_until_rescued() {
         let (_dir, repo, target) = fixture();
-        let plan = preview(&repo, &target).unwrap();
+        let stale = preview(&repo, &target).unwrap();
         let path = Path::new(&target);
         let oid = abandoned_commit(path);
         let mut attempted = false;
-        let error = remove(&repo, &plan, false, no_windows, &mut attempted).unwrap_err();
-        assert!(!attempted);
-        assert_eq!(
-            error.to_string(),
-            invalid(&format!("REFLOG {oid} {target}")).to_string()
-        );
+        let error = remove(&repo, &stale, true, no_windows, &mut attempted).unwrap_err();
+        assert_eq!(error.to_string(), invalid("CHANGED").to_string());
         assert!(inspect(&repo, &target).unwrap().removal_blockers.is_empty());
 
         // Leave the commit only on the old side of the checkout record.
         git(path, &["reflog", "delete", "HEAD@{1}"]).unwrap();
-        assert!(
-            preview(&repo, &target)
-                .unwrap_err()
-                .to_string()
-                .contains(&oid)
-        );
+        let plan = preview(&repo, &target).unwrap();
+        assert_eq!(plan.private_commits, [draft(&oid)]);
+        let error = remove(&repo, &plan, false, no_windows, &mut attempted).unwrap_err();
+        assert_eq!(error.to_string(), invalid("COMMITS").to_string());
+        assert!(!attempted);
         let root = Path::new(&repo);
         git(root, &["branch", "rescue", &oid]).unwrap();
         let saved = preview(&repo, &target).unwrap();
+        assert!(saved.private_commits.is_empty());
         remove(&repo, &saved, false, no_windows, &mut attempted).unwrap();
         assert_eq!(
             git(root, &["log", "-1", "--format=%s", "rescue"]).unwrap(),
             b"draft\n"
+        );
+    }
+
+    #[test]
+    fn worktree_removal_discards_acknowledged_rebase_leftovers() {
+        let (_dir, repo, target) = fixture();
+        let path = Path::new(&target);
+        for (text, message) in [("one", "notes é"), ("two", "fixup! notes é")] {
+            fs::write(path.join("notes.txt"), text).unwrap();
+            git(path, &["add", "notes.txt"]).unwrap();
+            commit(path, message);
+        }
+        commit(Path::new(&repo), "upstream");
+        git(
+            path,
+            &[
+                "-c",
+                "user.name=Tests",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "sequence.editor=true",
+                "rebase",
+                "-i",
+                "--autosquash",
+                "main",
+            ],
+        )
+        .unwrap();
+        let first = abandoned_commit(path);
+        let second = abandoned_commit(path);
+        let plan = preview(&repo, &target).unwrap();
+        for id in [&first, &second] {
+            assert!(plan.private_commits.contains(&draft(id)));
+        }
+        assert!(
+            plan.private_commits
+                .iter()
+                .any(|commit| commit.subject == "notes é")
+        );
+        let mut attempted = false;
+        remove(&repo, &plan, true, no_windows, &mut attempted).unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            git(Path::new(&repo), &["show", "topic:notes.txt"]).unwrap(),
+            b"two"
         );
     }
 
@@ -1721,11 +2011,9 @@ mod tests {
         let plan = preview(&repo, &target).unwrap();
         let oid = abandoned_commit(Path::new(&target));
         assert!(!plan.registration.join("logs/HEAD").exists());
-        assert!(
-            preview(&repo, &target)
-                .unwrap_err()
-                .to_string()
-                .contains(&oid)
+        assert_eq!(
+            preview(&repo, &target).unwrap().private_commits,
+            [draft(&oid)]
         );
         fs::rename(&target, dir.path().join("away")).unwrap();
         assert!(eligible(&repo, &[]).unwrap_err().to_string().contains(&oid));
@@ -2051,11 +2339,9 @@ mod tests {
             assert_eq!(error.to_string(), invalid("REFLOGCHECK").to_string());
         }
         fs::set_permissions(&log, permissions).unwrap();
-        assert!(
-            preview(&repo, &target)
-                .unwrap_err()
-                .to_string()
-                .contains(&oid)
+        assert_eq!(
+            preview(&repo, &target).unwrap().private_commits,
+            [draft(&oid)]
         );
     }
 

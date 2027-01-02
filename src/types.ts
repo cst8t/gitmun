@@ -1031,6 +1031,8 @@ export type WorktreeRemoval = Pick<WorktreeInfo, "path" | "branch" | "head"> & {
     registration: string;
     ignored: string[];
     ignoredDigest: string;
+    linkDigest: string;
+    privateCommits: {id: string; subject: string}[];
 };
 export type WorktreeArchiveCandidate = Pick<WorktreeInfo, "path" | "branch" | "head"> & {
     id: string;
