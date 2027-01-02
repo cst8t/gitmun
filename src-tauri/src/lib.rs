@@ -1518,11 +1518,57 @@ async fn open_clone_window(
     .await
 }
 
+/// Release builds use the GUI subsystem, so terminal output is lost unless the
+/// process attaches to the console it was launched from. Attaching replaces the
+/// standard handles, so redirected and piped ones are restored afterwards.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
+    };
+
+    unsafe {
+        let redirected = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|stream| {
+            let handle = GetStdHandle(stream).ok();
+            (
+                stream,
+                handle.filter(|handle| GetFileType(*handle) != FILE_TYPE_UNKNOWN),
+            )
+        });
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
+            return;
+        }
+        for (stream, handle) in redirected {
+            if let Some(handle) = handle {
+                drop(SetStdHandle(stream, handle));
+            }
+        }
+    }
+}
+
 pub fn run() {
-    let startup_action = match shell::cli::parse_cli(std::env::args_os()) {
+    let mut context = tauri::generate_context!();
+    let outcome = shell::cli::parse_cli(std::env::args_os());
+
+    #[cfg(windows)]
+    if !matches!(outcome, CliOutcome::Launch(_)) {
+        attach_parent_console();
+    }
+
+    let startup_action = match outcome {
         CliOutcome::Launch(action) => action,
         CliOutcome::Print(output) => {
             print!("{output}");
+            return;
+        }
+        CliOutcome::Version => {
+            println!(
+                "gitmun {} ({})",
+                context.package_info().version,
+                env!("GITMUN_COMMIT_HASH")
+            );
             return;
         }
         CliOutcome::Error(output) => {
@@ -1530,7 +1576,6 @@ pub fn run() {
             std::process::exit(2);
         }
     };
-    let mut context = tauri::generate_context!();
     let standalone_action = startup_action
         .as_ref()
         .filter(|action| standalone::handles(&action.action))

@@ -268,12 +268,15 @@ describe("CloneWindow Local Copy startup", () => {
     expect(screen.queryByText(/unsupported mode/)).not.toBeInTheDocument();
   });
 
-  it("shows structured cleanup warnings without closing the window", async () => {
+  it.each([
+    ["backupCleanupFailed", /recovery data could not be removed/],
+    ["backupKept", /replaced files were kept in \/destination-backup/],
+  ])("shows the %s warning without closing the window", async (code, text) => {
     mocks.localCopyRepo.mockResolvedValueOnce({
       destinationPath: "/destination",
       backend: "git-cli",
       warning: {
-        code: "backupCleanupFailed",
+        code,
         path: "/destination-backup",
         detail: "permission denied",
       },
@@ -285,7 +288,7 @@ describe("CloneWindow Local Copy startup", () => {
     });
     fireEvent.click(screen.getByRole("button", {name: "Copy"}));
 
-    expect(await screen.findByText(/recovery data could not be removed/)).toBeInTheDocument();
+    expect(await screen.findByText(text)).toBeInTheDocument();
     expect(mocks.close).not.toHaveBeenCalled();
   });
 });

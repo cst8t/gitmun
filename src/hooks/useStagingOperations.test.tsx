@@ -96,7 +96,7 @@ describe("useStagingOperations", () => {
     }));
     await act(async () => result.current.discardFile("notes"));
     expect(mocks.appendResultLog).toHaveBeenCalledWith(
-      "info", "Reverted changes in notes. Recovery copies: C:/repo/.git/gitmun-recovery/1", "git-cli",
+      "info", "Reverted changes in notes. Recovery copies, kept for 30 days: C:/repo/.git/gitmun-recovery/1", "git-cli",
     );
   });
 
