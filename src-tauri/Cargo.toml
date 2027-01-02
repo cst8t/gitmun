@@ -12,13 +12,13 @@ name = "gitmun_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "~2.7.4", features = [] }
+tauri-build = { version = "~2.8.1", features = [] }
 
 [dependencies]
 gix = { version = "0.90.0", features = ["blocking-http-transport-reqwest-rust-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tauri = { version = "~2.12.5", features = [] }
+tauri = { version = "~2.13.1", features = [] }
 tauri-plugin-dialog = { version = "2.8.4", default-features = false, features = ["xdg-portal"] }
 tauri-plugin-opener = "2.7.2"
 tauri-plugin-os = "2.4.0"
@@ -32,8 +32,8 @@ base64 = "0.22"
 getrandom = "0.3"
 sha2 = "0.10"
 aes-gcm = "0.10"
-jsonwebtoken = { version = "10.4", features = ["rust_crypto"] }
-ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ecdsa"] }
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+ssh-key = { version = "0.7", default-features = false, features = ["std", "ecdsa"] }
 aws-credential-types = "1.3.0"
 aws-sigv4 = { version = "1.5.1", default-features = false, features = ["sign-http", "http1"] }
 clap = { version = "4.5", features = ["derive"] }
@@ -42,7 +42,7 @@ dunce = "1.0.5"
 notify = "8"
 mime_guess = "2.0"
 infer = "0.19"
-tauri-utils = "~2.10.2"
+tauri-utils = "~2.11.1"
 toml = "0.8"
 toml_edit = "0.22"
 tempfile = "3"
@@ -53,10 +53,10 @@ tokio = { version = "1", features = ["macros"] }
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = { version = "0.18", features = ["v3_24"] }
+gtk = { version = "0.19", features = ["v3_24"] }
 linux-terminal-launch = { git = "https://github.com/cst8t/linux-terminal-launch" }
 pci-info = { version = "0.3.4", default-features = false }
-webkit2gtk = "2.0.2"
+webkit2gtk = "3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61.3", features = [

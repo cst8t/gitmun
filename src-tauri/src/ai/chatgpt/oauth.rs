@@ -812,8 +812,53 @@ IEaQMYUzAyadDD1ss6Yp6liVWdQdxQFoECcdsnzx2UcOPOph0HCQ5RQy
     }
 
     #[test]
+    fn rs256_identity_tokens_are_verified() {
+        const TEST_PRIVATE_KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCeBudDOaETAKgP
+76KSh5P+1fxZTZYkNsm/fhK2PSPZED7rddB1MuPYkn1EfnQq5krxqk8h+gYKKebh
+HHQ1/CcFyTkTAXcOdBgXRSGN0I+4oY5bjzPCsrXmZqJ0TgN2Zl231pbww4PtI18o
+HEmeDGWs9X1q853S6c912+4vN1TmIvIUFhGdyN8iwV0HSalr6PQ0s0GyzesJuVND
+bR0isPKwZGO0TFMo4Cq6VoPXd/dYOh1kwYN8WUCOsccEvqtZEbWpc14h2Qf/wE5/
+GPxtR4iKUWs6HkHIq7UuOYnvhBG2sAF8OXQHX1/aQbfxiHRDNZnsSJtoCACX37Cc
+afvAa0xhAgMBAAECggEADaeFjIi6ewCbxPK9DqGx3ztgqFu8nSjxwj7TwZTjV9Jg
+SWqe5j2NM+2mbshpY7qN37dKSqKGqpKnzSwu+2or+gNCz/pYrfJIkZwq08zhWj/1
+Y8JqI8ja0EtufpOuF2ktcGDVnnyaVd9wTbAyCTrDf1Af8+GUccC7qRClkkVa696W
+1J19OginI/jlC+EVFXd1xlRLWv60P3Dl7mY9g+xbGUr1VEWesmnhUqW1LOt8zAZZ
+mway7EOLAvYAaYIQhfbgN+CbCTnHApOTDOJWDlrpezFaoz6wZs6tMolpvx7My0B7
+tqz8SCe/KSwMGX44fn3TLSBcgU9HpeB6VgDRmY7ppQKBgQDTVJrasZ+6Oc4kZHIH
+6FNCFJ79Qv+wPW+huBZ/klGGCRgtBOMBYcLk6cBEFeRLHnpYOPhDxQvFJVgZGOWW
+343BjEtV3sbN31U8S4SNZD+p4IffSBAJVCIgq4/5tS79JteuPBc+5DnuC2LdqBQk
+6CurBYVFzFkYvNSn2PzpHZXgBQKBgQC/bff47i2LRvU7bTV2ETIo/GVWyg9iuJ2s
+MkKUvbXqxryyOjw8yeE8y2uo+49HHjMcnqJFVbNj8tONxzVKfyAxydLr3i0O+J7O
+O8pHYSRbqGeT8VzXZ91LFVs9UL3xiO1Qfzkp6HoGdGlp0dH7H8HO2fHnWZ8yqtWt
+9AdW58CVrQKBgBpYT723qvviPOqYgwatVcPFIlTcR1fHMOVuN4/Lw9H7zEHAfDQt
+5cf3w/o46G7c68+XuotoQyFemG74hZabY+afAL1BunLrxopvt6SQvMcGsKmLKESh
+cme0O4ybo7H3Z6fW4eb7OKWOUdLkIy6+qsL1OzoKUYkd8TzDdjPxdj+pAoGASkqJ
+Q+hbcIP3RDrb1phR2SoqwgXk9rEjL+LJiCQf5599N8X1/rlyWj+v5oLKVhVYTLEb
+1MCvwAhLJei7u8+eVPQ4kSVGY1sFdpApro36qD+xAu9W0poSfcMqB5/AN26meukE
+7Ei2oq6nAlRVo5ntgzN9+AUGDYnTJ5FfD9EdInkCgYEAh1BnQj2TrKjHTGo6cuMK
+uAS/ZR5/J1O5gxVRgOWN9GKG5biIWvf7BnWTFJIl5L+mmFLT1pd8ntbKBllDefJI
+lJlhgzNYjwjnP40+u87cmUD/1VBiDp4xTj6espnoLAMb11jJY15u6yOYQL3RhaRU
+K+q2Yjgx0TZQ9gNkToZwmKQ=
+-----END PRIVATE KEY-----
+";
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(TEST_PRIVATE_KEY).unwrap();
+        let jwks: JwkSet = serde_json::from_value(serde_json::json!({"keys":[{"kty":"RSA","kid":"test","alg":"RS256","use":"sig","n":"ngbnQzmhEwCoD--ikoeT_tX8WU2WJDbJv34Stj0j2RA-63XQdTLj2JJ9RH50KuZK8apPIfoGCinm4Rx0NfwnBck5EwF3DnQYF0UhjdCPuKGOW48zwrK15maidE4DdmZdt9aW8MOD7SNfKBxJngxlrPV9avOd0unPddvuLzdU5iLyFBYRncjfIsFdB0mpa-j0NLNBss3rCblTQ20dIrDysGRjtExTKOAqulaD13f3WDodZMGDfFlAjrHHBL6rWRG1qXNeIdkH_8BOfxj8bUeIilFrOh5ByKu1LjmJ74QRtrABfDl0B19f2kG38Yh0QzWZ7EibaAgAl9-wnGn7wGtMYQ","e":"AQAB"}]})).unwrap();
+        let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
+        header.kid = Some("test".into());
+        let claims = serde_json::json!({"sub":"subject","nonce":"nonce","aud":"client","iss":ISSUER,"iat":now(),"exp":now()+3600});
+        let token = jsonwebtoken::encode(&header, &claims, &key).unwrap();
+        assert!(validate_identity(&token, &jwks, "client", "nonce").is_ok());
+        let (claims, signature) = token.rsplit_once('.').unwrap();
+        let mut signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+        signature[0] ^= 1;
+        let tampered = format!("{claims}.{}", URL_SAFE_NO_PAD.encode(signature));
+        assert!(validate_identity(&tampered, &jwks, "client", "nonce").is_err());
+    }
+
+    #[test]
     fn untrusted_identity_signatures_and_algorithms_are_rejected() {
-        let token = jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::HS256), &serde_json::json!({"sub":"subject","nonce":"nonce","aud":"client","iss":ISSUER,"exp":now()+3600,"iat":now()}), &jsonwebtoken::EncodingKey::from_secret(b"untrusted")).unwrap();
+        let token = jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::HS256), &serde_json::json!({"sub":"subject","nonce":"nonce","aud":"client","iss":ISSUER,"exp":now()+3600,"iat":now()}), &jsonwebtoken::EncodingKey::from_secret(b"untrusted").unwrap()).unwrap();
         let jwks = JwkSet { keys: vec![] };
         assert!(validate_identity(&token, &jwks, "client", "nonce").is_err());
     }
