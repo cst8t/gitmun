@@ -2016,7 +2016,9 @@ fn a_name_that_is_not_utf8_does_not_block_a_reset() {
     CliGitHandler::check_reset_paths(p, &tree).unwrap();
 }
 
-/// The name that Git gives a file on disk when a tree holds these bytes.
+/// The name that Git gives a file on disk when a tree holds these bytes. macOS
+/// refuses names that are not UTF-8, so tests that create them skip it.
+#[cfg(not(target_os = "macos"))]
 fn name_on_disk(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     return <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes).into();
@@ -2030,6 +2032,7 @@ fn name_on_disk(bytes: &[u8]) -> PathBuf {
 }
 
 /// Commits `name` on top of `HEAD` as the branch `incoming`, without checking it out.
+#[cfg(not(target_os = "macos"))]
 fn commit_raw_name(p: &Path, name: &[u8]) {
     git(p, &["switch", "-c", "incoming"]);
     let mut contents = tempfile::NamedTempFile::new().unwrap();
@@ -2045,6 +2048,7 @@ fn commit_raw_name(p: &Path, name: &[u8]) {
     git(p, &["switch", "main"]);
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn merge_keeps_ignored_files_with_names_that_are_not_utf8() {
     for name in [&b"\xff.local"[..], b"\x85.local"] {
@@ -2076,7 +2080,7 @@ fn merge_keeps_ignored_files_with_names_that_are_not_utf8() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_similar_tracked_name_does_not_hide_an_ignored_file() {
     let d = fixture();
@@ -2094,7 +2098,7 @@ fn a_similar_tracked_name_does_not_hide_an_ignored_file() {
     assert_eq!(fs::read_to_string(&local).unwrap(), LOCAL_DATA);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn hard_reset_tells_names_that_are_not_utf8_apart() {
     let d = fixture();
@@ -2136,6 +2140,7 @@ fn hard_reset_tells_names_that_are_not_utf8_apart() {
     assert!(p.join("draft").is_file());
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn patch_export_reports_unsupported_names_with_a_stable_code() {
     let d = fixture();
