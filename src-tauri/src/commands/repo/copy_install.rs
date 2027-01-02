@@ -7,9 +7,10 @@ use std::sync::atomic::AtomicBool;
 use std::{fs, io};
 
 use super::{
-    canonical_destination_path, check_local_copy_cancelled, is_git_metadata_name, local_copy_error,
+    canonical_destination_path, check_local_copy_cancelled, filesystem_failure,
+    is_git_metadata_name, local_copy_error, parent_folder,
 };
-use crate::file_move::{move_file_new, rename_new};
+use crate::file_move::move_file_new;
 use crate::git::types::{LocalCopyDestinationMode, LocalCopyError, LocalCopyWarning};
 
 /// A private directory next to the destination, removed when dropped.
@@ -17,10 +18,7 @@ pub(super) struct CopyWorkspace(Option<tempfile::TempDir>);
 
 impl CopyWorkspace {
     pub(super) fn new(destination: &Path) -> Result<Self, LocalCopyError> {
-        let parent = destination
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let parent = parent_folder(destination);
         let mut builder = tempfile::Builder::new();
         builder.prefix(".gitmun-local-copy-");
         // Files are more exposed here than in the folder they are copied from.
@@ -29,7 +27,7 @@ impl CopyWorkspace {
         builder
             .tempdir_in(parent)
             .map(|directory| Self(Some(directory)))
-            .map_err(|error| failure(parent, error))
+            .map_err(|error| filesystem_failure(parent, error))
     }
 
     pub(super) fn join(&self, name: &str) -> PathBuf {
@@ -46,11 +44,8 @@ impl CopyWorkspace {
     }
 
     pub(super) fn remove(mut self) -> Option<LocalCopyWarning> {
-        let directory = self.0.take()?;
-        let path = directory.path().to_path_buf();
-        drop(make_tree_removable(&path));
-        directory
-            .close()
+        let path = self.0.take()?.keep();
+        remove_tree(&path)
             .err()
             .map(|error| warning("backupCleanupFailed", &path, Some(error)))
     }
@@ -58,14 +53,14 @@ impl CopyWorkspace {
 
 impl Drop for CopyWorkspace {
     fn drop(&mut self) {
-        if let Some(directory) = &self.0 {
-            drop(make_tree_removable(directory.path()));
+        if let Some(directory) = self.0.take() {
+            drop(remove_tree(&directory.keep()));
         }
     }
 }
 
-fn failure(path: &Path, error: impl std::fmt::Display) -> LocalCopyError {
-    local_copy_error("filesystemFailure", Some(path), Some(error.to_string()))
+fn changed(destination: &Path) -> LocalCopyError {
+    local_copy_error("destinationChanged", Some(destination), None)
 }
 
 fn warning(code: &str, path: &Path, detail: Option<io::Error>) -> LocalCopyWarning {
@@ -74,6 +69,14 @@ fn warning(code: &str, path: &Path, detail: Option<io::Error>) -> LocalCopyWarni
         path: Some(path.to_string_lossy().to_string()),
         detail: detail.map(|error| error.to_string()),
     }
+}
+
+/// Changes permissions only if something cannot be removed without that.
+fn remove_tree(folder: &Path) -> io::Result<()> {
+    fs::remove_dir_all(folder).or_else(|_| {
+        drop(make_tree_removable(folder));
+        fs::remove_dir_all(folder)
+    })
 }
 
 /// Removing a file needs access to its folder only. Files keep their permissions,
@@ -94,7 +97,7 @@ fn make_tree_removable(folder: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Windows also refuses to remove files that are read-only.
+/// Some Windows file systems also refuse to remove files that are read-only.
 #[cfg(not(unix))]
 fn make_tree_removable(folder: &Path) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
@@ -115,23 +118,21 @@ fn make_tree_removable(folder: &Path) -> io::Result<()> {
 
 /// Moves a file or folder, and fails if something exists at `to`.
 pub(super) fn move_new(from: &Path, to: &Path) -> io::Result<()> {
-    if !from.symlink_metadata()?.is_dir() {
-        return move_file_new(from, to);
-    }
     // A folder that its owner cannot write to cannot be moved elsewhere on Unix.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let permissions = fs::symlink_metadata(from)?.permissions();
-        if permissions.mode() & 0o200 == 0 {
+        let metadata = from.symlink_metadata()?;
+        let permissions = metadata.permissions();
+        if metadata.is_dir() && permissions.mode() & 0o200 == 0 {
             fs::set_permissions(from, fs::Permissions::from_mode(permissions.mode() | 0o200))?;
-            let result = rename_new(from, to);
+            let result = move_file_new(from, to);
             let moved = if result.is_ok() { to } else { from };
             fs::set_permissions(moved, permissions)?;
             return result;
         }
     }
-    rename_new(from, to)
+    move_file_new(from, to)
 }
 
 /// Enough to notice an edit without reading the contents. A rename preserves it.
@@ -222,7 +223,7 @@ fn overlaid_paths(
 pub(super) struct DestinationSnapshot {
     /// Absent when the copy creates the destination.
     canonical: Option<PathBuf>,
-    has_git: bool,
+    pub(super) has_git: bool,
     mode: LocalCopyDestinationMode,
     /// The paths that the copy replaces, relative to the destination.
     replaced: BTreeMap<PathBuf, Fingerprint>,
@@ -243,8 +244,8 @@ impl DestinationSnapshot {
         if destination.exists() {
             snapshot.canonical = Some(canonical_destination_path(destination)?);
             if mode == LocalCopyDestinationMode::DeleteExisting {
-                snapshot.replaced =
-                    Self::contents(destination).map_err(|error| failure(destination, error))?;
+                snapshot.replaced = Self::contents(destination)
+                    .map_err(|error| filesystem_failure(destination, error))?;
             }
         }
         Ok(snapshot)
@@ -274,7 +275,7 @@ impl DestinationSnapshot {
                     })
                     .collect()
             })
-            .map_err(|error| failure(destination, error))?;
+            .map_err(|error| filesystem_failure(destination, error))?;
         Ok(())
     }
 
@@ -310,7 +311,7 @@ impl DestinationSnapshot {
             }
             Ok(true)
         };
-        current().map_err(|error| failure(destination, error))
+        current().map_err(|error| filesystem_failure(destination, error))
     }
 
     /// Moves the staged result into the destination. Whatever it replaces goes to a
@@ -323,21 +324,20 @@ impl DestinationSnapshot {
         cancel: &AtomicBool,
         on_rollback: impl FnOnce(),
     ) -> Result<Option<LocalCopyWarning>, LocalCopyError> {
-        let changed = || local_copy_error("destinationChanged", Some(destination), None);
         check_local_copy_cancelled(cancel)?;
         if !self.is_current(destination)? {
-            return Err(changed());
+            return Err(changed(destination));
         }
         if self.canonical.is_none() {
             move_new(staged, destination).map_err(|error| match error.kind() {
-                io::ErrorKind::AlreadyExists => changed(),
-                _ => failure(destination, error),
+                io::ErrorKind::AlreadyExists => changed(destination),
+                _ => filesystem_failure(destination, error),
             })?;
             return Ok(workspace.remove());
         }
 
         let backup = workspace.join("backup");
-        fs::create_dir(&backup).map_err(|error| failure(&backup, error))?;
+        fs::create_dir(&backup).map_err(|error| filesystem_failure(&backup, error))?;
         let mut installation = Installation {
             snapshot: &self,
             destination,
@@ -386,7 +386,7 @@ impl Installation<'_> {
         }
         // Without a repository at the destination, the result holds a new one.
         let paths = overlaid_paths(self.staged, self.destination, !snapshot.has_git)
-            .map_err(|error| failure(self.staged, error))?;
+            .map_err(|error| filesystem_failure(self.staged, error))?;
         for path in paths {
             check_local_copy_cancelled(cancel)?;
             if snapshot.mode == LocalCopyDestinationMode::DropOnTop {
@@ -395,10 +395,6 @@ impl Installation<'_> {
             self.install(path)?;
         }
         Ok(())
-    }
-
-    fn changed(&self) -> LocalCopyError {
-        local_copy_error("destinationChanged", Some(self.destination), None)
     }
 
     fn back_up(&mut self, path: &Path) -> Result<(), LocalCopyError> {
@@ -416,18 +412,18 @@ impl Installation<'_> {
         let matches = |place: &Path| {
             Fingerprint::of(place)
                 .map(|now| now == *expected)
-                .map_err(|error| failure(place, error))
+                .map_err(|error| filesystem_failure(place, error))
         };
         if !matches(&from)? {
-            return Err(self.changed());
+            return Err(changed(self.destination));
         }
         if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).map_err(|error| failure(parent, error))?;
+            fs::create_dir_all(parent).map_err(|error| filesystem_failure(parent, error))?;
         }
-        move_new(&from, &to).map_err(|error| failure(&from, error))?;
+        move_new(&from, &to).map_err(|error| filesystem_failure(&from, error))?;
         self.backed_up.push(path.to_path_buf());
         if !matches(&to)? {
-            return Err(self.changed());
+            return Err(changed(self.destination));
         }
         Ok(())
     }
@@ -435,10 +431,11 @@ impl Installation<'_> {
     fn install(&mut self, path: PathBuf) -> Result<(), LocalCopyError> {
         let from = self.staged.join(&path);
         let to = self.destination.join(&path);
-        let fingerprint = Fingerprint::of(&from).map_err(|error| failure(&from, error))?;
+        let fingerprint =
+            Fingerprint::of(&from).map_err(|error| filesystem_failure(&from, error))?;
         move_new(&from, &to).map_err(|error| match error.kind() {
-            io::ErrorKind::AlreadyExists => self.changed(),
-            _ => failure(&to, error),
+            io::ErrorKind::AlreadyExists => changed(self.destination),
+            _ => filesystem_failure(&to, error),
         })?;
         self.installed.push((path, fingerprint));
         Ok(())
@@ -587,6 +584,25 @@ mod tests {
             drop(editor);
             assert!(!installation.backup_is_intact());
         });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn removing_a_workspace_leaves_hard_linked_files_read_only() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("shared");
+        fs::write(&shared, "").unwrap();
+        let writable = shared.metadata().unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&shared, read_only).unwrap();
+        let workspace = CopyWorkspace::new(&root.path().join("destination")).unwrap();
+        let link = workspace.join("link");
+        fs::hard_link(&shared, &link).unwrap();
+        assert!(workspace.remove().is_none());
+        assert!(!link.exists());
+        assert!(shared.metadata().unwrap().permissions().readonly());
+        fs::set_permissions(&shared, writable).unwrap();
     }
 
     #[cfg(unix)]

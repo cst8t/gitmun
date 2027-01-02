@@ -122,7 +122,7 @@ impl RecoveryStore {
     }
 
     /// Returns whether every file is back in the worktree.
-    pub(super) fn put_back(self) -> bool {
+    pub(super) fn put_back(&self) -> bool {
         let mut complete = true;
         for (path, saved) in self.moved.iter().rev() {
             complete &= path

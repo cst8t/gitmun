@@ -3,18 +3,21 @@
 use super::recovery::{Entry, RecoveryStore, inspect_entry};
 use super::*;
 
-struct SelectedPath {
-    name: String,
+struct SelectedPath<'a> {
+    name: &'a str,
     /// What was in the worktree before anything was captured.
     entry: Entry,
-    tracked: bool,
     in_index: bool,
     in_head: bool,
     /// Submodules keep their folder. Only the recorded commit is stashed.
     submodule: bool,
 }
 
-impl SelectedPath {
+impl SelectedPath<'_> {
+    fn is_tracked(&self) -> bool {
+        self.in_head || self.in_index
+    }
+
     fn is_leaf(&self) -> bool {
         matches!(self.entry, Entry::File(_) | Entry::Link(_))
     }
@@ -28,18 +31,25 @@ fn blocked(path: &str) -> GitError {
     GitError::InvalidInput(format!("GITMUN_STASH_PATH_BLOCKED:{path}"))
 }
 
+fn recovery_needed(store: &RecoveryStore) -> GitError {
+    GitError::InvalidInput(format!("GITMUN_STASH_RECOVERY:{}", store.root.display()))
+}
+
 fn cleanup_failed(error: impl std::fmt::Display) -> GitError {
     GitError::InvalidInput(format!("stash_saved_cleanup_failed: {error}"))
 }
 
-/// Reads `ls-tree` or `ls-files --stage` records, and whether each is a submodule.
-fn recorded_paths(output: &[u8]) -> HashMap<String, bool> {
+/// Finds the selected paths in `ls-tree` or `ls-files --stage` records, and whether
+/// each is a submodule.
+fn recorded_paths(output: &[u8], selected: &HashSet<&str>) -> HashMap<String, bool> {
     output
         .split(|byte| *byte == 0)
         .filter_map(|record| {
             let tab = record.iter().position(|byte| *byte == b'\t')?;
-            let name = String::from_utf8_lossy(&record[tab + 1..]).into_owned();
-            Some((name, record.starts_with(b"160000 ")))
+            let name = String::from_utf8_lossy(&record[tab + 1..]);
+            selected
+                .contains(name.as_ref())
+                .then(|| (name.into_owned(), record.starts_with(b"160000 ")))
         })
         .collect()
 }
@@ -50,15 +60,6 @@ fn copy_index(from: &Path, to: &mut fs::File) -> std::io::Result<()> {
     let mut source = fs::File::open(from)?;
     std::io::copy(&mut source, to)?;
     to.set_modified(source.metadata()?.modified()?)
-}
-
-fn nul_separated<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
-    let mut data = Vec::new();
-    for path in paths {
-        data.extend_from_slice(path.as_bytes());
-        data.push(0);
-    }
-    data
 }
 
 /// Finds something in a folder that clearing the selection would remove unsaved.
@@ -116,16 +117,35 @@ fn remove_empty_folders(folder: &Path) {
 }
 
 impl CliGitHandler {
-    fn run_git_index_stdin(
+    /// Runs Git on another index, with NUL-separated paths as its input.
+    fn run_git_with_index(
         repo: &Path,
         index: &Path,
         args: &[&str],
-        stdin_data: &[u8],
-    ) -> GitResult<()> {
+        paths: &[&str],
+    ) -> GitResult<String> {
         let mut command =
             crate::git_command_with_environment(&[("GIT_INDEX_FILE", index.as_os_str())]);
         Self::configure_command(&mut command);
-        Self::git_bytes_with_stdin(command, args, repo, stdin_data).map(drop)
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+        let output = Self::git_bytes_with_stdin(command, args, repo, &input)?;
+        Ok(String::from_utf8_lossy(&output).trim_end().to_string())
+    }
+
+    fn reset_paths(repo: &Path, index: &Path, paths: &[String]) -> GitResult<()> {
+        let args = [
+            "--literal-pathspecs",
+            "reset",
+            "--quiet",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ];
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        Self::run_git_with_index(repo, index, &args, &paths).map(drop)
     }
 
     /// Records exactly these paths. Unlike `git add`, this never includes the
@@ -134,48 +154,49 @@ impl CliGitHandler {
         if paths.is_empty() {
             return Ok(());
         }
-        Self::run_git_index_stdin(
-            repo,
-            index,
-            &[
-                "update-index",
-                "--add",
-                "--remove",
-                "--replace",
-                "-z",
-                "--stdin",
-            ],
-            &nul_separated(paths.iter().copied()),
-        )
+        let args = [
+            "update-index",
+            "--add",
+            "--remove",
+            "--replace",
+            "-z",
+            "--stdin",
+        ];
+        Self::run_git_with_index(repo, index, &args, paths).map(drop)
     }
 
     /// Inspects the selection, and stops if clearing it would remove anything else.
-    fn inspect_selection(
+    fn inspect_selection<'a>(
         repo: &Path,
-        paths: &[String],
+        paths: &'a [String],
+        selected: &HashSet<&str>,
         include_untracked: bool,
-    ) -> GitResult<Vec<SelectedPath>> {
-        let head = recorded_paths(&Self::run_git_bytes(
-            &["ls-tree", "-r", "-z", "HEAD"],
-            Some(repo),
-        )?);
-        let index = recorded_paths(&Self::run_git_bytes(
-            &["ls-files", "--stage", "-z"],
-            Some(repo),
-        )?);
-        let untracked: HashSet<String> =
-            Self::stashable_untracked_paths(repo)?.into_iter().collect();
-        let selected: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    ) -> GitResult<Vec<SelectedPath<'a>>> {
+        let head = recorded_paths(
+            &Self::run_git_bytes(&["ls-tree", "-r", "-z", "HEAD"], Some(repo))?,
+            selected,
+        );
+        let index = recorded_paths(
+            &Self::run_git_bytes(&["ls-files", "--stage", "-z"], Some(repo))?,
+            selected,
+        );
+        let is_recorded = |name: &String| head.contains_key(name) || index.contains_key(name);
+        // Listing untracked files reads the whole worktree.
+        let untracked: HashSet<String> = if include_untracked && !paths.iter().all(is_recorded) {
+            Self::stashable_untracked_paths(repo)?.into_iter().collect()
+        } else {
+            HashSet::new()
+        };
         let mut inspected = Vec::with_capacity(paths.len());
         for name in paths {
             let full = repo.join(name);
             let (head_entry, index_entry) = (head.get(name), index.get(name));
-            let tracked = head_entry.is_some() || index_entry.is_some();
-            if !tracked && !(include_untracked && untracked.contains(name)) {
+            let tracked = is_recorded(name);
+            if !tracked && !untracked.contains(name) {
                 return Err(selection_changed());
             }
             if head_entry.is_some()
-                && let Some(parent) = unselected_parent(repo, name, &selected)?
+                && let Some(parent) = unselected_parent(repo, name, selected)?
             {
                 return Err(blocked(&parent));
             }
@@ -187,14 +208,13 @@ impl CliGitHandler {
                 entry == Entry::Directory && *head_entry.or(index_entry).unwrap_or(&false);
             if entry == Entry::Directory
                 && !submodule
-                && let Some(child) = unselected_inside(&full, name, &selected)?
+                && let Some(child) = unselected_inside(&full, name, selected)?
             {
                 return Err(blocked(&child));
             }
             let path = SelectedPath {
-                name: name.clone(),
+                name,
                 entry,
-                tracked,
                 in_index: index_entry.is_some(),
                 in_head: head_entry.is_some(),
                 submodule,
@@ -209,8 +229,8 @@ impl CliGitHandler {
     }
 
     /// Where case is ignored, the old name of a renamed file also finds the new one.
-    fn ignore_old_case_names(repo: &Path, paths: &mut [SelectedPath]) -> GitResult<()> {
-        let is_old_name = |path: &SelectedPath| path.tracked && !path.in_index && path.is_leaf();
+    fn ignore_old_case_names(repo: &Path, paths: &mut [SelectedPath<'_>]) -> GitResult<()> {
+        let is_old_name = |path: &SelectedPath| path.in_head && !path.in_index && path.is_leaf();
         if !paths.iter().any(is_old_name) || !Self::config_flag(repo, "core.ignoreCase")? {
             return Ok(());
         }
@@ -227,7 +247,15 @@ impl CliGitHandler {
         Ok(())
     }
 
-    fn require_only_selected(repo: &Path, tree: &str, selected: &HashSet<&str>) -> GitResult<()> {
+    fn require_only_selected(
+        repo: &Path,
+        head_tree: &str,
+        tree: &str,
+        selected: &HashSet<&str>,
+    ) -> GitResult<()> {
+        if tree == head_tree {
+            return Ok(());
+        }
         let changed = Self::run_git_bytes(
             &[
                 "diff-tree",
@@ -235,7 +263,7 @@ impl CliGitHandler {
                 "-z",
                 "--name-only",
                 "--no-renames",
-                "HEAD",
+                head_tree,
                 tree,
             ],
             Some(repo),
@@ -301,45 +329,45 @@ impl CliGitHandler {
         for copy in [&stash_index, &final_index] {
             copy_index(index_path, &mut fs::File::create_new(copy)?)?;
         }
-        let head = Self::run_git(&["rev-parse", "HEAD"], Some(repo))?;
+        let revisions = Self::run_git(&["rev-parse", "HEAD", "HEAD^{tree}"], Some(repo))?;
+        let (head, head_tree) = revisions.split_once('\n').ok_or_else(selection_changed)?;
         let selected: HashSet<&str> = names.iter().map(String::as_str).collect();
-        let paths = Self::inspect_selection(repo, names, request.include_untracked)?;
+        let paths = Self::inspect_selection(repo, names, &selected, request.include_untracked)?;
 
         let excluded = Self::staged_paths_excluding(repo, &selected)?;
         if !excluded.is_empty() {
-            Self::run_git_index_paths(repo, &stash_index, &["reset", "--quiet"], &excluded)?;
+            Self::reset_paths(repo, &stash_index, &excluded)?;
         }
-        let index_tree = Self::run_git_with_index(repo, &stash_index, &["write-tree"])?;
+        let index_tree = Self::run_git_with_index(repo, &stash_index, &["write-tree"], &[])?;
         let changed: Vec<&str> = paths
             .iter()
-            .filter(|path| path.tracked && (path.in_index || path.is_leaf() || path.submodule))
-            .map(|path| path.name.as_str())
+            .filter(|path| path.is_tracked() && (path.in_index || path.is_leaf() || path.submodule))
+            .map(|path| path.name)
             .collect();
         Self::record_paths(repo, &stash_index, &changed)?;
-        let worktree_tree = Self::run_git_with_index(repo, &stash_index, &["write-tree"])?;
-        Self::require_only_selected(repo, &index_tree, &selected)?;
-        Self::require_only_selected(repo, &worktree_tree, &selected)?;
+        let worktree_tree = Self::run_git_with_index(repo, &stash_index, &["write-tree"], &[])?;
+        Self::require_only_selected(repo, head_tree, &index_tree, &selected)?;
+        Self::require_only_selected(repo, head_tree, &worktree_tree, &selected)?;
 
         let untracked: Vec<&str> = paths
             .iter()
-            .filter(|path| !path.tracked)
-            .map(|path| path.name.as_str())
+            .filter(|path| !path.is_tracked())
+            .map(|path| path.name)
             .collect();
-        let head_tree = Self::run_git(&["rev-parse", "HEAD^{tree}"], Some(repo))?;
         if index_tree == head_tree && worktree_tree == head_tree && untracked.is_empty() {
             copy_index(index_path, index_lock)?;
             return Ok(("No local changes to save".to_string(), None));
         }
 
         let index_commit = Self::run_git(
-            &["commit-tree", &index_tree, "-p", &head, "-m", "index"],
+            &["commit-tree", &index_tree, "-p", head, "-m", "index"],
             Some(repo),
         )?;
         let mut commit_args = vec![
             "commit-tree",
             worktree_tree.as_str(),
             "-p",
-            head.as_str(),
+            head,
             "-p",
             index_commit.as_str(),
         ];
@@ -347,9 +375,9 @@ impl CliGitHandler {
             None
         } else {
             let untracked_index = temporary.path().join("untracked-index");
-            Self::run_git_with_index(repo, &untracked_index, &["read-tree", "--empty"])?;
+            Self::run_git_with_index(repo, &untracked_index, &["read-tree", "--empty"], &[])?;
             Self::record_paths(repo, &untracked_index, &untracked)?;
-            let tree = Self::run_git_with_index(repo, &untracked_index, &["write-tree"])?;
+            let tree = Self::run_git_with_index(repo, &untracked_index, &["write-tree"], &[])?;
             Some(Self::run_git(
                 &["commit-tree", &tree, "-m", "untracked files"],
                 Some(repo),
@@ -366,30 +394,28 @@ impl CliGitHandler {
             .unwrap_or("WIP");
         commit_args.extend(["-m", message]);
         let stash_commit = Self::run_git(&commit_args, Some(repo))?;
-        Self::run_git_index_paths(repo, &final_index, &["reset", "--quiet"], names)?;
+        Self::reset_paths(repo, &final_index, names)?;
         copy_index(&final_index, index_lock)?;
         index_lock.sync_all()?;
 
-        let (remove, keep): (Vec<_>, Vec<_>) = paths.into_iter().partition(SelectedPath::is_leaf);
-        let restore = nul_separated(
-            remove
-                .iter()
-                .chain(&keep)
-                .filter(|path| path.in_head && !path.submodule)
-                .map(|path| path.name.as_str()),
-        );
-        let added: Vec<PathBuf> = remove
+        let restore: Vec<&str> = paths
             .iter()
-            .filter(|path| path.tracked && !path.in_head)
-            .map(|path| repo.join(&path.name))
+            .filter(|path| path.in_head && !path.submodule)
+            .map(|path| path.name)
             .collect();
-        let replaced_by_folder: Vec<PathBuf> = keep
+        let added: Vec<PathBuf> = paths
+            .iter()
+            .filter(|path| path.is_leaf() && path.in_index && !path.in_head)
+            .map(|path| repo.join(path.name))
+            .collect();
+        let replaced_by_folder: Vec<PathBuf> = paths
             .iter()
             .filter(|path| path.entry == Entry::Directory && !path.submodule)
-            .map(|path| repo.join(&path.name))
+            .map(|path| repo.join(path.name))
             .collect();
-        let remove: Vec<(PathBuf, Entry)> = remove
+        let remove: Vec<(PathBuf, Entry)> = paths
             .into_iter()
+            .filter(SelectedPath::is_leaf)
             .map(|path| (repo.join(path.name), path.entry))
             .collect();
         // Created first, so that a failure here still leaves nothing half done.
@@ -402,16 +428,17 @@ impl CliGitHandler {
             &["stash", "store", "-m", message, &stash_commit],
             Some(repo),
         ) {
-            store.map(RecoveryStore::put_back);
+            if let Some(store) = &store {
+                store.put_back();
+            }
             return Err(error);
         }
 
-        if let Some(mut files) = store.take() {
+        if let Some(store) = &mut store {
             for (path, entry) in remove {
-                if let Err(error) = files.take(repo, path, &entry) {
-                    let root = files.root.clone();
-                    return Err(if !files.put_back() {
-                        GitError::InvalidInput(format!("GITMUN_STASH_RECOVERY:{}", root.display()))
+                if let Err(error) = store.take(repo, path, &entry) {
+                    return Err(if !store.put_back() {
+                        recovery_needed(store)
                     } else if matches!(error, GitError::InvalidInput(_)) {
                         GitError::InvalidInput("GITMUN_STASH_NOT_CLEARED".into())
                     } else {
@@ -419,7 +446,6 @@ impl CliGitHandler {
                     });
                 }
             }
-            store = Some(files);
         }
         for path in &replaced_by_folder {
             remove_empty_folders(path);
@@ -444,26 +470,22 @@ impl CliGitHandler {
     fn restore_from_index(
         repo: &Path,
         index: &Path,
-        paths: &[u8],
+        paths: &[&str],
         store: Option<&RecoveryStore>,
     ) -> Option<GitError> {
         if paths.is_empty() {
             return None;
         }
         let args = ["checkout-index", "-z", "--stdin"];
-        let error = Self::run_git_index_stdin(repo, index, &args, paths).err()?;
+        let error = Self::run_git_with_index(repo, index, &args, paths).err()?;
         let incomplete = paths
-            .split(|byte| *byte == 0)
-            .filter(|path| !path.is_empty())
-            .any(|path| {
-                let path = repo.join(String::from_utf8_lossy(path).as_ref());
-                path.symlink_metadata().is_err()
-            });
+            .iter()
+            .any(|path| repo.join(path).symlink_metadata().is_err());
         Some(match store {
             _ if !incomplete => GitError::InvalidInput("GITMUN_STASH_SAVED_NEWER".into()),
             Some(store) => {
                 store.keep();
-                GitError::InvalidInput(format!("GITMUN_STASH_RECOVERY:{}", store.root.display()))
+                recovery_needed(store)
             }
             None => cleanup_failed(error),
         })

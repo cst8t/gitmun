@@ -1384,19 +1384,6 @@ impl CliGitHandler {
             .collect())
     }
 
-    fn literal_pathspec(path: &str) -> String {
-        format!(":(literal){path}")
-    }
-
-    fn selected_literal_pathspecs(paths: &[String]) -> Vec<String> {
-        let mut seen = HashSet::new();
-        paths
-            .iter()
-            .filter(|path| seen.insert(path.as_str()))
-            .map(|path| Self::literal_pathspec(path))
-            .collect()
-    }
-
     fn staged_paths_excluding(
         repo_path: &Path,
         selected_paths: &HashSet<&str>,
@@ -1418,44 +1405,6 @@ impl CliGitHandler {
             .map(|path| String::from_utf8_lossy(path).into_owned())
             .filter(|path| !selected_paths.contains(path.as_str()))
             .collect())
-    }
-
-    fn run_git_with_index(repo_path: &Path, index_path: &Path, args: &[&str]) -> GitResult<String> {
-        let mut command = crate::git_command();
-        Self::configure_command(&mut command);
-        let output = command
-            .current_dir(repo_path)
-            .env("GIT_INDEX_FILE", index_path)
-            .args(args)
-            .output()?;
-        if !output.status.success() {
-            return Err(GitError::CommandFailed {
-                command: format!("git {}", args.join(" ")),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                exit_code: output.status.code(),
-            });
-        }
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .trim_end()
-            .to_string())
-    }
-
-    fn run_git_index_paths(
-        repo_path: &Path,
-        index_path: &Path,
-        args: &[&str],
-        paths: &[String],
-    ) -> GitResult<String> {
-        let mut pathspec_file = tempfile::NamedTempFile::new()?;
-        for pathspec in Self::selected_literal_pathspecs(paths) {
-            pathspec_file.write_all(pathspec.as_bytes())?;
-            pathspec_file.write_all(&[0])?;
-        }
-        pathspec_file.flush()?;
-        let pathspec_arg = format!("--pathspec-from-file={}", pathspec_file.path().display());
-        let mut args = args.to_vec();
-        args.extend([pathspec_arg.as_str(), "--pathspec-file-nul"]);
-        Self::run_git_with_index(repo_path, index_path, &args)
     }
 
     fn stash_selected_paths(repo_path: &Path, paths: &[String]) -> GitResult<Vec<String>> {

@@ -894,26 +894,19 @@ fn stash_clears_staged_files_that_were_deleted_from_disk() {
 
 #[test]
 fn stash_records_a_submodule_without_moving_its_folder() {
-    let dir = init_repo();
+    let (dir, _source) = repo_with_submodule();
     let repo = dir.path();
-    let source = init_repo();
-    git(
-        repo,
-        &["-c", "protocol.file.allow=always", "submodule", "add", source.path().to_str().unwrap(), "module"],
-    );
-    git(repo, &["commit", "-m", "add submodule"]);
-    let module = repo.join("module");
-    git(&module, &["-c", "user.name=T", "-c", "user.email=t@gitmun.test", "commit", "--allow-empty", "-m", "advance"]);
-    let advanced = git_stdout(&module, &["rev-parse", "HEAD"]);
+    let advanced = advance_submodule(repo, "v2");
+    let module = repo.join("deps/lib");
     write_file(&module, "draft.txt", "unsaved\n");
     commit_file(repo, "other.txt", "base\n");
     write_file(repo, "other.txt", "edit\n");
 
     handler()
-        .stash(&stash_request(&dir, false, &["module", "other.txt"]))
+        .stash(&stash_request(&dir, false, &["deps/lib", "other.txt"]))
         .expect("stash submodule commit");
 
-    assert_eq!(git_stdout(repo, &["rev-parse", "stash:module"]), advanced);
+    assert_eq!(git_stdout(repo, &["rev-parse", "stash:deps/lib"]), advanced);
     assert_eq!(git_stdout(&module, &["rev-parse", "HEAD"]), advanced);
     assert_eq!(read_file(&module, "draft.txt"), "unsaved\n");
     assert_eq!(read_file(repo, "other.txt"), "base\n");

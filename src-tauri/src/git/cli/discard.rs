@@ -227,7 +227,6 @@ impl CliGitHandler {
             return Err(unsafe_selection());
         }
         let mut store = RecoveryStore::create(repo, "discard", &remove)?;
-        let root = store.root.clone();
         let result = (|| -> GitResult<()> {
             for (path, entry) in remove.into_iter().rev() {
                 store.take(repo, path, &entry)?;
@@ -247,13 +246,13 @@ impl CliGitHandler {
             return Err(if store.put_back() {
                 error
             } else {
-                GitError::InvalidInput(format!("GITMUN_DISCARD_RECOVERY:{}", root.display()))
+                GitError::InvalidInput(format!("GITMUN_DISCARD_RECOVERY:{}", store.root.display()))
             });
         }
         if store.moved.is_empty() {
-            drop(fs::remove_dir_all(&root));
+            drop(fs::remove_dir_all(&store.root));
             return Ok(None);
         }
-        Ok(Some(root))
+        Ok(Some(store.root))
     }
 }

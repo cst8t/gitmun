@@ -36,10 +36,7 @@ pub(super) struct CloneWorkspace {
 
 impl CloneWorkspace {
     pub(super) fn new(destination: &Path) -> io::Result<Self> {
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let parent = super::parent_folder(destination);
         fs::create_dir_all(parent)?;
         let existed = match destination.symlink_metadata() {
             Ok(meta) if meta.is_dir() && fs::read_dir(destination)?.next().is_none() => true,

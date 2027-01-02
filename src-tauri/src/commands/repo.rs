@@ -1685,6 +1685,13 @@ fn paths_are_same_or_ancestor(a: &Path, b: &Path) -> bool {
         || (a_lower.starts_with(&b_lower) && is_boundary(&b_lower, &a_lower))
 }
 
+/// The parent of a relative name is empty, which means the current folder.
+fn parent_folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 fn canonical_destination_path(destination: &Path) -> Result<PathBuf, LocalCopyError> {
     if destination.exists() {
         return destination.canonicalize().map_err(|error| {
@@ -1696,10 +1703,7 @@ fn canonical_destination_path(destination: &Path) -> Result<PathBuf, LocalCopyEr
         });
     }
 
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_folder(destination);
     let parent = parent.canonicalize().map_err(|error| {
         local_copy_error("invalidDestination", Some(parent), Some(error.to_string()))
     })?;
@@ -1723,8 +1727,7 @@ async fn run_complete_repository_copy(
     run_local_copy_git_clone(
         source,
         &staged_repository,
-        true,
-        true,
+        false,
         branch,
         on_progress.clone(),
         cancel.clone(),
@@ -1760,7 +1763,7 @@ async fn run_files_only_copy(
     // Perform preflight and validation inside spawn_blocking to avoid
     // blocking the async runtime during recursive tree scans and Git
     // subprocess calls.
-    let (preserve_destination_git, mut snapshot) = {
+    let mut snapshot = {
         let destination = destination.to_path_buf();
         let local_source = if source_is_local {
             Some(local_source.clone())
@@ -1773,10 +1776,9 @@ async fn run_files_only_copy(
                 preflight_working_tree(src, &cancel)?;
                 validate_local_submodules(src, &cancel)?;
             }
-            let preserve = validate_destination_repository(&destination)?;
+            let has_git = validate_destination_repository(&destination)?;
             preflight_destination(&destination, &cancel)?;
-            let snapshot = DestinationSnapshot::record(&destination, destination_mode, preserve)?;
-            Ok::<_, LocalCopyError>((preserve, snapshot))
+            DestinationSnapshot::record(&destination, destination_mode, has_git)
         })
         .await
         .map_err(|error| {
@@ -1794,7 +1796,6 @@ async fn run_files_only_copy(
             source,
             &staged_source,
             true,
-            false,
             branch,
             on_progress.clone(),
             cancel.clone(),
@@ -1811,17 +1812,12 @@ async fn run_files_only_copy(
     tauri::async_runtime::spawn_blocking(move || {
         snapshot.record_overlay(&copy_source, &destination)?;
         let staged_result = workspace.join("result");
-        std::fs::create_dir(&staged_result).map_err(|error| {
-            local_copy_error(
-                "filesystemFailure",
-                Some(&staged_result),
-                Some(error.to_string()),
-            )
-        })?;
+        std::fs::create_dir(&staged_result)
+            .map_err(|error| filesystem_failure(&staged_result, error))?;
         send_local_copy_phase(&on_progress, LocalCopyProgressPhase::Copying);
         copy_working_tree(&copy_source, &staged_result, &cancel)?;
 
-        if !preserve_destination_git {
+        if !snapshot.has_git {
             send_local_copy_phase(&on_progress, LocalCopyProgressPhase::Initialising);
             run_git_init(&staged_result)?;
         }
@@ -1830,13 +1826,7 @@ async fn run_files_only_copy(
         if source_is_local && snapshot.creates_destination() {
             std::fs::metadata(&local_source)
                 .and_then(|source| std::fs::set_permissions(&staged_result, source.permissions()))
-                .map_err(|error| {
-                    local_copy_error(
-                        "filesystemFailure",
-                        Some(&local_source),
-                        Some(error.to_string()),
-                    )
-                })?;
+                .map_err(|error| filesystem_failure(&local_source, error))?;
         }
 
         check_local_copy_cancelled(&cancel)?;
@@ -1888,6 +1878,10 @@ fn local_copy_error(code: &str, path: Option<&Path>, detail: Option<String>) -> 
         path: path.map(|value| value.to_string_lossy().to_string()),
         detail,
     }
+}
+
+fn filesystem_failure(path: &Path, error: impl std::fmt::Display) -> LocalCopyError {
+    local_copy_error("filesystemFailure", Some(path), Some(error.to_string()))
 }
 
 fn send_local_copy_phase(
@@ -2267,13 +2261,9 @@ fn copy_regular_file(
     // The source's permissions apply once the contents are complete.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut destination_file = options.open(destination).map_err(|error| {
-        local_copy_error(
-            "filesystemFailure",
-            Some(destination),
-            Some(error.to_string()),
-        )
-    })?;
+    let mut destination_file = options
+        .open(destination)
+        .map_err(|error| filesystem_failure(destination, error))?;
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
         check_local_copy_cancelled(cancel)?;
@@ -2351,8 +2341,7 @@ fn copy_symbolic_link(source: &Path, destination: &Path) -> Result<(), LocalCopy
 async fn run_local_copy_git_clone(
     source: &str,
     destination: &Path,
-    recursive_submodules: bool,
-    hard_links: bool,
+    temporary: bool,
     branch: Option<&str>,
     on_progress: tauri::ipc::Channel<LocalCopyProgress>,
     cancel: Arc<AtomicBool>,
@@ -2360,15 +2349,13 @@ async fn run_local_copy_git_clone(
     let destination_path = destination.to_path_buf();
     let mut command = crate::git_command();
     configure_command(&mut command);
-    command.args(["clone", "--progress"]);
+    command.args(["clone", "--progress", "--recurse-submodules"]);
     if let Some(branch) = branch {
         command.args(["--branch", branch]);
     }
-    if recursive_submodules {
-        command.arg("--recurse-submodules");
-    }
-    if !hard_links {
-        command.arg("--no-hardlinks");
+    if temporary {
+        // Reads the objects of a local source in place, without copying or linking them.
+        command.arg("--shared");
     }
     command
         .arg(source)
