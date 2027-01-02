@@ -1510,6 +1510,10 @@ mod tests {
             drop(send.send(change));
         })
         .unwrap();
+        // macOS can report writes from just before the watch started.
+        git(path, &["tag", "watch-started"]).unwrap();
+        assert!(receive.recv_timeout(Duration::from_secs(5)).is_ok());
+        while receive.recv_timeout(Duration::from_secs(1)).is_ok() {}
         assert_eq!(inspect(&repo, &target).unwrap().unstaged, 1);
         fs::write(path.join("notes.txt"), "second").unwrap();
         let mixed = inspect(&repo, &target).unwrap();
@@ -1877,6 +1881,9 @@ mod tests {
         );
     }
 
+    const PAUSE_REBASE: &str =
+        r#"sequence.editor=sh -c 'todo=$(cat "$1") && { echo break; echo "$todo"; } > "$1"' -"#;
+
     #[test]
     fn worktree_archive_preserves_rebase_and_merge_autostashes() {
         for rebase in [true, false] {
@@ -1890,7 +1897,7 @@ mod tests {
             fs::write(path.join("docs/guide.md"), "draft").unwrap();
             let stash = if rebase {
                 git(path, &[
-                    "-c", r#"sequence.editor=sh -c 'todo=$(cat "$1") && { echo break; echo "$todo"; } > "$1"' -"#,
+                    "-c", PAUSE_REBASE,
                     "rebase", "-i", "--autostash", "main",
                 ]).unwrap();
                 assert_eq!(
@@ -2249,7 +2256,7 @@ mod tests {
                 "-c",
                 "user.email=test@example.org",
                 "-c",
-                "sequence.editor=sed -i '1i break'",
+                PAUSE_REBASE,
                 "rebase",
                 "-i",
                 "HEAD~1",
